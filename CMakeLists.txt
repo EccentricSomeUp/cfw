@@ -91,6 +91,7 @@ set(CFW_SOURCES
     src/cfw/query.c
     src/cfw/random.c
     src/cfw/route.c
+    src/cfw/security_headers.c
     src/cfw/server.c
     src/cfw/signed.c
     src/cfw/span.c

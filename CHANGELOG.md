@@ -10,6 +10,22 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- `cfw/security_headers.h`: an opt-in dispatch middleware
+  (`cfw_sec_headers_t` + `cfw_sec_headers_middleware`, ADR 0079) that
+  appends configured security response headers — Content-Security-
+  Policy, Referrer-Policy, Permissions-Policy,
+  Strict-Transport-Security, X-Content-Type-Options, and
+  X-Frame-Options — after the middleware chain completes, so handler
+  and error-mapped responses are covered uniformly. Every header is
+  off unless configured, values are validated at init against the
+  HTTP field grammar, handler-supplied headers always win, and a
+  per-request skip callback provides per-route opt-out.
+- ADR 0079 scopes the Phase 8 request-pipeline helpers (security
+  headers, standard error responses, request-ID correlation) and
+  defers declarative validation helpers to a follow-up design.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added

@@ -76,6 +76,7 @@ add_executable(cfw_unit_tests
     unit/test_query.c
     unit/test_random.c
     unit/test_route.c
+    unit/test_security_headers.c
     unit/test_server.c
     unit/test_signed.c
     unit/test_span.c

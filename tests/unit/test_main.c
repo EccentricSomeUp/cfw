@@ -26,6 +26,7 @@ extern const cfw_test_case cfw_test_pollset_cases[];
 extern const cfw_test_case cfw_test_query_cases[];
 extern const cfw_test_case cfw_test_random_cases[];
 extern const cfw_test_case cfw_test_route_cases[];
+extern const cfw_test_case cfw_test_security_headers_cases[];
 extern const cfw_test_case cfw_test_server_cases[];
 extern const cfw_test_case cfw_test_signed_cases[];
 extern const cfw_test_case cfw_test_span_cases[];
@@ -67,6 +68,7 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"query", cfw_test_query_cases},
     {"random", cfw_test_random_cases},
     {"route", cfw_test_route_cases},
+    {"security_headers", cfw_test_security_headers_cases},
     {"server", cfw_test_server_cases},
     {"signed", cfw_test_signed_cases},
     {"span", cfw_test_span_cases},

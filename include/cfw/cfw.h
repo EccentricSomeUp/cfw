@@ -25,6 +25,7 @@
 #include <cfw/query.h>
 #include <cfw/random.h>
 #include <cfw/route.h>
+#include <cfw/security_headers.h>
 #include <cfw/server.h>
 #include <cfw/signed.h>
 #include <cfw/span.h>
