@@ -38,6 +38,7 @@
 #include <cfw/time.h>
 #include <cfw/tls.h>
 #include <cfw/uri.h>
+#include <cfw/validate.h>
 #include <cfw/version.h>
 #include <cfw/ws.h>
 #include <cfw/ws_client.h>

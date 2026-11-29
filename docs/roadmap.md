@@ -135,15 +135,22 @@ concern.
 ### Phase 8: Request pipeline and validation helpers
 
 - Request-ID/correlation hooks in the dispatch pipeline so applications
-  can propagate context across handlers and logs
+  can propagate context across handlers and logs — met (ADR 0079:
+  `cfw_request_t.request_id`, adopt/generate/echo options, transport
+  copy-out, and `cfw_request_record_t.request_id` on the audit hook)
 - Declarative, bounds-checked request validation helpers (parameters,
   headers, body fields) as an opt-in module; validation stays
-  syntax-level — business rules remain application code
+  syntax-level — business rules remain application code — met (ADR
+  0080: `cfw/validate.h` rule lists, bounded integer validators, and
+  query/form-field extraction over explicit caller scratch)
 - Standard error-response helpers so applications emit consistent,
-  non-leaking failures instead of ad-hoc error bodies
+  non-leaking failures instead of ad-hoc error bodies — met (ADR 0079:
+  `cfw/error_response.h`, `cfw_error_respond`/`_json` plus ready-made
+  `cfw_dispatch_error_fn` implementations)
 - Security-headers middleware module (CSP, frame, nosniff, referrer)
   with per-route opt-out and clear guidance that browser headers do not
-  apply indiscriminately to non-browser API responses
+  apply indiscriminately to non-browser API responses — met (ADR 0079:
+  `cfw/security_headers.h`, `cfw_sec_headers_middleware`)
 
 ### Phase 9: Application-facing security primitives
 

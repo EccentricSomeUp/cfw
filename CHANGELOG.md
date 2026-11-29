@@ -44,6 +44,16 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   ADR 0055 audit record as `cfw_request_record_t.request_id`.
   `cfw_server_t` wires the copy-out automatically. All fields are
   appended per the struct-extension convention and default off.
+- `cfw/validate.h`: declarative, bounds-checked request validation
+  helpers (ADR 0080). `cfw_validate_request` evaluates an ordered
+  `cfw_validate_rule_t` array — method masks, required/exact headers,
+  Content-Type essence matching, body-size caps, and route/query
+  parameter presence or bounded `u64` ranges — reporting the first
+  failing rule by index; `cfw_validate_u64`/`_i64`/`_token` are pure
+  scalar validators; `cfw_validate_query_get`/`_body_field_get`
+  extract decoded values through explicit caller scratch
+  (`cfw_validate_scratch_t`). Validation stays syntax-level;
+  business rules remain application code.
 
 ## [1.1.0] - 2026-11-28
 
