@@ -112,6 +112,12 @@ abstraction exists.
   `cfw/codec.h`, ADRs 0047/0059)
 - `signed`: HMAC-authenticated token envelopes for signed cookies,
   CSRF, and reset tokens (implemented; see `cfw/signed.h`, ADR 0048)
+- `dispatch helpers`: opt-in security-headers middleware
+  (`cfw/security_headers.h`), standard error responses
+  (`cfw/error_response.h`), request-ID correlation
+  (`cfw_dispatch_options_t.request_id_*`), and declarative request
+  validation (`cfw/validate.h`) — all additive, default-off helpers
+  layered on the dispatch pipeline (ADRs 0079/0080)
 - `sync`: portable mutex and condition-variable primitives with
   monotonic deadlines for application-owned concurrency (implemented;
   see `cfw/sync.h`, ADR 0050)

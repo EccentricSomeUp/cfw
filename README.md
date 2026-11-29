@@ -34,7 +34,12 @@ mutex/condition-variable primitives and thread spawn/join/detach for
 application-owned concurrency (`cfw/sync.h`, `cfw/thread.h`, ADRs
 0050/0051), and a per-request completion audit hook delivering status,
 byte counts, duration, and peer address for every parsed request
-(ADR 0055). A public socket/address API (`cfw/net.h`, ADR 0067) and a
+(ADR 0055), request-pipeline helpers: opt-in security-headers
+middleware (`cfw/security_headers.h`), standard non-leaking error
+responses (`cfw/error_response.h`), request-ID correlation across
+handlers, logs, and the audit hook (`cfw_dispatch_options_t`
+`request_id_*`, ADR 0079), and declarative bounds-checked request
+validation (`cfw/validate.h`, ADR 0080). A public socket/address API (`cfw/net.h`, ADR 0067) and a
 an HTTP/1.1 client (`cfw/http_client.h`, ADRs 0068/0078 — one-shot or
 keep-alive sessions, redirect following, retries, streaming bodies,
 optional TLS via a client-role `cfw_tls_ctx_t`) and a public
