@@ -60,6 +60,7 @@ add_executable(cfw_unit_tests
     unit/test_cookie.c
     unit/test_crypto.c
     unit/test_dispatch.c
+    unit/test_error_response.c
     unit/test_fd.c
     unit/test_fs.c
     unit/test_http.c

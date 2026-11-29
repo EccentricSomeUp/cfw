@@ -25,6 +25,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 - ADR 0079 scopes the Phase 8 request-pipeline helpers (security
   headers, standard error responses, request-ID correlation) and
   defers declarative validation helpers to a follow-up design.
+- `cfw/error_response.h`: standard error-response helpers (ADR
+  0079). `cfw_error_respond` / `cfw_error_respond_json` fill a
+  `cfw_response_t` with a status and a generic, non-leaking body
+  (the standard reason phrase as `text/plain`, or
+  `{"status":N,"reason":"..."}` as `application/json`) using only
+  static storage, and `cfw_error_handler_text` /
+  `cfw_error_handler_json` are ready-made `cfw_dispatch_error_fn`
+  implementations for consistent 404/405/500 responses.
 
 ## [1.1.0] - 2026-11-28
 

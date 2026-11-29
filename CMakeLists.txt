@@ -78,6 +78,7 @@ set(CFW_SOURCES
     src/cfw/crypto.c
     src/cfw/fd.c
     src/cfw/dispatch.c
+    src/cfw/error_response.c
     src/cfw/fs.c
     src/cfw/http.c
     src/cfw/http1.c
