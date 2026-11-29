@@ -3046,6 +3046,113 @@ static int test_server_request_audit(void)
     return 0;
 }
 
+/* End-to-end request-ID correlation (ADR 0079): dispatch generates
+ * and echoes the ID; the audit record carries the same value. */
+typedef struct {
+    char request_id[CFW_REQUEST_ID_MAX + 1];
+    int calls;
+} cfw_test_id_audit;
+
+static void cfw_test_id_audit_done(const cfw_request_record_t *record,
+                                   void *user)
+{
+    cfw_test_id_audit *a = user;
+
+    a->calls++;
+    if (record->request_id.size > 0 &&
+        record->request_id.size <= CFW_REQUEST_ID_MAX) {
+        memcpy(a->request_id, record->request_id.data,
+               record->request_id.size);
+        a->request_id[record->request_id.size] = '\0';
+    }
+}
+
+static int test_server_request_audit_request_id(void)
+{
+    cfw_arena_t *arena;
+    cfw_router_t router;
+    cfw_dispatch_t dispatch;
+    cfw_dispatch_options_t doptions;
+    cfw_server_t server;
+    cfw_server_options_t options;
+    cfw_strview_t pattern;
+    cfw_test_id_audit audit;
+    cfw_fd_t client;
+    char response[8192];
+    size_t used;
+    const char *p;
+    size_t id_len = 0;
+
+    memset(&audit, 0, sizeof(audit));
+    arena = cfw_arena_create(65536);
+    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
+
+    memset(&doptions, 0, sizeof(doptions));
+    doptions.router = &router;
+    doptions.handler = cfw_test_ok_handler;
+    doptions.max_middleware = 4;
+    doptions.request_id_generate = 1;
+    doptions.request_id_echo = 1;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&dispatch, arena, &doptions),
+                       CFW_OK);
+    cfw_strview_from_cstr(&pattern, "/hello");
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&dispatch,
+                                              CFW_HTTP_METHOD_GET,
+                                              &pattern, cfw_test_ok_handler,
+                                              NULL),
+                       CFW_OK);
+
+    memset(&options, 0, sizeof(options));
+    options.host = "127.0.0.1";
+    options.port = 0;
+    options.backlog = 16;
+    options.dispatch = &dispatch;
+    options.http.max_head_size = 8192;
+    options.http.max_body_size = 65536;
+    options.http.max_pending_size = 65536;
+    options.max_out_size = 65536;
+    options.max_connections = 8;
+    options.max_headers = 32;
+    options.max_params = 16;
+    options.request_done = cfw_test_id_audit_done;
+    options.request_done_user = &audit;
+    CFW_TEST_ASSERT_EQ(cfw_server_init(&server, &options), CFW_OK);
+    CFW_TEST_ASSERT_TRUE(cfw_server_port(&server) != 0);
+
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /hello HTTP/1.1\r\n"
+                                     "Host: t\r\n\r\n"),
+                       0);
+    memset(response, 0, sizeof(response));
+    used = 0;
+    CFW_TEST_ASSERT_TRUE(cfw_test_recv_until(&server, &client,
+                                             response, sizeof(response),
+                                             "srv-ok", &used) > 0);
+
+    /* The echoed response header and the audit record agree on the
+     * generated 32-char hex ID. */
+    p = strstr(response, "X-Request-Id: ");
+    CFW_TEST_ASSERT_TRUE(p != NULL);
+    p += strlen("X-Request-Id: ");
+    while (p[id_len] != '\r' && p[id_len] != '\0' && id_len < 128) {
+        id_len++;
+    }
+    CFW_TEST_ASSERT_EQ(id_len, 32);
+    CFW_TEST_ASSERT_EQ(audit.calls, 1);
+    CFW_TEST_ASSERT_EQ(strlen(audit.request_id), 32);
+    CFW_TEST_ASSERT_TRUE(memcmp(audit.request_id, p, 32) == 0);
+
+    cfw_fd_close(&client);
+    cfw_server_free(&server);
+    cfw_arena_destroy(arena);
+    return 0;
+}
+
 static int test_server_request_audit_stream(void)
 {
     cfw_test_audit_server ts;
@@ -4388,6 +4495,8 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_upgrade_disabled", test_server_upgrade_disabled},
     {"server_upgrade_send_bound", test_server_upgrade_send_bound},
     {"server_request_audit", test_server_request_audit},
+    {"server_request_audit_request_id",
+     test_server_request_audit_request_id},
     {"server_request_audit_stream", test_server_request_audit_stream},
     {"server_request_audit_errors", test_server_request_audit_errors},
     {"server_request_audit_upgrade", test_server_request_audit_upgrade},

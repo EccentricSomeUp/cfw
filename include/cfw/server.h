@@ -190,6 +190,12 @@ typedef struct cfw_request_record {
     const cfw_strview_t *remote_addr;
     /* Nonzero when the transaction ended in a 101 protocol takeover. */
     int upgraded;
+    /* Request correlation ID produced by the dispatch request_id_*
+     * options (ADR 0079); empty when the feature is disabled or no ID
+     * was produced. Points into per-connection storage — valid only
+     * during the callback. Not a security credential. Appended per
+     * the struct-extension convention (docs/api-stability.md). */
+    cfw_strview_t request_id;
 } cfw_request_record_t;
 
 typedef void (*cfw_request_done_fn)(const cfw_request_record_t *record,

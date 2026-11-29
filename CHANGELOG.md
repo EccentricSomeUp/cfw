@@ -33,6 +33,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   static storage, and `cfw_error_handler_text` /
   `cfw_error_handler_json` are ready-made `cfw_dispatch_error_fn`
   implementations for consistent 404/405/500 responses.
+- Request-ID/correlation hooks in dispatch (ADR 0079): new
+  `cfw_dispatch_options_t.request_id_*` flags resolve a per-request
+  correlation ID — adopted from a configurable inbound header
+  (validated to visible ASCII, `CFW_REQUEST_ID_MAX` bytes max) or
+  generated as 128-bit random hex — exposed to handlers as
+  `cfw_request_t.request_id`, optionally echoed as a response header,
+  copied out to transports via
+  `cfw_dispatch_request_info_t.request_id_buf`, and surfaced on the
+  ADR 0055 audit record as `cfw_request_record_t.request_id`.
+  `cfw_server_t` wires the copy-out automatically. All fields are
+  appended per the struct-extension convention and default off.
 
 ## [1.1.0] - 2026-11-28
 

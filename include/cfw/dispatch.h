@@ -44,6 +44,11 @@ typedef struct cfw_response cfw_response_t;
 typedef struct cfw_dispatch cfw_dispatch_t;
 typedef struct cfw_dispatch_frame cfw_dispatch_frame_t;
 
+/* Maximum length of a request correlation ID (ADR 0079), excluding
+ * the NUL terminator transports may add. Adopted IDs longer than this
+ * are rejected; generated IDs are 32 lowercase hex characters. */
+#define CFW_REQUEST_ID_MAX 64
+
 typedef cfw_status_t (*cfw_dispatch_next_t)(cfw_dispatch_frame_t *frame);
 
 typedef cfw_status_t (*cfw_middleware_fn)(cfw_request_t *req,
@@ -150,6 +155,19 @@ typedef struct cfw_request {
      * or cfw_tls_conn_alpn (ADR 0063). Appended last per the
      * struct-extension convention (docs/api-stability.md). */
     const cfw_tls_conn_t *tls_conn;
+    /* Request correlation ID (ADR 0079); empty when the dispatch
+     * request_id_* options are disabled or no ID could be produced.
+     * Adopted IDs are views into request-header storage; generated
+     * IDs view request_id_storage below. Either way the view is valid
+     * for the duration of the dispatch call — copy it (or use
+     * cfw_dispatch_request_info_t.request_id_buf) if it must outlive
+     * the call. This is a correlation token, not a security
+     * credential; never use it for authorization. */
+    cfw_strview_t request_id;
+    /* Backing storage for a generated request_id; adopted IDs point
+     * into request header storage instead. Appended per the
+     * struct-extension convention (docs/api-stability.md). */
+    char request_id_storage[CFW_REQUEST_ID_MAX];
 } cfw_request_t;
 
 typedef struct cfw_response {
@@ -202,6 +220,31 @@ typedef struct cfw_dispatch_options {
     /* Maximum middleware entries; must be > 0. The chain storage is
      * allocated once from `arena` at init. */
     size_t max_middleware;
+    /* Request-ID/correlation support (ADR 0079). The feature is
+     * enabled when any of the request_id_* flags is nonzero; with all
+     * of them zero (and request_id_header NULL) behavior is
+     * unchanged. request_id_header names the correlation header used
+     * for adoption and echo; NULL selects "X-Request-Id". It must be
+     * a valid HTTP field name or cfw_dispatch_init fails — but only
+     * when the feature is enabled. Appended per the
+     * struct-extension convention (docs/api-stability.md). */
+    const char *request_id_header;
+    /* Nonzero adopts a valid inbound request_id_header value as the
+     * request ID (visible ASCII 0x21-0x7E, at most
+     * CFW_REQUEST_ID_MAX bytes; anything else is ignored). */
+    int request_id_adopt;
+    /* Nonzero generates a 128-bit random ID (32 lowercase hex chars)
+     * when no valid ID was adopted. Generation failure leaves the ID
+     * empty rather than failing the request. */
+    int request_id_generate;
+    /* Nonzero echoes the resolved ID as a request_id_header response
+     * header after the chain completes (covering error-mapped
+     * responses), unless the response already carries that header.
+     * Echoing a generated ID additionally requires
+     * cfw_dispatch_request_info_t.request_id_buf so the value has
+     * storage that outlives the dispatch call; adopted IDs echo the
+     * borrowed header value directly. */
+    int request_id_echo;
 } cfw_dispatch_options_t;
 
 struct cfw_dispatch {
@@ -214,6 +257,12 @@ struct cfw_dispatch {
     cfw_dispatch_error_fn error_handler;
     void *error_user;
     cfw_arena_t *arena;
+    /* Resolved request-ID configuration (ADR 0079); request_id_header
+     * is always a valid field name. */
+    cfw_strview_t request_id_header;
+    int request_id_adopt;
+    int request_id_generate;
+    int request_id_echo;
 };
 
 /* Initializes dispatch. `arena` (a cfw_arena_t*) must outlive the
@@ -281,6 +330,18 @@ typedef struct cfw_dispatch_request_info {
     /* TLS session for the connection, copied into req.tls_conn.
      * Borrowed: valid only for the dispatch call; do not destroy. */
     const cfw_tls_conn_t *tls_conn;
+    /* Optional NUL-terminated copy-out of the request correlation ID
+     * produced for this request (ADR 0079). When request_id_buf is
+     * non-NULL and request_id_size > 1 and an ID was produced,
+     * dispatch copies it truncated to request_id_size - 1 characters
+     * plus a NUL terminator; the buffer must be pre-cleared by the
+     * caller if an empty result must be distinguishable from "no ID"
+     * (dispatch writes nothing when no ID was produced). Provide at
+     * least CFW_REQUEST_ID_MAX + 1 bytes for the full value. The
+     * buffer must outlive the dispatch call. Appended per the
+     * struct-extension convention (docs/api-stability.md). */
+    char *request_id_buf;
+    size_t request_id_size;
 } cfw_dispatch_request_info_t;
 
 /* Extended variant of cfw_dispatch_request that additionally supplies

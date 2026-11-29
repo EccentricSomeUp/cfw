@@ -2,6 +2,10 @@
 
 #include <cfw/dispatch.h>
 
+#include "private/http_fields.h"
+
+#include <cfw/random.h>
+
 #include <stdint.h>
 #include <string.h>
 
@@ -44,6 +48,26 @@ cfw_status_t cfw_dispatch_init(cfw_dispatch_t *dispatch, cfw_arena_t *arena,
     dispatch->error_handler = options->error_handler;
     dispatch->error_user = options->error_user;
     dispatch->arena = arena;
+
+    /* Request-ID options (ADR 0079): the feature is enabled by any of
+     * the request_id_* flags; the header name defaults to
+     * "X-Request-Id" and is validated only when enabled. */
+    dispatch->request_id_adopt = options->request_id_adopt;
+    dispatch->request_id_generate = options->request_id_generate;
+    dispatch->request_id_echo = options->request_id_echo;
+    if (dispatch->request_id_adopt || dispatch->request_id_generate ||
+        dispatch->request_id_echo) {
+        const char *name = options->request_id_header;
+        cfw_strview_t hn;
+        if (name == NULL) {
+            name = "X-Request-Id";
+        }
+        if (cfw_strview_from_cstr(&hn, name) != CFW_OK ||
+            !cfw_http_field_name_valid(&hn)) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        dispatch->request_id_header = hn;
+    }
     return CFW_OK;
 }
 
@@ -229,6 +253,122 @@ static int cfw_dispatch_body_consistent(const cfw_http_message_framing_t *f,
     return 0;
 }
 
+/* Request-ID support (ADR 0079). */
+
+/* Adopted IDs must be nonempty, at most CFW_REQUEST_ID_MAX bytes,
+ * and consist solely of visible ASCII (0x21-0x7E) so the value is
+ * always safe to echo as a response header field value. */
+static int cfw_dispatch_request_id_valid(const cfw_strview_t *value)
+{
+    size_t i;
+
+    if (value->size == 0 || value->size > CFW_REQUEST_ID_MAX) {
+        return 0;
+    }
+    for (i = 0; i < value->size; i++) {
+        unsigned char c = (unsigned char)value->data[i];
+        if (c < 0x21 || c > 0x7e) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void cfw_dispatch_resolve_request_id(const cfw_dispatch_t *dispatch,
+                                            cfw_request_t *req)
+{
+    if (dispatch->request_id_adopt) {
+        cfw_strview_t value;
+        if (cfw_request_header(req, &dispatch->request_id_header,
+                               &value) == CFW_OK &&
+            cfw_dispatch_request_id_valid(&value)) {
+            req->request_id = value;
+            return;
+        }
+    }
+    if (dispatch->request_id_generate) {
+        static const char hexdig[] = "0123456789abcdef";
+        unsigned char bytes[16];
+        char *out = req->request_id_storage;
+        size_t i;
+
+        if (cfw_random_bytes(bytes, sizeof(bytes)) == CFW_OK) {
+            for (i = 0; i < sizeof(bytes); i++) {
+                out[i * 2] = hexdig[bytes[i] >> 4];
+                out[i * 2 + 1] = hexdig[bytes[i] & 0x0f];
+            }
+            cfw_strview_init(&req->request_id, out, 32);
+        }
+    }
+}
+
+/* Copies the resolved ID into the transport's durable buffer when
+ * one was supplied via cfw_dispatch_request_info_t. */
+static void cfw_dispatch_request_id_copy_out(
+    const cfw_dispatch_request_info_t *info, const cfw_request_t *req)
+{
+    size_t n;
+
+    if (info == NULL || info->request_id_buf == NULL ||
+        info->request_id_size < 2 || req->request_id.size == 0) {
+        return;
+    }
+    n = req->request_id.size;
+    if (n > info->request_id_size - 1) {
+        n = info->request_id_size - 1;
+    }
+    memcpy(info->request_id_buf, req->request_id.data, n);
+    info->request_id_buf[n] = '\0';
+}
+
+/* Appends the correlation ID as a response header after the chain,
+ * unless the response already carries that header name. Generated
+ * IDs are echoed from the transport copy-out buffer (their backing
+ * storage is stack-local to this call); adopted IDs echo the borrowed
+ * request-header value directly. */
+static void cfw_dispatch_echo_request_id(const cfw_dispatch_t *dispatch,
+                                         const cfw_request_t *req,
+                                         cfw_response_t *res,
+                                         const cfw_dispatch_request_info_t *info)
+{
+    cfw_strview_t hn;
+    cfw_strview_t hv;
+    size_t i;
+    const char *data;
+    size_t size;
+
+    if (!dispatch->request_id_echo || req->request_id.size == 0) {
+        return;
+    }
+    if (req->request_id.data == req->request_id_storage) {
+        /* Generated ID: only echo when the transport supplied durable
+         * copy-out storage (info->request_id_buf received the value
+         * above); otherwise the backing store dies with this call. */
+        if (info == NULL || info->request_id_buf == NULL ||
+            info->request_id_buf[0] == '\0') {
+            return;
+        }
+        data = info->request_id_buf;
+        size = strlen(data);
+        if (size == 0) {
+            return;
+        }
+        cfw_strview_init(&hv, data, size);
+    } else {
+        hv = req->request_id;
+    }
+    hn = dispatch->request_id_header;
+    for (i = 0; i < res->header_count; i++) {
+        int equal = 0;
+        if (cfw_strview_equal_nocase(&res->headers[i].name, &hn,
+                                     &equal) == CFW_OK &&
+            equal) {
+            return;
+        }
+    }
+    (void)cfw_response_header_add(res, &hn, &hv);
+}
+
 cfw_status_t cfw_dispatch_request(
     const cfw_dispatch_t *dispatch, const cfw_http_request_head_t *head,
     const cfw_span_t *body, cfw_http_header_t *headers,
@@ -333,6 +473,10 @@ cfw_status_t cfw_dispatch_request_ex(
     req.params_written = req.match.params_written;
     req.route_user = req.match.user;
 
+    /* Request-ID resolution and transport copy-out (ADR 0079). */
+    cfw_dispatch_resolve_request_id(dispatch, &req);
+    cfw_dispatch_request_id_copy_out(info, &req);
+
     /* Middleware chain → terminal handler (or route-miss response
      * when nothing matched; middleware may intercept first — ADR
      * 0065). */
@@ -342,9 +486,13 @@ cfw_status_t cfw_dispatch_request_ex(
     frame.next_index = 0;
     status = cfw_dispatch_chain_next(&frame);
     if (status != CFW_OK) {
-        return cfw_dispatch_fail(dispatch, &req, res,
-                                 CFW_HTTP_STATUS_INTERNAL_SERVER_ERROR);
+        cfw_status_t fst =
+            cfw_dispatch_fail(dispatch, &req, res,
+                              CFW_HTTP_STATUS_INTERNAL_SERVER_ERROR);
+        cfw_dispatch_echo_request_id(dispatch, &req, res, info);
+        return fst;
     }
+    cfw_dispatch_echo_request_id(dispatch, &req, res, info);
     return CFW_OK;
 }
 

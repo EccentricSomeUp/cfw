@@ -158,6 +158,11 @@ struct cfw_server_conn {
      * handlers via cfw_request_t.remote_addr. */
     char remote_addr_buf[72];
     cfw_strview_t remote_addr;
+    /* Durable per-connection storage for the request correlation ID
+     * (ADR 0079); handed to dispatch via
+     * cfw_dispatch_request_info_t.request_id_buf and cleared at each
+     * parsed head. */
+    char request_id[CFW_REQUEST_ID_MAX + 1];
     /* Active request-body upload token (ADR 0033); NULL when the body
      * is buffered or no upload is in progress. Non-NULL means
      * upload_end has not yet run for this request. */
@@ -243,6 +248,8 @@ static void cfw_server_emit_request_done(cfw_server_t *server,
     }
     record.remote_addr = &conn->remote_addr;
     record.upgraded = upgraded;
+    cfw_strview_init(&record.request_id, conn->request_id,
+                     strlen(conn->request_id));
     server->options.request_done(&record, server->options.request_done_user);
 }
 
@@ -588,6 +595,8 @@ static void cfw_server_handle_done(cfw_server_t *server,
     memset(&info, 0, sizeof(info));
     info.remote_addr = &conn->remote_addr;
     info.tls_conn = conn->tls;
+    info.request_id_buf = conn->request_id;
+    info.request_id_size = sizeof(conn->request_id);
     if (conn->upload != NULL) {
         if (server->options.upload_end != NULL) {
             server->options.upload_end(conn->upload, 1);
@@ -1179,6 +1188,9 @@ static void cfw_server_service_read(cfw_server_t *server,
             conn->audit_request_bytes = 0;
             conn->audit_response_bytes = 0;
             (void)cfw_time_now(&conn->audit_start);
+            /* Clear the previous request's correlation ID; dispatch
+             * rewrites it via request_id_buf when the feature is on. */
+            conn->request_id[0] = '\0';
             cfw_buffer_clear(&conn->body);
             /* Defensive: a previous request's upload should already be
              * ended; if one leaked, report it incomplete. */
