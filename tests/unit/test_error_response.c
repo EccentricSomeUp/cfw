@@ -8,7 +8,7 @@
 
 static cfw_strview_t cfw_test_sv(const char *text)
 {
-    cfw_strview_t view;
+    cfw_strview_t view = {NULL, 0};
     cfw_strview_from_cstr(&view, text);
     return view;
 }
@@ -63,7 +63,7 @@ static int test_error_respond_text(void)
 {
     cfw_http_header_t headers[8];
     cfw_response_t res;
-    cfw_strview_t ct;
+    cfw_strview_t ct = {NULL, 0};
 
     memset(&res, 0, sizeof(res));
     res.headers = headers;
@@ -91,7 +91,7 @@ static int test_error_respond_json(void)
 {
     cfw_http_header_t headers[8];
     cfw_response_t res;
-    cfw_strview_t ct;
+    cfw_strview_t ct = {NULL, 0};
 
     memset(&res, 0, sizeof(res));
     res.headers = headers;
@@ -126,8 +126,8 @@ static int test_error_content_type_not_duplicated(void)
 {
     cfw_http_header_t headers[8];
     cfw_response_t res;
-    cfw_strview_t name;
-    cfw_strview_t value;
+    cfw_strview_t name = {NULL, 0};
+    cfw_strview_t value = {NULL, 0};
 
     memset(&res, 0, sizeof(res));
     res.headers = headers;
@@ -152,7 +152,7 @@ static cfw_status_t cfw_test_run_dispatch(cfw_dispatch_t *dispatch,
 {
     cfw_http_request_head_t head;
     cfw_span_t body;
-    cfw_strview_t view;
+    cfw_strview_t view = {NULL, 0};
     cfw_status_t st;
 
     view = cfw_test_sv(head_text);
@@ -175,7 +175,7 @@ static int test_error_handler_via_dispatch(void)
     cfw_http_header_t res_headers[16];
     cfw_route_param_t params[8];
     cfw_response_t res;
-    cfw_strview_t ct;
+    cfw_strview_t ct = {NULL, 0};
     static const char head_miss[] =
         "GET /missing HTTP/1.1\r\n"
         "Host: example.com\r\n"

@@ -8,7 +8,7 @@
 
 static cfw_strview_t cfw_test_sv(const char *text)
 {
-    cfw_strview_t view;
+    cfw_strview_t view = {NULL, 0};
     cfw_strview_from_cstr(&view, text);
     return view;
 }
@@ -147,7 +147,7 @@ static int test_sec_headers_emit(void)
     cfw_http_header_t res_headers[16];
     cfw_route_param_t params[8];
     cfw_response_t res;
-    cfw_strview_t value;
+    cfw_strview_t value = {NULL, 0};
     static const char head[] =
         "GET /app HTTP/1.1\r\n"
         "Host: example.com\r\n"

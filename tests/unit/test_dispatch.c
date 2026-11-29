@@ -845,7 +845,7 @@ static int test_dispatch_request_id_generate_echo(void)
     cfw_response_t res;
     cfw_dispatch_request_info_t info;
     char id_buf[CFW_REQUEST_ID_MAX + 1];
-    cfw_strview_t echoed;
+    cfw_strview_t echoed = {NULL, 0};
     static const char head[] = "GET /x HTTP/1.1\r\n\r\n";
 
     CFW_TEST_ASSERT_TRUE(arena != NULL);
@@ -897,7 +897,7 @@ static int test_dispatch_request_id_adopt(void)
     cfw_http_header_t res_headers[8];
     cfw_route_param_t params[8];
     cfw_response_t res;
-    cfw_strview_t echoed;
+    cfw_strview_t echoed = {NULL, 0};
     static const char head_ok[] =
         "GET /x HTTP/1.1\r\n"
         "X-Request-Id: abc-123_XYZ\r\n"
@@ -1036,7 +1036,7 @@ static int test_dispatch_request_id_custom_and_init(void)
     cfw_http_header_t res_headers[8];
     cfw_route_param_t params[8];
     cfw_response_t res;
-    cfw_strview_t echoed;
+    cfw_strview_t echoed = {NULL, 0};
     static const char head[] =
         "GET /x HTTP/1.1\r\n"
         "X-Correlation-ID: corr-42\r\n"

@@ -8,7 +8,7 @@
 
 static cfw_strview_t cfw_test_sv(const char *text)
 {
-    cfw_strview_t view;
+    cfw_strview_t view = {NULL, 0};
     cfw_strview_from_cstr(&view, text);
     return view;
 }
@@ -39,7 +39,7 @@ static cfw_status_t cfw_test_body_field_get(
 
 static int test_validate_u64_i64(void)
 {
-    cfw_strview_t text;
+    cfw_strview_t text = {NULL, 0};
     uint64_t u;
     int64_t s;
 
