@@ -5,6 +5,7 @@
 #include "private/http_fields.h"
 
 #include <cfw/random.h>
+#include <cfw/validate.h>
 
 #include <stdint.h>
 #include <string.h>
@@ -71,12 +72,66 @@ cfw_status_t cfw_dispatch_init(cfw_dispatch_t *dispatch, cfw_arena_t *arena,
     return CFW_OK;
 }
 
-cfw_status_t cfw_dispatch_add_route(cfw_dispatch_t *dispatch,
-                                    cfw_http_method_t method,
-                                    const cfw_strview_t *pattern,
-                                    cfw_handler_fn handler, void *user)
+/* Copies a caller-supplied route policy into dispatch arena storage.
+ * Returns CFW_OK with binding->policy populated, or an error status.
+ * `policy` may be NULL (zeroed result). */
+static cfw_status_t cfw_dispatch_policy_copy(
+    cfw_dispatch_t *dispatch, cfw_route_binding_t *binding,
+    const cfw_route_policy_t *policy)
+{
+    size_t i;
+    size_t strings_size = 0;
+    cfw_strview_t *types = NULL;
+    char *blob = NULL;
+    char *w;
+
+    memset(&binding->policy, 0, sizeof(binding->policy));
+    if (policy == NULL) {
+        return CFW_OK;
+    }
+    if (policy->content_type_count != 0) {
+        if (policy->content_types == NULL) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        for (i = 0; i < policy->content_type_count; i++) {
+            const cfw_strview_t *t = &policy->content_types[i];
+            if (t->data == NULL || t->size == 0 ||
+                t->size > SIZE_MAX - strings_size) {
+                return CFW_ERROR_INVALID_ARGUMENT;
+            }
+            strings_size += t->size;
+        }
+        if (cfw_arena_alloc(dispatch->arena,
+                            policy->content_type_count *
+                                sizeof(*types),
+                            (void **)&types) != CFW_OK ||
+            (strings_size != 0 &&
+             cfw_arena_alloc(dispatch->arena, strings_size,
+                             (void **)&blob) != CFW_OK)) {
+            return CFW_ERROR_NOMEM;
+        }
+        w = blob;
+        for (i = 0; i < policy->content_type_count; i++) {
+            const cfw_strview_t *t = &policy->content_types[i];
+            memcpy(w, t->data, t->size);
+            types[i].data = w;
+            types[i].size = t->size;
+            w += t->size;
+        }
+        binding->policy.content_types = types;
+        binding->policy.content_type_count = policy->content_type_count;
+    }
+    binding->policy.max_body_bytes = policy->max_body_bytes;
+    return CFW_OK;
+}
+
+static cfw_status_t cfw_dispatch_bind_route(
+    cfw_dispatch_t *dispatch, cfw_http_method_t method,
+    const cfw_strview_t *pattern, cfw_handler_fn handler, void *user,
+    const cfw_route_policy_t *policy)
 {
     cfw_route_binding_t *binding = NULL;
+    cfw_status_t st;
 
     if (dispatch == NULL || dispatch->router == NULL || pattern == NULL ||
         handler == NULL) {
@@ -88,8 +143,30 @@ cfw_status_t cfw_dispatch_add_route(cfw_dispatch_t *dispatch,
     }
     binding->handler = handler;
     binding->user = user;
+    st = cfw_dispatch_policy_copy(dispatch, binding, policy);
+    if (st != CFW_OK) {
+        return st;
+    }
     return cfw_router_add_ex(dispatch->router, method, pattern, user,
                              binding, NULL);
+}
+
+cfw_status_t cfw_dispatch_add_route(cfw_dispatch_t *dispatch,
+                                    cfw_http_method_t method,
+                                    const cfw_strview_t *pattern,
+                                    cfw_handler_fn handler, void *user)
+{
+    return cfw_dispatch_bind_route(dispatch, method, pattern, handler,
+                                   user, NULL);
+}
+
+cfw_status_t cfw_dispatch_add_route_policy(
+    cfw_dispatch_t *dispatch, cfw_http_method_t method,
+    const cfw_strview_t *pattern, cfw_handler_fn handler, void *user,
+    const cfw_route_policy_t *policy)
+{
+    return cfw_dispatch_bind_route(dispatch, method, pattern, handler,
+                                   user, policy);
 }
 
 cfw_status_t cfw_dispatch_use(cfw_dispatch_t *dispatch,
@@ -207,6 +284,46 @@ static cfw_status_t cfw_dispatch_route_miss(const cfw_dispatch_t *dispatch,
                              CFW_HTTP_STATUS_NOT_FOUND);
 }
 
+/* ADR 0084 route policy gate. Returns the HTTP status hint for a
+ * violation, or 0 when the request passes. Runs after the middleware
+ * chain, immediately before the route handler. */
+static unsigned cfw_dispatch_policy_hint(const cfw_request_t *req,
+                                         const cfw_route_policy_t *policy)
+{
+    size_t i;
+    cfw_strview_t ct_name;
+    cfw_strview_t value;
+    cfw_strview_t essence;
+    int has_ct;
+
+    if (policy->max_body_bytes != 0 &&
+        req->body.size > policy->max_body_bytes) {
+        return CFW_HTTP_STATUS_PAYLOAD_TOO_LARGE;
+    }
+    if (policy->content_type_count == 0) {
+        return 0;
+    }
+    cfw_strview_from_cstr(&ct_name, "Content-Type");
+    has_ct = cfw_request_header(req, &ct_name, &value) == CFW_OK;
+    if (req->body.size == 0 && !has_ct) {
+        return 0;
+    }
+    if (!has_ct) {
+        return CFW_HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE;
+    }
+    cfw_content_type_essence(&value, &essence);
+    for (i = 0; i < policy->content_type_count; i++) {
+        int eq = 0;
+        if (cfw_strview_equal_nocase(&essence,
+                                     &policy->content_types[i],
+                                     &eq) == CFW_OK &&
+            eq) {
+            return 0;
+        }
+    }
+    return CFW_HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE;
+}
+
 static cfw_status_t cfw_dispatch_chain_next(cfw_dispatch_frame_t *frame)
 {
     const cfw_dispatch_t *dispatch = frame->dispatch;
@@ -225,6 +342,13 @@ static cfw_status_t cfw_dispatch_chain_next(cfw_dispatch_frame_t *frame)
         const cfw_route_binding_t *binding =
             (const cfw_route_binding_t *)frame->req->match.ex;
         if (binding != NULL) {
+            unsigned hint = cfw_dispatch_policy_hint(
+                frame->req, &binding->policy);
+            if (hint != 0) {
+                return cfw_dispatch_fail(dispatch, frame->req,
+                                         frame->res,
+                                         (cfw_http_status_t)hint);
+            }
             return binding->handler(frame->req, frame->res,
                                     binding->user);
         }

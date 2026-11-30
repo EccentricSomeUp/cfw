@@ -151,6 +151,15 @@ CFW_API cfw_status_t cfw_validate_body_field_get(
     const cfw_request_t *req, const cfw_strview_t *name,
     const cfw_validate_scratch_t *scratch, cfw_query_pair_t *pair);
 
+/* Extracts the media essence of a Content-Type field value: the
+ * substring up to the first ';' (parameters), with trailing SP/TAB
+ * trimmed. The result is a view into `content_type` — compare it
+ * case-insensitively (cfw_strview_equal_nocase) against expected
+ * types like "application/json". Used by CFW_VALIDATE_CONTENT_TYPE
+ * and by the dispatch route policy (ADR 0084). */
+CFW_API void cfw_content_type_essence(const cfw_strview_t *content_type,
+                                      cfw_strview_t *essence);
+
 #ifdef __cplusplus
 }
 #endif

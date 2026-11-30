@@ -1203,6 +1203,169 @@ static int test_dispatch_request_out_route_pattern(void)
     return 0;
 }
 
+static int test_dispatch_route_policy(void)
+{
+    cfw_arena_t *arena = cfw_arena_create(16384);
+    cfw_router_t router;
+    cfw_dispatch_t dispatch;
+    cfw_dispatch_options_t options;
+    cfw_test_handler_state handler = {0, CFW_HTTP_STATUS_OK, "ok"};
+    cfw_http_header_t res_headers[8];
+    cfw_route_param_t params[8];
+    cfw_response_t res;
+    cfw_strview_t json_type;
+    cfw_strview_t items_pat;
+    cfw_route_policy_t policy;
+    static const char items_path[] = "/items";
+    static const char head_post_json[] =
+        "POST /items HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n";
+    static const char head_post_json_big[] =
+        "POST /items HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 17\r\n"
+        "\r\n";
+    static const char head_post_text[] =
+        "POST /items HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Type: text/plain\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n";
+    static const char head_post_noct[] =
+        "POST /items HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n";
+    static const char head_get[] =
+        "GET /items HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "\r\n";
+
+    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
+    memset(&options, 0, sizeof(options));
+    options.router = &router;
+    options.handler = cfw_test_handler;
+    options.handler_user = &handler;
+    options.max_middleware = 2;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&dispatch, arena, &options), CFW_OK);
+
+    cfw_strview_from_cstr(&items_pat, items_path);
+    cfw_strview_from_cstr(&json_type, "application/json");
+    memset(&policy, 0, sizeof(policy));
+    policy.max_body_bytes = 16;
+    policy.content_types = &json_type;
+    policy.content_type_count = 1;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route_policy(
+                           &dispatch, CFW_HTTP_METHOD_POST, &items_pat,
+                           cfw_test_handler, &handler, &policy),
+                       CFW_OK);
+    /* Same path, GET without policy: bodyless requests pass. */
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(
+                           &dispatch, CFW_HTTP_METHOD_GET, &items_pat,
+                           cfw_test_handler, &handler),
+                       CFW_OK);
+
+    /* Allowed: matching media essence with parameters, small body. */
+    CFW_TEST_ASSERT_EQ(cfw_test_dispatch_run(
+                           &dispatch, head_post_json, "{}", res_headers, 8,
+                           params, 8, &res),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(res.status, CFW_HTTP_STATUS_OK);
+    CFW_TEST_ASSERT_EQ(handler.calls, 1);
+
+    /* 415: disallowed media type. */
+    CFW_TEST_ASSERT_EQ(cfw_test_dispatch_run(
+                           &dispatch, head_post_text, "hi", res_headers, 8,
+                           params, 8, &res),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(res.status, CFW_HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE);
+    CFW_TEST_ASSERT_EQ(handler.calls, 1);
+
+    /* 415: body present but no Content-Type. */
+    CFW_TEST_ASSERT_EQ(cfw_test_dispatch_run(
+                           &dispatch, head_post_noct, "hi", res_headers, 8,
+                           params, 8, &res),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(res.status, CFW_HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE);
+    CFW_TEST_ASSERT_EQ(handler.calls, 1);
+
+    /* 413: body over the cap (with an allowed Content-Type). */
+    CFW_TEST_ASSERT_EQ(cfw_test_dispatch_run(
+                           &dispatch, head_post_json_big,
+                           "0123456789abcdefg", res_headers, 8, params, 8,
+                           &res),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(res.status, CFW_HTTP_STATUS_PAYLOAD_TOO_LARGE);
+    CFW_TEST_ASSERT_EQ(handler.calls, 1);
+
+    /* Bodyless GET on the unpolicied route still works. */
+    CFW_TEST_ASSERT_EQ(cfw_test_dispatch_run(
+                           &dispatch, head_get, NULL, res_headers, 8, params,
+                           8, &res),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(res.status, CFW_HTTP_STATUS_OK);
+    CFW_TEST_ASSERT_EQ(handler.calls, 2);
+
+    cfw_arena_destroy(arena);
+    return 0;
+}
+
+static int test_dispatch_route_policy_validation(void)
+{
+    cfw_arena_t *arena = cfw_arena_create(8192);
+    cfw_router_t router;
+    cfw_dispatch_t dispatch;
+    cfw_dispatch_options_t options;
+    cfw_test_handler_state handler = {0, CFW_HTTP_STATUS_OK, "ok"};
+    cfw_route_policy_t policy;
+    cfw_strview_t empty = {NULL, 0};
+    cfw_strview_t types[1];
+    static const char pattern[] = "/x";
+    cfw_strview_t pat;
+
+    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
+    memset(&options, 0, sizeof(options));
+    options.router = &router;
+    options.handler = cfw_test_handler;
+    options.handler_user = &handler;
+    options.max_middleware = 1;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&dispatch, arena, &options), CFW_OK);
+    cfw_strview_from_cstr(&pat, pattern);
+
+    /* NULL policy is accepted (equivalent to add_route). */
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route_policy(
+                           &dispatch, CFW_HTTP_METHOD_GET, &pat,
+                           cfw_test_handler, &handler, NULL),
+                       CFW_OK);
+
+    /* content_types NULL with nonzero count is invalid. */
+    memset(&policy, 0, sizeof(policy));
+    policy.content_type_count = 1;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route_policy(
+                           &dispatch, CFW_HTTP_METHOD_POST, &pat,
+                           cfw_test_handler, &handler, &policy),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Empty type string is invalid. */
+    types[0] = empty;
+    memset(&policy, 0, sizeof(policy));
+    policy.content_types = types;
+    policy.content_type_count = 1;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route_policy(
+                           &dispatch, CFW_HTTP_METHOD_POST, &pat,
+                           cfw_test_handler, &handler, &policy),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    cfw_arena_destroy(arena);
+    return 0;
+}
+
 const cfw_test_case cfw_test_dispatch_cases[] = {
     {"dispatch_basic", test_dispatch_basic},
     {"dispatch_middleware_order_cancel", test_dispatch_middleware_order_cancel},
@@ -1224,5 +1387,8 @@ const cfw_test_case cfw_test_dispatch_cases[] = {
      test_dispatch_request_id_copy_out_truncation},
     {"dispatch_request_out_route_pattern",
      test_dispatch_request_out_route_pattern},
+    {"dispatch_route_policy", test_dispatch_route_policy},
+    {"dispatch_route_policy_validation",
+     test_dispatch_route_policy_validation},
     {NULL, NULL},
 };

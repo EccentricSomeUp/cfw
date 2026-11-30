@@ -65,6 +65,28 @@ typedef struct cfw_dispatch_middleware {
     void *user;
 } cfw_dispatch_middleware_t;
 
+/* Declarative per-route request policy (ADR 0084), enforced by
+ * dispatch after the middleware chain and immediately before the
+ * route handler. A zeroed policy (or NULL at registration) imposes
+ * no constraints. Strings in content_types are copied into dispatch
+ * storage at registration and need not outlive the call. */
+typedef struct cfw_route_policy {
+    /* Reject requests whose decoded body exceeds this many bytes with
+     * 413 Payload Too Large. 0 = no limit; transport-level body caps
+     * still apply. The body is fully buffered before dispatch, so
+     * this refines rather than replaces transport limits. */
+    uint64_t max_body_bytes;
+    /* When non-NULL with content_type_count > 0, a request that
+     * carries a body or declares a Content-Type header must present
+     * a Content-Type whose media essence (parameters stripped, OWS
+     * trimmed, case-insensitive — see cfw_content_type_essence)
+     * equals one of these values; otherwise 415 Unsupported Media
+     * Type. Requests with neither a body nor a Content-Type header
+     * pass. */
+    const cfw_strview_t *content_types;
+    size_t content_type_count;
+} cfw_route_policy_t;
+
 /* Per-route handler binding installed by cfw_dispatch_add_route. When a
  * matched route carries a binding (match.ex), it overrides the dispatch
  * default handler. WARNING: dispatch interprets ANY non-NULL match.ex
@@ -73,6 +95,10 @@ typedef struct cfw_dispatch_middleware {
 typedef struct cfw_route_binding {
     cfw_handler_fn handler;
     void *user;
+    /* Per-route request policy (ADR 0084). content_types points into
+     * dispatch arena storage; a zeroed policy imposes no constraints.
+     * Appended per the struct-extension convention. */
+    cfw_route_policy_t policy;
 } cfw_route_binding_t;
 
 /* Pull-style streaming body source. Each call fills *chunk with the
@@ -287,6 +313,17 @@ CFW_API cfw_status_t cfw_dispatch_add_route(cfw_dispatch_t *dispatch,
                                             const cfw_strview_t *pattern,
                                             cfw_handler_fn handler,
                                             void *user);
+
+/* Extended route registration carrying an optional per-route request
+ * policy (ADR 0084). `policy` may be NULL or all-zero, equivalent to
+ * cfw_dispatch_add_route. Policy violations produce 413/415 through
+ * the dispatch error handler after middleware has run. Returns
+ * CFW_ERROR_INVALID_ARGUMENT for malformed policies (content_types
+ * NULL with nonzero count, or empty type strings). */
+CFW_API cfw_status_t cfw_dispatch_add_route_policy(
+    cfw_dispatch_t *dispatch, cfw_http_method_t method,
+    const cfw_strview_t *pattern, cfw_handler_fn handler, void *user,
+    const cfw_route_policy_t *policy);
 
 /* Runs one request through routing, middleware, and the handler.
  *

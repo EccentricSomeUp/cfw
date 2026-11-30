@@ -205,6 +205,11 @@ concern.
 
 Candidates, each gated on its own ADR and audit pass:
 
+- Declarative per-route body-size and content-type policy extending the
+  phase-8 validation helpers — met (ADR 0084:
+  `cfw_dispatch_add_route_policy` + `cfw_route_policy_t`, 413/415 via
+  the dispatch error handler, `cfw_content_type_essence` shared with
+  `CFW_VALIDATE_CONTENT_TYPE`)
 - HTTP/2 server support (h2c upgrade and TLS ALPN) as an opt-in module:
   HPACK encode/decode, connection state machine, flow control, stream
   prioritization, and CONTINUATION-flooding defenses. The existing

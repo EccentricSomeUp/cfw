@@ -58,6 +58,18 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   W3C traceparent helpers, audit route-pattern field, ops docs.
 - ADR 0081 scopes the Phase 9 application-facing security primitives
   (session tokens, CSRF helpers, in-memory rate limiting).
+- `cfw/validate.h`: `cfw_content_type_essence()` extracts a
+  Content-Type field value's media essence (parameters stripped, OWS
+  trimmed) for case-insensitive comparison — shared by
+  `CFW_VALIDATE_CONTENT_TYPE` and the new route policy.
+- `cfw_dispatch_add_route_policy()` + `cfw_route_policy_t` (ADR 0084):
+  declarative per-route request policy enforced after middleware and
+  before the route handler — `max_body_bytes` rejects oversized
+  decoded bodies with 413, and a `content_types` allowlist rejects
+  mismatched or undeclared media types with 415 (bodyless,
+  Content-Type-free requests pass). Policy strings are copied into
+  dispatch storage at registration; violations flow through the
+  dispatch error handler like any other response.
 - ADR 0083 / Phase 11 supply-chain verification: `scripts/cfw-sbom.sh`
   generates a deterministic CycloneDX 1.5 SBOM attached to every GitHub
   release; `SECURITY.md` publishes the private vulnerability-reporting

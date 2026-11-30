@@ -9,6 +9,28 @@
 #include <limits.h>
 #include <string.h>
 
+void cfw_content_type_essence(const cfw_strview_t *content_type,
+                              cfw_strview_t *essence)
+{
+    size_t semi = content_type->size;
+    size_t j;
+
+    for (j = 0; j < content_type->size; j++) {
+        if (content_type->data[j] == ';') {
+            semi = j;
+            break;
+        }
+    }
+    essence->data = content_type->data;
+    essence->size = semi;
+    /* Trim trailing OWS before the parameter section. */
+    while (essence->size != 0 &&
+           (essence->data[essence->size - 1] == ' ' ||
+            essence->data[essence->size - 1] == '\t')) {
+        essence->size--;
+    }
+}
+
 static int cfw_validate_rule_shape_ok(const cfw_validate_rule_t *rule)
 {
     int needs_name;
@@ -308,28 +330,10 @@ cfw_status_t cfw_validate_request(
         case CFW_VALIDATE_CONTENT_TYPE: {
             cfw_strview_t ct_name;
             cfw_strview_t essence;
-            size_t semi;
             cfw_strview_from_cstr(&ct_name, "Content-Type");
             st = cfw_request_header(req, &ct_name, &value);
             if (st == CFW_OK) {
-                semi = value.size;
-                {
-                    size_t j;
-                    for (j = 0; j < value.size; j++) {
-                        if (value.data[j] == ';') {
-                            semi = j;
-                            break;
-                        }
-                    }
-                }
-                essence.data = value.data;
-                essence.size = semi;
-                /* Trim trailing OWS before the parameter section. */
-                while (essence.size != 0 &&
-                       (essence.data[essence.size - 1] == ' ' ||
-                        essence.data[essence.size - 1] == '\t')) {
-                    essence.size--;
-                }
+                cfw_content_type_essence(&value, &essence);
                 pass = cfw_strview_equal_nocase(&essence, &rule->value,
                                                 &pass) == CFW_OK &&
                        pass;
