@@ -142,7 +142,7 @@ keeps userspace crypto and behaves identically.
   is already the framework's contract; do not hand the TLS
   connection's fd to other subsystems.
 
-## L7 reverse proxy (ADRs 0096–0100)
+## L7 reverse proxy (ADRs 0096–0101)
 
 `cfw_http_proxy_t` terminates downstream HTTP/1.1 and relays to a
 configured upstream table through a shared `cfw_http_async_client_t`.
@@ -157,6 +157,13 @@ Deploy it with `examples/http_proxy.c` as the reference.
   for `options.upstream_retry_cooldown` (default 30 s, sliding). HTTP
   error statuses do not count: a live upstream returning 500s stays
   in rotation. When every upstream is down the filter is bypassed.
+  Set `options.health_check_path` (e.g. `"/healthz"`) to probe each
+  upstream with `GET` every `health_check_interval` (default 10 s,
+  `health_check_timeout` overrides the probe deadline): a response
+  below 500 clears the cooldown immediately, transport failures and
+  5xx count toward the threshold, and probes keep running while an
+  upstream is down so recovery is detected without waiting for real
+  traffic.
 - **Keep-alive.** `options.client_options.keep_alive` pools upstream
   connections keyed by (remote, host, TLS context); pooled
   connections get one stale-connection retry. Downstream

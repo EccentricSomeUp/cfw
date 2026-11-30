@@ -145,6 +145,12 @@ struct cfw_hp_upstream {
      * and the deadline until which the upstream is skipped. */
     size_t consecutive_failures;
     cfw_timepoint_t down_deadline;
+    /* Active probes (ADR 0101): owner back-pointer so the async done
+     * callback can recover the proxy, next eligible dispatch, and
+     * in-flight marker (at most one probe per upstream). */
+    struct cfw_http_proxy *owner;
+    cfw_timepoint_t probe_deadline;
+    int probe_inflight;
 };
 
 struct cfw_http_proxy {
@@ -166,6 +172,11 @@ struct cfw_http_proxy {
     cfw_http_async_options_t client_options;
     uint64_t max_request_body_size;
     size_t out_buffer_size;
+    /* Active health probes (ADR 0101); health_check_path NULL
+     * disables. Owned copy of options.health_check_path. */
+    char *health_check_path;
+    cfw_duration_t health_check_interval;
+    cfw_duration_t health_check_timeout;
     cfw_http1_server_options_t http_opts;
     cfw_duration_t idle_timeout;
     cfw_duration_t step_quantum;
@@ -653,6 +664,9 @@ static cfw_status_t cfw_hp_build_head_only(cfw_hp_conn_t *conn,
 
 static void cfw_hp_service_write(cfw_hp_conn_t *conn);
 static void cfw_hp_conn_orphan(cfw_hp_conn_t *conn);
+static void cfw_hp_upstream_note_failure(cfw_http_proxy_t *proxy,
+                                         struct cfw_hp_upstream *up);
+static void cfw_hp_upstream_note_success(struct cfw_hp_upstream *up);
 
 /* Serializes the downstream response head as soon as the upstream
  * head arrives (async head_sink; ADR 0097). Framing is translated,
@@ -830,19 +844,9 @@ static void cfw_hp_on_done(void *user,
         struct cfw_hp_upstream *up =
             &conn->proxy->upstreams[conn->upstream_idx];
         if (res->status == CFW_OK) {
-            up->consecutive_failures = 0;
+            cfw_hp_upstream_note_success(up);
         } else {
-            cfw_timepoint_t now;
-            up->consecutive_failures++;
-            if (up->consecutive_failures >=
-                    conn->proxy->upstream_failure_threshold &&
-                cfw_time_now(&now) == CFW_OK &&
-                cfw_timepoint_add(&now,
-                                  &conn->proxy->upstream_retry_cooldown,
-                                  &up->down_deadline) != CFW_OK) {
-                memset(&up->down_deadline, 0,
-                       sizeof(up->down_deadline));
-            }
+            cfw_hp_upstream_note_failure(conn->proxy, up);
         }
     }
 
@@ -970,6 +974,30 @@ static cfw_status_t cfw_hp_req_source(void *user, void *buf,
 /* Upstream request dispatch                                            */
 /* ------------------------------------------------------------------ */
 
+/* Records a transport-level upstream failure against the ADR 0099
+ * counters: consecutive failures past the threshold mark the
+ * upstream down for the cooldown. Shared by proxied requests and
+ * health probes (ADR 0101). */
+static void cfw_hp_upstream_note_failure(cfw_http_proxy_t *proxy,
+                                         struct cfw_hp_upstream *up)
+{
+    cfw_timepoint_t now;
+    up->consecutive_failures++;
+    if (up->consecutive_failures >= proxy->upstream_failure_threshold &&
+        cfw_time_now(&now) == CFW_OK &&
+        cfw_timepoint_add(&now, &proxy->upstream_retry_cooldown,
+                          &up->down_deadline) != CFW_OK) {
+        memset(&up->down_deadline, 0, sizeof(up->down_deadline));
+    }
+}
+
+/* Clears the failure state after a healthy exchange or probe. */
+static void cfw_hp_upstream_note_success(struct cfw_hp_upstream *up)
+{
+    up->consecutive_failures = 0;
+    memset(&up->down_deadline, 0, sizeof(up->down_deadline));
+}
+
 /* True while the upstream is inside its failure cooldown (ADR 0099).
  * A zero deadline (never failed) is always eligible. */
 static int cfw_hp_upstream_down(const struct cfw_hp_upstream *up)
@@ -983,6 +1011,78 @@ static int cfw_hp_upstream_down(const struct cfw_hp_upstream *up)
         return 0;
     }
     return !expired;
+}
+
+/* ------------------------------------------------------------------ */
+/* Active upstream health probes (ADR 0101)                             */
+/* ------------------------------------------------------------------ */
+
+/* Probe completion: a full response below 500 marks the upstream
+ * healthy (clears the ADR 0099 cooldown immediately); a transport
+ * failure or 5xx feeds the same failure counters as proxied
+ * requests. */
+static void cfw_hp_probe_done(void *user,
+                              const cfw_http_async_result_t *res)
+{
+    struct cfw_hp_upstream *up = (struct cfw_hp_upstream *)user;
+    cfw_http_proxy_t *proxy = up->owner;
+
+    up->probe_inflight = 0;
+    if (proxy == NULL) {
+        return;
+    }
+    if (res->status == CFW_OK && res->head.status_code < 500) {
+        cfw_hp_upstream_note_success(up);
+    } else {
+        cfw_hp_upstream_note_failure(proxy, up);
+    }
+}
+
+/* Dispatches due probes through the shared async client. Called once
+ * per step before the client pump so accepted probes start promptly;
+ * deadlines are paced from dispatch so a hung probe cannot compress
+ * the schedule, and a full pending queue simply retries next step. */
+static void cfw_hp_probes_tick(cfw_http_proxy_t *proxy)
+{
+    cfw_timepoint_t now;
+    size_t i;
+
+    if (proxy->health_check_path == NULL ||
+        cfw_time_now(&now) != CFW_OK) {
+        return;
+    }
+    for (i = 0; i < proxy->upstream_count; i++) {
+        struct cfw_hp_upstream *up = &proxy->upstreams[i];
+        cfw_http_async_request_t req;
+        cfw_status_t st;
+        int expired = 0;
+
+        if (up->probe_inflight ||
+            cfw_deadline_expired(&up->probe_deadline, &expired) !=
+                CFW_OK ||
+            !expired) {
+            continue;
+        }
+        memset(&req, 0, sizeof(req));
+        req.remote = &up->addr;
+        req.host = up->host;
+        req.tls_ctx = up->tls_ctx;
+        req.method = CFW_HTTP_METHOD_GET;
+        req.target = proxy->health_check_path;
+        req.timeout = proxy->health_check_timeout;
+        req.user = up;
+        req.done = cfw_hp_probe_done;
+        st = cfw_http_async_perform(proxy->client, &req);
+        if (st != CFW_OK) {
+            continue; /* deadline stays expired: retry next step */
+        }
+        up->probe_inflight = 1;
+        if (cfw_timepoint_add(&now, &proxy->health_check_interval,
+                              &up->probe_deadline) != CFW_OK) {
+            memset(&up->probe_deadline, 0,
+                   sizeof(up->probe_deadline));
+        }
+    }
 }
 
 /* Picks an upstream index honouring the health filter when
@@ -1710,7 +1810,11 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
     if (out == NULL || options == NULL ||
         options->upstreams == NULL || options->upstream_count == 0 ||
         options->upstream_count > CFW_HP_MAX_UPSTREAMS ||
-        (options->ipv6 != 0 && options->ipv6 != 1)) {
+        (options->ipv6 != 0 && options->ipv6 != 1) ||
+        (options->health_check_path != NULL &&
+         options->health_check_path[0] != '\0' &&
+         (options->health_check_path[0] != '/' ||
+          strlen(options->health_check_path) > 512u))) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
 
@@ -1770,6 +1874,25 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
         return CFW_ERROR_INVALID_ARGUMENT;
     }
     proxy->client_options = options->client_options;
+    proxy->health_check_interval = options->health_check_interval;
+    if (proxy->health_check_interval.nanoseconds == 0 &&
+        cfw_duration_from_millis(10000,
+                                 &proxy->health_check_interval) !=
+            CFW_OK) {
+        free(proxy);
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    proxy->health_check_timeout = options->health_check_timeout;
+    if (options->health_check_path != NULL &&
+        options->health_check_path[0] != '\0') {
+        proxy->health_check_path =
+            malloc(strlen(options->health_check_path) + 1u);
+        if (proxy->health_check_path == NULL) {
+            free(proxy);
+            return CFW_ERROR_NOMEM;
+        }
+        strcpy(proxy->health_check_path, options->health_check_path);
+    }
     if (options->tls_ctx != NULL && !CFW_HAVE_TLS) {
         free(proxy);
         return CFW_ERROR_UNAVAILABLE;
@@ -1813,6 +1936,21 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
         }
         strcpy(dst->host, u->host);
         dst->tls_ctx = u->tls_ctx;
+        dst->owner = proxy;
+    }
+
+    /* First probe per upstream lands one interval after create
+     * (ADR 0101); probing disabled leaves the deadlines zeroed and
+     * the tick returns early. */
+    if (proxy->health_check_path != NULL) {
+        cfw_timepoint_t probe0;
+        if (cfw_time_now(&probe0) == CFW_OK &&
+            cfw_timepoint_add(&probe0, &proxy->health_check_interval,
+                              &probe0) == CFW_OK) {
+            for (i = 0; i < proxy->upstream_count; i++) {
+                proxy->upstreams[i].probe_deadline = probe0;
+            }
+        }
     }
 
     /* Downstream connection slots with per-conn buffers. */
@@ -1897,6 +2035,7 @@ fail:
     if (proxy->pollset != NULL) {
         cfw_pollset_destroy(proxy->pollset);
     }
+    free(proxy->health_check_path);
     cfw_fd_close(&proxy->listener);
     free(proxy);
     return st;
@@ -1925,6 +2064,7 @@ void cfw_http_proxy_destroy(cfw_http_proxy_t *proxy)
         }
         free(proxy->upstreams);
     }
+    free(proxy->health_check_path);
     free(proxy);
 }
 
@@ -1978,6 +2118,10 @@ cfw_status_t cfw_http_proxy_step(cfw_http_proxy_t *proxy,
         CFW_OK) {
         return CFW_ERROR_IO;
     }
+
+    /* Dispatch due health probes (ADR 0101) so accepted ones start
+     * on this iteration's client pump. */
+    cfw_hp_probes_tick(proxy);
 
     /* Pump upstream for up to one quantum; upstream readiness wakes
      * this wait early. */
@@ -2182,4 +2326,18 @@ size_t cfw_http_proxy_connection_count(const cfw_http_proxy_t *proxy)
 uint16_t cfw_http_proxy_port(const cfw_http_proxy_t *proxy)
 {
     return proxy != NULL ? proxy->port : 0;
+}
+
+size_t cfw_http_proxy_upstream_count(const cfw_http_proxy_t *proxy)
+{
+    return proxy != NULL ? proxy->upstream_count : 0;
+}
+
+int cfw_http_proxy_upstream_down(const cfw_http_proxy_t *proxy,
+                                 size_t index)
+{
+    if (proxy == NULL || index >= proxy->upstream_count) {
+        return -1;
+    }
+    return cfw_hp_upstream_down(&proxy->upstreams[index]);
 }

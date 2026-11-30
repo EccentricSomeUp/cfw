@@ -2,7 +2,7 @@
 
 # Audit: keep-alive connection pooling for the async HTTP client (ADR 0095)
 
-- Date: 2026-12-01
+- Date: 2026-11-30
 - Auditor: Devin (agent)
 - Commit: working tree on `main` (pre-commit)
 - Category: memory safety, API misuse/ownership/lifetime, concurrency,

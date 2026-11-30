@@ -2,7 +2,7 @@
 
 # Audit: L7 HTTP/1.1 reverse proxy (ADR 0096)
 
-- Date: 2026-12-01
+- Date: 2026-11-30
 - Auditor: Devin (agent)
 - Commit: working tree on `main` (pre-commit)
 - Category: memory safety, API misuse/ownership/lifetime, concurrency,

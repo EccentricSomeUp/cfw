@@ -877,6 +877,84 @@ cleanup:
     return rc;
 }
 
+/* ADR 0101: active probes mark a dead upstream down without any
+ * proxied request failing, selection skips it, and the query API
+ * reports the state. */
+static int cfw_test_http_proxy_health_probe(void)
+{
+    cfw_hp_upstream_t up[2];
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t c;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    int spins;
+    uint16_t dead_port;
+    cfw_http_proxy_options_t opts;
+    cfw_http_proxy_upstream_t table[2];
+    static const char *req = "GET / HTTP/1.1\r\nhost: h\r\n\r\n";
+    static const char ok_script[] =
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+
+    memset(up, 0, sizeof(up));
+    memset(&opts, 0, sizeof(opts));
+    memset(table, 0, sizeof(table));
+    dead_port = cfw_hp_test_free_port();
+    CFW_HP_ASSERT(dead_port != 0);
+    table[0].host = "127.0.0.1";
+    table[0].port = dead_port; /* nothing listens here */
+    table[1].host = "127.0.0.1";
+    for (spins = 0; spins < 8; spins++) {
+        up[1].httpd.responses[spins] = ok_script;
+    }
+    up[1].httpd.response_count = 8;
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up[1], 0) == 0);
+    table[1].port = up[1].httpd.port;
+
+    opts.upstreams = table;
+    opts.upstream_count = 2;
+    opts.upstream_failure_threshold = 1;
+    opts.upstream_retry_cooldown.nanoseconds = 60000000000ull;
+    opts.health_check_path = "/healthz";
+    opts.health_check_interval.nanoseconds = 300000000ull; /* 300 ms */
+    CFW_HP_ASSERT(cfw_http_proxy_create(&proxy, &opts) == CFW_OK);
+    CFW_HP_ASSERT_EQ(cfw_http_proxy_upstream_count(proxy), 2);
+
+    /* ~1 s of steps: several probe rounds. up0's probes fail to
+     * connect -> down after the first; up1's probes succeed. */
+    for (spins = 0; spins < 1000; spins++) {
+        (void)cfw_http_proxy_step(proxy, NULL);
+        cfw_test_sleep_us(1000);
+        if (cfw_http_proxy_upstream_down(proxy, 0) == 1) {
+            break;
+        }
+    }
+    CFW_HP_ASSERT_EQ(cfw_http_proxy_upstream_down(proxy, 0), 1);
+    CFW_HP_ASSERT_EQ(cfw_http_proxy_upstream_down(proxy, 1), 0);
+    CFW_HP_ASSERT_EQ(cfw_http_proxy_upstream_down(proxy, 2), -1);
+
+    /* A proxied request must land on the healthy upstream even though
+     * round-robin would otherwise visit up0 first. */
+    cfw_fd_init(&c);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &c) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &c, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "200"));
+    /* up1 saw probe requests plus this one. */
+    CFW_HP_ASSERT(
+        atomic_load_explicit(&up[1].httpd.request_count,
+                             memory_order_relaxed) >= 2);
+    rc = 0;
+cleanup:
+    cfw_fd_close(&c);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_upstream_stop(&up[1]);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_proxy_tls_downstream(void);
 #endif
@@ -898,6 +976,8 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
      cfw_test_http_proxy_least_connections},
     {"http_proxy_upstream_health",
      cfw_test_http_proxy_upstream_health},
+    {"http_proxy_health_probe",
+     cfw_test_http_proxy_health_probe},
 #if CFW_HAVE_TLS
     {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
 #endif

@@ -12,6 +12,16 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Active upstream health probes for `cfw_http_proxy_t` (ADR 0101):
+  opt-in `health_check_path`/`health_check_interval`/
+  `health_check_timeout` options send periodic `GET` probes through
+  the shared async client; a complete response below 500 clears the
+  ADR 0099 failure cooldown immediately, while transport failures and
+  5xx feed the same consecutive-failure counters. Probes never count
+  toward least-connections `active`, run while an upstream is down so
+  recovery is detected proactively, and are disabled by default.
+  `cfw_http_proxy_upstream_count`/`cfw_http_proxy_upstream_down`
+  expose the state.
 - Streaming request-body delivery (ADR 0100):
   `cfw_http_async_request_t` gains `body_source`/`body_source_user`
   and `body_mode` for pull-style uploads — `Content-Length` when the

@@ -122,6 +122,19 @@ typedef struct cfw_http_proxy_options {
      * further failure while down. 0 selects 30 seconds. When every
      * upstream is down the health filter is bypassed. */
     cfw_duration_t upstream_retry_cooldown;
+    /* Active upstream health probes (ADR 0101): when non-NULL and
+     * non-empty, each upstream is sent `GET <path>` every
+     * health_check_interval through the shared async client. The
+     * value must be an origin-form target beginning with '/'; the
+     * proxy copies it at create. NULL/empty disables probing.
+     * Point it at a cheap endpoint — probes are real upstream load. */
+    const char *health_check_path;
+    /* Delay between probe starts per upstream; 0 selects 10 seconds.
+     * Only used when health_check_path is set. */
+    cfw_duration_t health_check_interval;
+    /* Per-probe deadline override covering connect, handshake, and
+     * response; 0 selects the client default request_timeout. */
+    cfw_duration_t health_check_timeout;
 } cfw_http_proxy_options_t;
 
 typedef struct cfw_http_proxy cfw_http_proxy_t;
@@ -166,6 +179,15 @@ CFW_API size_t cfw_http_proxy_connection_count(const cfw_http_proxy_t *proxy);
 /* The bound listen port — differs from options.port when 0 was
  * requested (ephemeral). Returns 0 before create succeeds. */
 CFW_API uint16_t cfw_http_proxy_port(const cfw_http_proxy_t *proxy);
+
+/* Number of configured upstreams (0 before create or for NULL). */
+CFW_API size_t cfw_http_proxy_upstream_count(const cfw_http_proxy_t *proxy);
+
+/* Returns 1 while upstream `index` is inside its ADR 0099 failure
+ * cooldown (reactive or probe-confirmed), 0 when eligible, and -1
+ * for an out-of-range index or NULL proxy. */
+CFW_API int cfw_http_proxy_upstream_down(const cfw_http_proxy_t *proxy,
+                                         size_t index);
 
 #ifdef __cplusplus
 }

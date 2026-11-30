@@ -2,7 +2,7 @@
 
 # Audit: asynchronous HTTP/1.1 client (ADR 0094)
 
-- Date: 2026-12-01
+- Date: 2026-11-30
 - Auditor: Devin (agent)
 - Commit: working tree on `main` (pre-commit)
 - Category: parser/protocol state machine, memory safety, concurrency,

@@ -2,7 +2,7 @@
 
 # Audit: streaming response delivery — async client sinks and L7 proxy relay (ADR 0097)
 
-- Date: 2026-12-01
+- Date: 2026-11-30
 - Auditor: Devin (agent)
 - Commit: working tree on `main` (pre-commit)
 - Category: memory safety, API misuse/ownership/lifetime, concurrency,

@@ -257,7 +257,9 @@ Candidates, each gated on its own ADR and audit pass:
   with cooldown (ADR 0099). Request-body streaming landed too
   (ADR 0100: pull-style `body_source` on the async client and
   head-time dispatch with a bounded decoded-body queue in the
-  proxy). Active L7 health probes remain open (own ADR).
+  proxy). Active L7 health probes landed too (ADR 0101: opt-in
+  `health_check_path` probing through the shared async client,
+  feeding the ADR 0099 cooldown with proactive recovery).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 
