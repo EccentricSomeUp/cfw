@@ -47,18 +47,39 @@ static int cfw_test_echo_run(void *arg)
             size_t got = 0;
             size_t off = 0;
 
+            /* Accepted sockets are nonblocking: WOULDBLOCK means
+             * "no data yet", not EOF — retry briefly so a slow
+             * proxy cannot race the first recv into a close. */
             st = cfw_net_recv(&client, buf, sizeof(buf), &got);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                if (atomic_load_explicit(&e->done, memory_order_acquire) !=
+                    0) {
+                    break;
+                }
+                cfw_test_sleep_us(1000);
+                continue;
+            }
             if (st != CFW_OK || got == 0) {
                 break;
             }
             while (off < got) {
                 size_t sent = 0;
                 st = cfw_net_send(&client, buf + off, got - off, &sent);
+                if (st == CFW_ERROR_WOULDBLOCK) {
+                    if (atomic_load_explicit(&e->done,
+                                             memory_order_acquire) != 0) {
+                        break;
+                    }
+                    cfw_test_sleep_us(1000);
+                    continue;
+                }
                 if (st != CFW_OK || sent == 0) {
                     break;
                 }
                 off += sent;
             }
+            /* WOULDBLOCK can only reach here via the done-check
+             * break above; treat it as shutdown. */
             if (st != CFW_OK) {
                 break;
             }
@@ -252,7 +273,7 @@ static int test_proxy_create_validation(void)
 
 static int test_proxy_echo(void)
 {
-    cfw_arena_t *arena;
+    cfw_arena_t *arena = NULL;
     cfw_test_echo_t echo;
     cfw_proxy_t *proxy = NULL;
     cfw_proxy_upstream_t ups[1];
@@ -266,15 +287,26 @@ static int test_proxy_echo(void)
     size_t i;
     int attempts;
     cfw_status_t st;
+    int echo_started = 0;
+    int proxy_started = 0;
+    int failed = 0;
 
     arena = cfw_arena_create(256 * 1024);
-    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    if (arena == NULL) {
+        return 1;
+    }
 
     memset(&echo, 0, sizeof(echo));
-    CFW_TEST_ASSERT_EQ(cfw_test_bind_echo(&echo, &echo_port), CFW_OK);
-    CFW_TEST_ASSERT_EQ(cfw_thread_create(&echo_thread, cfw_test_echo_run,
-                                         &echo),
-                       CFW_OK);
+    if (cfw_test_bind_echo(&echo, &echo_port) != CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (cfw_thread_create(&echo_thread, cfw_test_echo_run, &echo) !=
+        CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
+    echo_started = 1;
 
     memset(ups, 0, sizeof(ups));
     ups[0].host = "127.0.0.1";
@@ -285,28 +317,45 @@ static int test_proxy_echo(void)
     opts.max_connections = 4;
     opts.buffer_size = 1024; /* small: forces multi-quantum splices */
     opts.arena = arena;
-    CFW_TEST_ASSERT_EQ(cfw_proxy_create(&proxy, &opts), CFW_OK);
+    if (cfw_proxy_create(&proxy, &opts) != CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
     proxy_port = cfw_proxy_port(proxy);
-    CFW_TEST_ASSERT_TRUE(proxy_port != 0);
-    CFW_TEST_ASSERT_EQ(cfw_thread_create(&proxy_thread, cfw_test_proxy_run,
-                                         proxy),
-                       CFW_OK);
+    if (proxy_port == 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (cfw_thread_create(&proxy_thread, cfw_test_proxy_run, proxy) !=
+        CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
+    proxy_started = 1;
 
     /* Small roundtrip. */
     memset(small, 'x', sizeof(small));
-    CFW_TEST_ASSERT_EQ(cfw_test_proxy_roundtrip(proxy_port, small,
-                                                sizeof(small)),
-                       0);
+    if (cfw_test_proxy_roundtrip(proxy_port, small, sizeof(small)) !=
+        0) {
+        failed = 1;
+        goto cleanup;
+    }
 
     /* Payload larger than buffer_size exercises wrap/partial paths. */
     large = (char *)malloc(20000);
-    CFW_TEST_ASSERT_TRUE(large != NULL);
+    if (large == NULL) {
+        failed = 1;
+        goto cleanup;
+    }
     for (i = 0; i < 20000; i++) {
         large[i] = (char)('a' + (i % 26));
     }
-    CFW_TEST_ASSERT_EQ(cfw_test_proxy_roundtrip(proxy_port, large, 20000),
-                       0);
+    if (cfw_test_proxy_roundtrip(proxy_port, large, 20000) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
     free(large);
+    large = NULL;
 
     /* Wait for the proxy to observe the client EOF and reap the conn. */
     for (attempts = 0; attempts < 500 &&
@@ -314,27 +363,48 @@ static int test_proxy_echo(void)
          attempts++) {
         cfw_test_sleep_us(1000);
     }
-    CFW_TEST_ASSERT_EQ(cfw_proxy_connection_count(proxy), 0);
+    if (cfw_proxy_connection_count(proxy) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
 
     cfw_proxy_stop(proxy);
-    CFW_TEST_ASSERT_EQ(cfw_proxy_is_stopping(proxy), 1);
+    if (!cfw_proxy_is_stopping(proxy)) {
+        failed = 1;
+    }
     cfw_proxy_stop(proxy); /* idempotent */
     st = cfw_proxy_run(proxy); /* already-stopped run returns OK */
-    CFW_TEST_ASSERT_EQ(st, CFW_OK);
-    CFW_TEST_ASSERT_EQ(cfw_thread_join(&proxy_thread, NULL), CFW_OK);
-    cfw_proxy_destroy(proxy);
+    if (st != CFW_OK) {
+        failed = 1;
+    }
 
-    atomic_store_explicit(&echo.done, 1, memory_order_release);
-    CFW_TEST_ASSERT_EQ(cfw_thread_join(&echo_thread, NULL), CFW_OK);
+cleanup:
+    /* Threads must be joined on every path: the echo thread borrows
+     * this frame's stack, so an early return would race later tests. */
+    if (proxy_started) {
+        cfw_proxy_stop(proxy);
+        cfw_thread_join(&proxy_thread, NULL);
+        proxy_started = 0;
+    }
+    if (proxy != NULL) {
+        cfw_proxy_destroy(proxy);
+        proxy = NULL;
+    }
+    if (echo_started) {
+        atomic_store_explicit(&echo.done, 1, memory_order_release);
+        cfw_thread_join(&echo_thread, NULL);
+    }
     cfw_fd_close(&echo.listener);
-
-    cfw_arena_destroy(arena);
-    return 0;
+    free(large);
+    if (arena != NULL) {
+        cfw_arena_destroy(arena);
+    }
+    return failed;
 }
 
 static int test_proxy_failover(void)
 {
-    cfw_arena_t *arena;
+    cfw_arena_t *arena = NULL;
     cfw_test_echo_t echo;
     cfw_fd_t dead_listener;
     cfw_addr_t dead_addr;
@@ -349,30 +419,40 @@ static int test_proxy_failover(void)
     uint16_t proxy_port = 0;
     char payload[128];
     cfw_status_t st;
+    int echo_started = 0;
+    int proxy_started = 0;
+    int failed = 0;
 
     arena = cfw_arena_create(256 * 1024);
-    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    if (arena == NULL) {
+        return 1;
+    }
 
     memset(&echo, 0, sizeof(echo));
-    CFW_TEST_ASSERT_EQ(cfw_test_bind_echo(&echo, &echo_port), CFW_OK);
-    CFW_TEST_ASSERT_EQ(cfw_thread_create(&echo_thread, cfw_test_echo_run,
-                                         &echo),
-                       CFW_OK);
+    if (cfw_test_bind_echo(&echo, &echo_port) != CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
+    if (cfw_thread_create(&echo_thread, cfw_test_echo_run, &echo) !=
+        CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
+    echo_started = 1;
 
     /* Reserve then release a port so upstream[0] refuses connects. */
     cfw_fd_init(&dead_listener);
-    CFW_TEST_ASSERT_EQ(cfw_addr_any(0, 0, &dead_addr), CFW_OK);
-    CFW_TEST_ASSERT_EQ(
+    if (cfw_addr_any(0, 0, &dead_addr) != CFW_OK ||
         cfw_addr_resolve(&dead_addr, "127.0.0.1", 0,
-                         CFW_ADDR_FAMILY_IPV4),
-        CFW_OK);
-    CFW_TEST_ASSERT_EQ(cfw_net_socket(AF_INET, SOCK_STREAM, 0,
-                                      &dead_listener),
-                       CFW_OK);
-    CFW_TEST_ASSERT_EQ(cfw_net_bind(&dead_listener, &dead_addr), CFW_OK);
-    CFW_TEST_ASSERT_EQ(cfw_net_local_addr(&dead_listener, &dead_local),
-                       CFW_OK);
-    CFW_TEST_ASSERT_EQ(cfw_addr_port(&dead_local, &dead_port), CFW_OK);
+                         CFW_ADDR_FAMILY_IPV4) != CFW_OK ||
+        cfw_net_socket(AF_INET, SOCK_STREAM, 0, &dead_listener) !=
+            CFW_OK ||
+        cfw_net_bind(&dead_listener, &dead_addr) != CFW_OK ||
+        cfw_net_local_addr(&dead_listener, &dead_local) != CFW_OK ||
+        cfw_addr_port(&dead_local, &dead_port) != CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
     cfw_fd_close(&dead_listener);
 
     memset(ups, 0, sizeof(ups));
@@ -386,11 +466,17 @@ static int test_proxy_failover(void)
     opts.max_connections = 4;
     opts.buffer_size = 4096;
     opts.arena = arena;
-    CFW_TEST_ASSERT_EQ(cfw_proxy_create(&proxy, &opts), CFW_OK);
+    if (cfw_proxy_create(&proxy, &opts) != CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
     proxy_port = cfw_proxy_port(proxy);
-    CFW_TEST_ASSERT_EQ(cfw_thread_create(&proxy_thread, cfw_test_proxy_run,
-                                         proxy),
-                       CFW_OK);
+    if (cfw_thread_create(&proxy_thread, cfw_test_proxy_run, proxy) !=
+        CFW_OK) {
+        failed = 1;
+        goto cleanup;
+    }
+    proxy_started = 1;
 
     memset(payload, 'q', sizeof(payload));
     /* Round-robin may land on either upstream; retry until the echo
@@ -407,20 +493,39 @@ static int test_proxy_failover(void)
                 cfw_test_sleep_us(20000);
             }
         }
-        CFW_TEST_ASSERT_TRUE(ok);
+        if (!ok) {
+            failed = 1;
+            goto cleanup;
+        }
     }
 
     cfw_proxy_stop(proxy);
     st = cfw_thread_join(&proxy_thread, NULL);
-    CFW_TEST_ASSERT_EQ(st, CFW_OK);
-    cfw_proxy_destroy(proxy);
+    if (st != CFW_OK) {
+        failed = 1;
+    }
+    proxy_started = 0;
 
-    atomic_store_explicit(&echo.done, 1, memory_order_release);
-    CFW_TEST_ASSERT_EQ(cfw_thread_join(&echo_thread, NULL), CFW_OK);
+cleanup:
+    /* See test_proxy_echo: threads borrow this frame's stack and
+     * must be joined on every path. */
+    if (proxy_started) {
+        cfw_proxy_stop(proxy);
+        cfw_thread_join(&proxy_thread, NULL);
+    }
+    if (proxy != NULL) {
+        cfw_proxy_destroy(proxy);
+    }
+    if (echo_started) {
+        atomic_store_explicit(&echo.done, 1, memory_order_release);
+        cfw_thread_join(&echo_thread, NULL);
+    }
     cfw_fd_close(&echo.listener);
-
-    cfw_arena_destroy(arena);
-    return 0;
+    cfw_fd_close(&dead_listener);
+    if (arena != NULL) {
+        cfw_arena_destroy(arena);
+    }
+    return failed;
 }
 
 const cfw_test_case cfw_test_proxy_cases[] = {

@@ -69,7 +69,9 @@ struct cfw_proxy {
     cfw_proxy_conn_t *conns;
     size_t max_connections;
     size_t buffer_size;
-    size_t active;
+    /* Read by cfw_proxy_connection_count from any thread while the
+     * run loop mutates it — must stay atomic. */
+    _Atomic size_t active;
     size_t rr;
     cfw_timepoint_t last_active;
     cfw_proxy_stop_flag_t stopping;
@@ -122,8 +124,9 @@ static void cfw_proxy_conn_free(cfw_proxy_t *proxy,
     conn->upstream_idx = 0;
     conn->upstream_tries = 0;
     conn->active = 0;
-    if (proxy->active != 0) {
-        proxy->active--;
+    if (atomic_load_explicit(&proxy->active, memory_order_relaxed) != 0) {
+        atomic_fetch_sub_explicit(&proxy->active, (size_t)1,
+                                  memory_order_acq_rel);
     }
 }
 
@@ -297,7 +300,8 @@ static void cfw_proxy_accept(cfw_proxy_t *proxy)
         conn->state = CFW_PROXY_CONN_CONNECTING;
         conn->upstream_idx = proxy->rr++ % proxy->upstream_count;
         conn->upstream_tries = 0;
-        proxy->active++;
+        atomic_fetch_add_explicit(&proxy->active, (size_t)1,
+                                  memory_order_acq_rel);
         if (cfw_time_now(&conn->last_active) != CFW_OK) {
             cfw_proxy_conn_free(proxy, conn);
             continue;
@@ -724,7 +728,8 @@ int cfw_proxy_is_stopping(const cfw_proxy_t *proxy)
 
 size_t cfw_proxy_connection_count(const cfw_proxy_t *proxy)
 {
-    return proxy != NULL ? proxy->active : 0;
+    /* Reading an _Atomic object is itself a seq_cst atomic load. */
+    return proxy != NULL ? (size_t)proxy->active : 0;
 }
 
 uint16_t cfw_proxy_port(const cfw_proxy_t *proxy)
