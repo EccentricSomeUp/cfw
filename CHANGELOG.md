@@ -12,6 +12,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Deterministic chaos/fault-injection integration suite (ADR 0106):
+  seven loopback scenarios against a real `cfw_server_t` — RST
+  mid-request, byte-at-a-time head dribble, half-close, pipelined
+  requests then abort, oversized heads, non-HTTP garbage, and
+  connection-ceiling pressure — each verified by a liveness probe.
+  Event-loop stepping is scheduler-driven, so the suite is
+  deterministic under sanitizer builds.
 - Zero-copy file bodies over kTLS-offloaded TLS (ADR 0105): new
   `cfw_tls_sendfile` transport API (requires `CFW_TLS_KTLS_TX`
   engagement, delegates to `SSL_sendfile`) lets `cfw_server` deliver

@@ -151,6 +151,7 @@ add_test(NAME cfw_unit COMMAND cfw_unit_tests)
 add_executable(cfw_integration_tests
     ../src/cfw/pollset.c
     integration/main.c
+    integration/test_chaos.c
     integration/test_http_client.c
     integration/test_http_pipeline.c
     integration/test_ws_client.c

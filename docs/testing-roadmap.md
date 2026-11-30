@@ -49,10 +49,12 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
 
 ### Deterministic fault injection
 
-- **Chaos integration suite.** Drop packets, RST mid-handshake, partial
-  writes, EAGAIN storms, half-close, pipelined-then-abort, slowloris,
-  dribble bodies. Most is scriptable over loopback with `SO_LINGER`,
-  `TCP_NODELAY` toggling, and non-blocking writes — no external dependencies.
+- **Chaos integration suite.** *Landed (ADR 0106):* RST mid-request,
+  dribble head, half-close, pipelined-then-abort, oversized heads,
+  garbage bytes, and connection-ceiling scenarios in
+  `tests/integration/test_chaos.c`, each with a liveness probe.
+  Remaining: drop packets, EAGAIN storms, slowloris bodies, dribble
+  bodies, and TLS-leg variants.
 - **Resource-ceiling assertions as tests.** N concurrent connections,
   oversized heads, infinite chunked streams: assert peak RSS and fd count
   stay under documented bounds. The caps already exist; make the *bounds
