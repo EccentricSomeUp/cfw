@@ -274,11 +274,128 @@ static int test_http1_conn_init_validation(void)
     return 0;
 }
 
+/* Fault-injection transport: returns CFW_ERROR_WOULDBLOCK for a
+ * scripted number of read/write calls, then delegates to the real
+ * socket. Counts close-hook invocations. */
+typedef struct cfw_test_storm {
+    cfw_fd_t *fd;
+    int read_block;
+    int write_block;
+    int close_calls;
+} cfw_test_storm_t;
+
+static cfw_status_t cfw_test_storm_read(void *user, void *buf,
+                                        size_t size, size_t *done)
+{
+    cfw_test_storm_t *storm = user;
+    if (storm->read_block > 0) {
+        storm->read_block--;
+        *done = 0;
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    return cfw_net_recv(storm->fd, buf, size, done);
+}
+
+static cfw_status_t cfw_test_storm_write(void *user, const void *data,
+                                         size_t size, size_t *done)
+{
+    cfw_test_storm_t *storm = user;
+    if (storm->write_block > 0) {
+        storm->write_block--;
+        *done = 0;
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    return cfw_net_send(storm->fd, data, size, done);
+}
+
+static void cfw_test_storm_close(void *user)
+{
+    cfw_test_storm_t *storm = user;
+    storm->close_calls++;
+}
+
+static int test_http1_conn_wouldblock_storm(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    cfw_http1_transport_t transport;
+    cfw_test_storm_t storm;
+    cfw_http1_event_t event;
+    static const char response[] =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    char buffer[256];
+    intptr_t n;
+    int i;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+
+    memset(&storm, 0, sizeof(storm));
+    storm.read_block = 4;
+    storm.write_block = 3;
+    memset(&transport, 0, sizeof(transport));
+    transport.user = &storm;
+    transport.read = cfw_test_storm_read;
+    transport.write = cfw_test_storm_write;
+    transport.close = cfw_test_storm_close;
+    options.transport = &transport;
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+    /* conn_init releases server_fd into conn->fd; the storm delegates
+     * socket I/O through the conn-owned descriptor. */
+    storm.fd = &conn.fd;
+
+    /* Injected read EAGAINs surface as WOULDBLOCK without consuming
+     * state; call next_event directly so each call consumes exactly
+     * one injected block. */
+    for (i = 0; i < 4; i++) {
+        CFW_TEST_ASSERT_EQ(cfw_http1_conn_next_event(&conn, &event),
+                           CFW_ERROR_WOULDBLOCK);
+    }
+    CFW_TEST_ASSERT_EQ(storm.read_block, 0);
+
+    CFW_TEST_ASSERT_EQ(cfw_test_client_send(
+                           &client_fd,
+                           "GET / HTTP/1.1\r\nConnection: close\r\n\r\n"),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_test_conn_next_event(&conn, &event), CFW_OK);
+    CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_HEAD);
+    CFW_TEST_ASSERT_EQ(cfw_test_conn_next_event(&conn, &event), CFW_OK);
+    CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_MESSAGE_DONE);
+
+    /* Injected write EAGAINs leave the queue intact; retries drain it. */
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, response,
+                                             sizeof(response) - 1),
+                       CFW_OK);
+    for (i = 0; i < 3; i++) {
+        CFW_TEST_ASSERT_EQ(cfw_http1_conn_flush(&conn),
+                           CFW_ERROR_WOULDBLOCK);
+        CFW_TEST_ASSERT_TRUE(cfw_http1_conn_pending_out(&conn) > 0);
+    }
+    CFW_TEST_ASSERT_EQ(storm.write_block, 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_flush(&conn), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_pending_out(&conn), 0);
+    CFW_TEST_ASSERT_TRUE(cfw_http1_conn_is_closed(&conn));
+    /* The transport close hook fired exactly once on graceful close. */
+    CFW_TEST_ASSERT_EQ(storm.close_calls, 1);
+
+    n = cfw_test_client_recv(&client_fd, buffer, sizeof(buffer));
+    CFW_TEST_ASSERT_TRUE(n == (intptr_t)(sizeof(response) - 1));
+    CFW_TEST_ASSERT_EQ(memcmp(buffer, response, (size_t)n), 0);
+
+    cfw_http1_conn_free(&conn);
+    cfw_fd_close(&client_fd);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http1_conn_cases[] = {
     {"http1_conn_request_response", test_http1_conn_request_response},
     {"http1_conn_close_after_response", test_http1_conn_close_after_response},
     {"http1_conn_protocol_error", test_http1_conn_protocol_error},
     {"http1_conn_queue_limits", test_http1_conn_queue_limits},
     {"http1_conn_init_validation", test_http1_conn_init_validation},
+    {"http1_conn_wouldblock_storm", test_http1_conn_wouldblock_storm},
     {NULL, NULL},
 };
