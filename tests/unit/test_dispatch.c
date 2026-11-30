@@ -1141,6 +1141,68 @@ static int test_dispatch_request_id_copy_out_truncation(void)
     return 0;
 }
 
+static int test_dispatch_request_out_route_pattern(void)
+{
+    cfw_arena_t *arena = cfw_arena_create(8192);
+    cfw_router_t router;
+    cfw_dispatch_t dispatch;
+    cfw_dispatch_options_t options;
+    cfw_test_handler_state handler = {0, CFW_HTTP_STATUS_OK, "ok"};
+    cfw_http_header_t res_headers[8];
+    cfw_route_param_t params[8];
+    cfw_response_t res;
+    cfw_dispatch_request_out_t dout;
+    cfw_http_request_head_t head;
+    cfw_span_t body;
+    static const char head_matched[] =
+        "GET /items/42 HTTP/1.1\r\n\r\n";
+    static const char head_missed[] =
+        "GET /nope HTTP/1.1\r\n\r\n";
+
+    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_router_add(&router, CFW_HTTP_METHOD_GET,
+                                           "/items/:id", NULL),
+                       0);
+    memset(&options, 0, sizeof(options));
+    options.router = &router;
+    options.handler = cfw_test_handler;
+    options.handler_user = &handler;
+    options.max_middleware = 2;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&dispatch, arena, &options), CFW_OK);
+
+    memset(&body, 0, sizeof(body));
+    memset(&res, 0, sizeof(res));
+    res.headers = res_headers;
+    res.header_capacity = 8;
+
+    /* Matched route reports its registered pattern. */
+    CFW_TEST_ASSERT_EQ(cfw_test_parse_head(head_matched, &head), CFW_OK);
+    memset(&dout, 0xAA, sizeof(dout));
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_request_ex2(
+                           &dispatch, &head, &body, res_headers, 8, params,
+                           8, &res, NULL, &dout),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(dout.route_pattern.size, 10);
+    CFW_TEST_ASSERT_TRUE(memcmp(dout.route_pattern.data, "/items/:id", 10) ==
+                         0);
+
+    /* No match: out is reset to empty (not left as garbage). */
+    CFW_TEST_ASSERT_EQ(cfw_test_parse_head(head_missed, &head), CFW_OK);
+    memset(&res, 0, sizeof(res));
+    res.headers = res_headers;
+    res.header_capacity = 8;
+    memset(&dout, 0xAA, sizeof(dout));
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_request_ex2(
+                           &dispatch, &head, &body, res_headers, 8, params,
+                           8, &res, NULL, &dout),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(dout.route_pattern.size, 0);
+
+    cfw_arena_destroy(arena);
+    return 0;
+}
+
 const cfw_test_case cfw_test_dispatch_cases[] = {
     {"dispatch_basic", test_dispatch_basic},
     {"dispatch_middleware_order_cancel", test_dispatch_middleware_order_cancel},
@@ -1160,5 +1222,7 @@ const cfw_test_case cfw_test_dispatch_cases[] = {
      test_dispatch_request_id_custom_and_init},
     {"dispatch_request_id_copy_out_truncation",
      test_dispatch_request_id_copy_out_truncation},
+    {"dispatch_request_out_route_pattern",
+     test_dispatch_request_out_route_pattern},
     {NULL, NULL},
 };

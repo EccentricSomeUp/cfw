@@ -447,6 +447,33 @@ static int test_route_param_decode(void)
     return 0;
 }
 
+static int test_route_pattern_accessor(void)
+{
+    cfw_arena_t *arena = cfw_arena_create(4096);
+    cfw_router_t router;
+    const cfw_route_t *route = NULL;
+    cfw_strview_t out = cfw_test_sv("");
+
+    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_router_add(&router, CFW_HTTP_METHOD_GET,
+                                           "/users/:id", NULL, &route),
+                       CFW_OK);
+    CFW_TEST_ASSERT_TRUE(route != NULL);
+
+    CFW_TEST_ASSERT_EQ(cfw_route_pattern(route, &out), CFW_OK);
+    CFW_TEST_ASSERT_EQ(out.size, 10);
+    CFW_TEST_ASSERT_TRUE(memcmp(out.data, "/users/:id", 10) == 0);
+
+    CFW_TEST_ASSERT_EQ(cfw_route_pattern(NULL, &out),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_route_pattern(route, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    cfw_arena_destroy(arena);
+    return 0;
+}
+
 const cfw_test_case cfw_test_route_cases[] = {
     {"route_basic_match", test_route_basic_match},
     {"route_root_and_wildcard", test_route_root_and_wildcard},
@@ -456,5 +483,6 @@ const cfw_test_case cfw_test_route_cases[] = {
     {"route_match_param_edge", test_route_match_param_edge},
     {"route_param_decode", test_route_param_decode},
     {"http_target_path", test_http_target_path},
+    {"route_pattern_accessor", test_route_pattern_accessor},
     {NULL, NULL},
 };

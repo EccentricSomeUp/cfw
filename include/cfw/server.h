@@ -196,6 +196,13 @@ typedef struct cfw_request_record {
      * during the callback. Not a security credential. Appended per
      * the struct-extension convention (docs/api-stability.md). */
     cfw_strview_t request_id;
+    /* Registered route pattern (e.g. "/users/:id") when a route
+     * matched, empty otherwise (ADR 0082). Bounded-cardinality
+     * grouping for metrics/logs — prefer this over `target`, which
+     * has unbounded cardinality. Points into router-owned storage —
+     * valid only during the callback. Appended per the
+     * struct-extension convention. */
+    cfw_strview_t route_pattern;
 } cfw_request_record_t;
 
 typedef void (*cfw_request_done_fn)(const cfw_request_record_t *record,

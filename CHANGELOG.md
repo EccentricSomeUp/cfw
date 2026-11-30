@@ -39,6 +39,16 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `cfw_metrics_http_init`/`_observe` record ~15 fixed-series HTTP
   instruments (per-method request counters, 4xx/5xx errors, duration
   histogram, byte totals) intended for the audit hook.
+- `cfw_request_record_t.route_pattern` + `cfw_route_pattern()` +
+  `cfw_dispatch_request_ex2` (ADR 0082): the audit record now carries
+  the matched route's registered pattern — the bounded-cardinality
+  dimension for metrics/log grouping — and `cfw_route_t` retains its
+  pattern text in router storage. `cfw_dispatch_request_ex2` is the
+  additive variant exposing `cfw_dispatch_request_out_t`.
+- `docs/operations.md`: liveness/readiness guidance (readiness may
+  depend on subsystems; liveness must not restart-loop on dependency
+  outages), metrics exposition notes, and request-ID/traceparent
+  correlation pattern.
 - `cfw/trace.h`: W3C Trace Context `traceparent` helpers (ADR 0082) —
   `cfw_traceparent_parse`/`_format`/`_is_valid`/`_generate` validate,
   render, and mint version-00 trace context for application-layer

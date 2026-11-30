@@ -2861,6 +2861,8 @@ typedef struct {
     uint64_t last_response_bytes;
     int last_remote_ok;
     int64_t last_duration_nanos;
+    char last_route_pattern[96];
+    size_t last_route_pattern_len;
 } cfw_test_audit;
 
 typedef struct {
@@ -2895,6 +2897,15 @@ static void cfw_test_audit_done(const cfw_request_record_t *record,
     }
     a->last_remote_ok =
         record->remote_addr != NULL && record->remote_addr->size != 0;
+    a->last_route_pattern_len = 0;
+    if (record->route_pattern.size > 0 &&
+        record->route_pattern.size < sizeof(a->last_route_pattern) &&
+        record->route_pattern.data != NULL) {
+        memcpy(a->last_route_pattern, record->route_pattern.data,
+               record->route_pattern.size);
+        a->last_route_pattern[record->route_pattern.size] = '\0';
+        a->last_route_pattern_len = record->route_pattern.size;
+    }
     (void)cfw_duration_to_nanos(&record->duration,
                                 &a->last_duration_nanos);
 }
@@ -2929,6 +2940,12 @@ static int cfw_test_audit_setup(cfw_test_audit_server *ts,
     cfw_strview_from_cstr(&pattern, "/submit");
     CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts->dispatch,
                                               CFW_HTTP_METHOD_POST,
+                                              &pattern, cfw_test_ok_handler,
+                                              NULL),
+                       CFW_OK);
+    cfw_strview_from_cstr(&pattern, "/items/:id");
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts->dispatch,
+                                              CFW_HTTP_METHOD_GET,
                                               &pattern, cfw_test_ok_handler,
                                               NULL),
                        CFW_OK);
@@ -3040,6 +3057,74 @@ static int test_server_request_audit(void)
                                              "404", &used) > 0);
     CFW_TEST_ASSERT_EQ(ts.audit.calls, 3);
     CFW_TEST_ASSERT_EQ(ts.audit.statuses[2], CFW_HTTP_STATUS_NOT_FOUND);
+
+    cfw_fd_close(&client);
+    cfw_test_audit_teardown(&ts);
+    return 0;
+}
+
+/* Audit route_pattern field (ADR 0082): matched routes report their
+ * registered pattern; misses and pre-dispatch failures report empty. */
+static int test_server_request_audit_route_pattern(void)
+{
+    cfw_test_audit_server ts;
+    cfw_fd_t client;
+    char response[8192];
+    size_t used;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_audit_setup(&ts, NULL,
+                                            (cfw_duration_t){0}), 0);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+
+    /* Matched literal route. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /hello HTTP/1.1\r\n"
+                                     "Host: t\r\n\r\n"),
+                       0);
+    memset(response, 0, sizeof(response));
+    used = 0;
+    CFW_TEST_ASSERT_TRUE(cfw_test_recv_until(&ts.server, &client,
+                                             response, sizeof(response),
+                                             "srv-ok", &used) > 0);
+    CFW_TEST_ASSERT_EQ(ts.audit.calls, 1);
+    CFW_TEST_ASSERT_EQ(ts.audit.last_route_pattern_len, 6);
+    CFW_TEST_ASSERT_TRUE(strcmp(ts.audit.last_route_pattern, "/hello") ==
+                         0);
+
+    /* Parameterized route reports the pattern, not the concrete
+     * path — the bounded-cardinality grouping the field exists for. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /items/42 HTTP/1.1\r\n"
+                                     "Host: t\r\n\r\n"),
+                       0);
+    memset(response, 0, sizeof(response));
+    used = 0;
+    CFW_TEST_ASSERT_TRUE(cfw_test_recv_until(&ts.server, &client,
+                                             response, sizeof(response),
+                                             "srv-ok", &used) > 0);
+    CFW_TEST_ASSERT_EQ(ts.audit.calls, 2);
+    CFW_TEST_ASSERT_EQ(ts.audit.last_route_pattern_len, 10);
+    CFW_TEST_ASSERT_TRUE(strcmp(ts.audit.last_route_pattern,
+                                 "/items/:id") == 0);
+
+    /* POST /submit matches its registered pattern. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "POST /submit HTTP/1.1\r\n"
+                                     "Host: t\r\n"
+                                     "Content-Length: 0\r\n\r\n"),
+                       0);
+    memset(response, 0, sizeof(response));
+    used = 0;
+    CFW_TEST_ASSERT_TRUE(cfw_test_recv_until(&ts.server, &client,
+                                             response, sizeof(response),
+                                             "srv-ok", &used) > 0);
+    CFW_TEST_ASSERT_EQ(ts.audit.calls, 3);
+    CFW_TEST_ASSERT_EQ(ts.audit.last_route_pattern_len, 7);
+    CFW_TEST_ASSERT_TRUE(strcmp(ts.audit.last_route_pattern, "/submit") ==
+                         0);
 
     cfw_fd_close(&client);
     cfw_test_audit_teardown(&ts);
@@ -4495,6 +4580,8 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_upgrade_disabled", test_server_upgrade_disabled},
     {"server_upgrade_send_bound", test_server_upgrade_send_bound},
     {"server_request_audit", test_server_request_audit},
+    {"server_request_audit_route_pattern",
+     test_server_request_audit_route_pattern},
     {"server_request_audit_request_id",
      test_server_request_audit_request_id},
     {"server_request_audit_stream", test_server_request_audit_stream},

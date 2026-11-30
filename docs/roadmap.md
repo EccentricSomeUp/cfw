@@ -167,15 +167,22 @@ concern.
   met (`cfw/ratelimit.h`: fixed-size token-bucket table, LRU eviction,
   documented per-instance/SO_REUSEPORT semantics)
 
-### Phase 10: Observability and operations
+### Phase 10: Observability and operations — met (ADR 0082)
 
 - Structured request/trace context hooks for correlating logs, metrics,
-  and audit events across a request lifecycle
+  and audit events across a request lifecycle — met (ADR 0079 request
+  IDs + `cfw/trace.h` W3C traceparent helpers + `docs/operations.md`
+  correlation pattern)
 - Metrics interface with stable naming guidance and defaults that avoid
-  high-cardinality labels (no raw IDs, tokens, or arbitrary paths)
+  high-cardinality labels (no raw IDs, tokens, or arbitrary paths) — met
+  (`cfw/metrics.h` bounded registry, no label API, `cfw_metrics_http_*`
+  fixed series)
 - Liveness/readiness guidance in deployment docs: readiness may depend on
-  subsystems; liveness must not restart-loop on dependency outages
-- Audit-event schema extension building on the ADR 0055 completion hook
+  subsystems; liveness must not restart-loop on dependency outages — met
+  (`docs/operations.md`)
+- Audit-event schema extension building on the ADR 0055 completion hook —
+  met (`cfw_request_record_t.route_pattern` via `cfw_route_pattern()` +
+  `cfw_dispatch_request_ex2`)
 
 ### Phase 11: Supply chain and verification
 

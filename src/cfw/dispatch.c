@@ -387,6 +387,19 @@ cfw_status_t cfw_dispatch_request_ex(
     size_t param_capacity, cfw_response_t *res,
     const cfw_dispatch_request_info_t *info)
 {
+    return cfw_dispatch_request_ex2(dispatch, head, body, headers,
+                                    header_capacity, params, param_capacity,
+                                    res, info, NULL);
+}
+
+cfw_status_t cfw_dispatch_request_ex2(
+    const cfw_dispatch_t *dispatch, const cfw_http_request_head_t *head,
+    const cfw_span_t *body, cfw_http_header_t *headers,
+    size_t header_capacity, cfw_route_param_t *params,
+    size_t param_capacity, cfw_response_t *res,
+    const cfw_dispatch_request_info_t *info,
+    cfw_dispatch_request_out_t *out)
+{
     cfw_request_t req;
     cfw_http_message_framing_t framing;
     cfw_strview_t path;
@@ -394,6 +407,9 @@ cfw_status_t cfw_dispatch_request_ex(
     cfw_dispatch_frame_t frame;
     cfw_status_t status;
 
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (dispatch == NULL || head == NULL || res == NULL) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
@@ -472,6 +488,9 @@ cfw_status_t cfw_dispatch_request_ex(
     req.params = params;
     req.params_written = req.match.params_written;
     req.route_user = req.match.user;
+    if (out != NULL && req.match.route != NULL) {
+        (void)cfw_route_pattern(req.match.route, &out->route_pattern);
+    }
 
     /* Request-ID resolution and transport copy-out (ADR 0079). */
     cfw_dispatch_resolve_request_id(dispatch, &req);

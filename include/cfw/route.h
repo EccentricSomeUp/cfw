@@ -122,6 +122,14 @@ CFW_API cfw_status_t cfw_route_param_decode(
 
 CFW_API size_t cfw_router_count(const cfw_router_t *router);
 
+/* Returns the registered pattern text of `route` (e.g. "/users/:id")
+ * as a view into router-owned storage — valid while the router (and
+ * its arena) lives. Returns CFW_ERROR_INVALID_ARGUMENT for NULL
+ * arguments. Used by the audit hook's route_pattern field (ADR 0082)
+ * for bounded-cardinality request grouping. */
+CFW_API cfw_status_t cfw_route_pattern(const cfw_route_t *route,
+                                      cfw_strview_t *out);
+
 #ifdef __cplusplus
 }
 #endif

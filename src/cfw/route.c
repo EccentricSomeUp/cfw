@@ -20,6 +20,9 @@ struct cfw_route {
     cfw_route_segment_t *segments;
     size_t segment_count;
     size_t param_count;
+    /* Registered pattern text (arena-owned copy); exposed via
+     * cfw_route_pattern for audit/metrics grouping (ADR 0082). */
+    cfw_strview_t pattern;
     cfw_route_t *next;
 };
 
@@ -254,6 +257,7 @@ cfw_status_t cfw_router_add_ex(cfw_router_t *router,
     route->segments = segments;
     route->segment_count = segment_count;
     route->param_count = param_count;
+    cfw_strview_init(&route->pattern, pattern_copy, pattern->size);
     route->next = NULL;
 
     /* Append to preserve registration-order priority. */
@@ -467,4 +471,13 @@ cfw_status_t cfw_router_add(cfw_router_t *router, cfw_http_method_t method,
 {
     return cfw_router_add_ex(router, method, pattern, user, NULL,
                              out_route);
+}
+
+cfw_status_t cfw_route_pattern(const cfw_route_t *route, cfw_strview_t *out)
+{
+    if (route == NULL || out == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    *out = route->pattern;
+    return CFW_OK;
 }

@@ -194,6 +194,10 @@ struct cfw_server_conn {
     /* Last interest mask registered with the pollset; lets
      * cfw_server_update_conn_interest skip redundant epoll_ctl calls. */
     uint32_t poll_events;
+    /* Matched route pattern for the in-flight request (ADR 0082);
+     * copied into the audit record. Empty when no route matched or
+     * dispatch was never reached. */
+    cfw_strview_t route_pattern;
     intptr_t handle;
     cfw_server_conn_t *next;
 };
@@ -250,6 +254,7 @@ static void cfw_server_emit_request_done(cfw_server_t *server,
     record.upgraded = upgraded;
     cfw_strview_init(&record.request_id, conn->request_id,
                      strlen(conn->request_id));
+    record.route_pattern = conn->route_pattern;
     server->options.request_done(&record, server->options.request_done_user);
 }
 
@@ -574,6 +579,7 @@ static void cfw_server_handle_done(cfw_server_t *server,
     cfw_response_t res;
     cfw_request_t req_view;
     cfw_dispatch_request_info_t info;
+    cfw_dispatch_request_out_t dout;
     char date[30];
     size_t written = 0;
     cfw_status_t st;
@@ -605,10 +611,16 @@ static void cfw_server_handle_done(cfw_server_t *server,
         conn->upload = NULL;
     }
 
-    st = cfw_dispatch_request_ex(server->options.dispatch, &conn->head,
-                                 &body, conn->headers,
-                                 server->options.max_headers, conn->params,
-                                 server->options.max_params, &res, &info);
+    conn->route_pattern.data = NULL;
+    conn->route_pattern.size = 0;
+    st = cfw_dispatch_request_ex2(server->options.dispatch, &conn->head,
+                                  &body, conn->headers,
+                                  server->options.max_headers, conn->params,
+                                  server->options.max_params, &res, &info,
+                                  &dout);
+    if (st == CFW_OK) {
+        conn->route_pattern = dout.route_pattern;
+    }
     if (st != CFW_OK) {
         conn->dead = 1;
         return;
@@ -1191,6 +1203,10 @@ static void cfw_server_service_read(cfw_server_t *server,
             /* Clear the previous request's correlation ID; dispatch
              * rewrites it via request_id_buf when the feature is on. */
             conn->request_id[0] = '\0';
+            /* Same for the route pattern: only meaningful once
+             * dispatch matches a route for THIS request. */
+            conn->route_pattern.data = NULL;
+            conn->route_pattern.size = 0;
             cfw_buffer_clear(&conn->body);
             /* Defensive: a previous request's upload should already be
              * ended; if one leaked, report it incomplete. */

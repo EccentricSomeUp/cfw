@@ -344,6 +344,16 @@ typedef struct cfw_dispatch_request_info {
     size_t request_id_size;
 } cfw_dispatch_request_info_t;
 
+/* Output fields populated by cfw_dispatch_request_ex2. All views
+ * reference router/transport storage and must not be freed; they
+ * remain valid while the router and transport buffers live. */
+typedef struct cfw_dispatch_request_out {
+    /* Registered route pattern (e.g. "/users/:id") when a route
+     * matched, empty otherwise. Bounded-cardinality grouping for
+     * audit/metrics (ADR 0082). */
+    cfw_strview_t route_pattern;
+} cfw_dispatch_request_out_t;
+
 /* Extended variant of cfw_dispatch_request that additionally supplies
  * transport metadata via `info` (may be NULL). */
 CFW_API cfw_status_t cfw_dispatch_request_ex(
@@ -352,6 +362,18 @@ CFW_API cfw_status_t cfw_dispatch_request_ex(
     size_t header_capacity, cfw_route_param_t *params,
     size_t param_capacity, cfw_response_t *res,
     const cfw_dispatch_request_info_t *info);
+
+/* cfw_dispatch_request_ex plus optional `out` (may be NULL) receiving
+ * per-request output fields such as the matched route pattern.
+ * `out` is reset at entry, so fields are well-defined even when the
+ * request fails before routing. */
+CFW_API cfw_status_t cfw_dispatch_request_ex2(
+    const cfw_dispatch_t *dispatch, const cfw_http_request_head_t *head,
+    const cfw_span_t *body, cfw_http_header_t *headers,
+    size_t header_capacity, cfw_route_param_t *params,
+    size_t param_capacity, cfw_response_t *res,
+    const cfw_dispatch_request_info_t *info,
+    cfw_dispatch_request_out_t *out);
 
 /* Appends a header to a response; fails with CFW_ERROR_NOMEM when
  * header_capacity is reached. Header name/value strviews are borrowed:
