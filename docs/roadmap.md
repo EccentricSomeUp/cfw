@@ -333,9 +333,10 @@ implement or formally descope with rationale:
 - HTTP/2 stream priority — descoped (ADR 0115: RFC 9113 deprecates
   RFC 7540 priorities; RFC 9218 scheduling hints may be revisited by
   a future ADR if profiling demands them).
-- Dynamic response compression backend — ADR on dependency policy
-  (approved zlib-equivalent) versus an in-tree deflate implementation;
-  the precompressed path (ADR 0085) stays regardless.
+- Dynamic response compression backend — proposed (ADR 0119: optional
+  `CFW_ENABLE_ZLIB` module mirroring the TLS dependency pattern,
+  awaiting maintainer approval before implementation). The
+  precompressed path (ADR 0085) stays regardless.
 - Per-worker memory arenas and connection migration between workers —
   descoped (ADR 0118: per-request allocations already use the dispatch
   arena and per-connection allocations are accept-time amortized;
@@ -344,9 +345,10 @@ implement or formally descope with rationale:
   sendfile already provides file-to-socket zero-copy on all supported
   platforms, including the kTLS path; splice adds a pipe and a second
   flow-control domain for no measured gain).
-- Windows parity — IOCP pollset backend behind the existing platform
-  seam, and the Windows listener-FD transfer path deferred from the
-  ADR 0086 graceful-reload work; each needs its own ADR.
+- Windows parity — IOCP pollset backend proposed (ADR 0120: gated on
+  Windows verification access; WSAPoll remains the CI-verified
+  default), and the Windows listener-FD transfer path deferred from
+  the ADR 0086 graceful-reload work remains a separate smaller item.
 - Connection-coalescing groundwork shared with HTTP/2, deferred from
   Phase 12 — closed by decision (ADR 0117: the h2 server multiplexes
   streams per connection and the h2 client pools upstream connections,
