@@ -269,7 +269,10 @@ Candidates, each gated on its own ADR and audit pass:
 ### Phase 13: Performance and operational depth
 
 - `io_uring` pollset backend (Linux-only, opt-in build) behind the
-  existing platform seam, following the epoll/kqueue/WSAPoll precedent.
+  existing platform seam, following the epoll/kqueue/WSAPoll precedent
+  — met (ADR 0091: `CFW_POLLF_BACKEND=iouring` readiness-only backend
+  with `IORING_SETUP_SQPOLL`-free submission, tested by
+  `cfw_pollset_iouring_tests`).
 - kTLS offload behind the `cfw_tls` boundary where the kernel supports
   it, reducing per-byte TLS cost for high-throughput deployments —
   met for the record-crypto path (ADR 0093: opt-in
@@ -278,19 +281,30 @@ Candidates, each gated on its own ADR and audit pass:
   (ADR 0105: `cfw_tls_sendfile`/`SSL_sendfile` under
   `CFW_TLS_KTLS_TX`).
 - Zero-copy static-file paths (sendfile/splice on Linux, equivalent
-  platform calls elsewhere) inside the existing stream-slot model.
+  platform calls elsewhere) inside the existing stream-slot model —
+  met for sendfile (ADR 0090 cleartext, ADR 0105 kTLS-offloaded TLS);
+  kernel splice remains unimplemented but sendfile covers the
+  zero-copy goal on supported platforms.
 - Multi-worker hardening: per-worker memory arenas, connection
   migration between workers, and SCM_RIGHTS/PIDfd listener handoff for
   zero-downtime reloads.
 - Structured tracing export compatible with OTLP/HTTP semantics —
-  cfw emits span data; an exporter remains an application concern.
+  met by design (ADR 0092: `cfw/tracer.h` bounded span tracer with
+  OTLP-aligned kinds/status/timestamps/attributes; the exporter
+  itself remains an application concern per the roadmap wording).
 - Predeclared metrics registry with fixed label sets, extending the
   phase-10 interface so exposition helpers cannot introduce
-  cardinality bombs.
+  cardinality bombs — met (ADR 0082: bounded integer-id registry,
+  `cfw_metrics_http_t` predeclared instruments, no label strings).
 - Bounds-checked configuration parsing helper so applications do not
-  hand-roll argv/env parsing per deployment.
+  hand-roll argv/env parsing per deployment — met (ADR 0103:
+  `cfw_config_argv_*`/`cfw_config_env_*` helpers composing with the
+  existing scalar parsers).
 - Reproducible in-repo benchmark suite (`wrk`-style) with published
-  numbers against comparable servers on identical hardware.
+  numbers against comparable servers on identical hardware — met
+  (`tests/bench/bench_server.c` + `docs/benchmarks.md` published
+  baseline numbers; comparable-server runs remain a per-hardware
+  exercise).
 
 ### Long-horizon directions
 
