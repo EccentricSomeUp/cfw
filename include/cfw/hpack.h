@@ -134,6 +134,53 @@ CFW_API cfw_status_t cfw_hpack_decode(
     size_t block_size, cfw_hpack_header_t *headers,
     size_t header_capacity, size_t *header_count);
 
+/*
+ * HPACK header-field encoder (RFC 7541 sections 2.1, 6.1; ADR 0089
+ * Phase A). Encodes one header field at a time; the caller assembles
+ * the bytes into header blocks (HEADERS/CONTINUATION payloads are a
+ * connection-layer concern). One encoder per direction — request and
+ * response header blocks have independent dynamic tables.
+ *
+ * Encoding strategy: exact static- then dynamic-table matches emit
+ * indexed fields; other fields emit literal-with-incremental-
+ * indexing when the entry fits the dynamic table (evicting oldest
+ * entries as needed), else literal-without-indexing. Indexed names
+ * are preferred over literal names. String literals use Huffman
+ * coding only when strictly smaller than the raw form.
+ *
+ * When the peer's SETTINGS_HEADER_TABLE_SIZE is below the 4096
+ * default, a dynamic-table size update is emitted automatically
+ * before the first encoded field (pass it via
+ * cfw_hpack_encoder_options_t.max_table_size at create time; mid-
+ * connection SETTINGS changes are a connection-layer concern and
+ * require recreating the encoder).
+ */
+
+typedef struct cfw_hpack_encoder_options {
+    /* Peer's advertised SETTINGS_HEADER_TABLE_SIZE — the maximum
+     * dynamic-table size this encoder may use. 0 selects 4096 (the
+     * RFC/HTTP2 default). Values above 4096 are honored only up to
+     * 4096 in v1 (no size update is emitted to grow the table). */
+    size_t max_table_size;
+} cfw_hpack_encoder_options_t;
+
+typedef struct cfw_hpack_encoder cfw_hpack_encoder_t;
+
+CFW_API cfw_status_t cfw_hpack_encoder_create(
+    cfw_hpack_encoder_t **out,
+    const cfw_hpack_encoder_options_t *options);
+CFW_API void cfw_hpack_encoder_destroy(cfw_hpack_encoder_t *enc);
+
+/* Appends the encoding of one header field to `out` (capacity
+ * `cap`); `written` receives the octets produced by THIS call.
+ * name.size must be nonzero; value may be empty. Returns
+ * CFW_ERROR_OVERFLOW when `cap` is too small (partial output may
+ * have been written — discard it), CFW_ERROR_NOMEM on allocation
+ * failure, CFW_ERROR_INVALID_ARGUMENT for bad arguments. */
+CFW_API cfw_status_t cfw_hpack_encode_header(
+    cfw_hpack_encoder_t *enc, cfw_strview_t name, cfw_strview_t value,
+    unsigned char *out, size_t cap, size_t *written);
+
 #ifdef __cplusplus
 }
 #endif

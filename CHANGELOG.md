@@ -117,6 +117,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   total decoded literal bytes (HPACK-bomb cap). Verified against
   the RFC 7541 Appendix C request sequences in both raw and Huffman
   forms, including dynamic-table carry-over across requests.
+- `cfw/hpack.h` encoder: `cfw_hpack_encoder_create`/`_encode_header`/
+  `_destroy` emit header fields per RFC 7541 — indexed fields on
+  exact static/dynamic matches, literal-with-incremental-indexing
+  when entries fit (dynamic table shared with the decoder via a
+  common internal table type), Huffman strings only when strictly
+  smaller, and an automatic dynamic-table size update when the
+  peer's SETTINGS_HEADER_TABLE_SIZE is below 4096. Round-trip
+  tested against the decoder including eviction-sync stress.
 - `cfw/http2_frame.h`: HTTP/2 frame codec (ADR 0089 Phase A) —
   `cfw_h2_frame_parse_header`/`_encode_header` round-trip the 9-octet
   frame header (24-bit length, type, flags, 31-bit stream id with

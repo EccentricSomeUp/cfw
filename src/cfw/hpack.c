@@ -236,127 +236,170 @@ typedef struct {
     size_t name_len;
     size_t value_len;
     size_t size; /* accounting size: name + value + 32 */
-} cfw_hpack_dyn_entry_t;
+} cfw_hpack_table_entry_t;
+
+/* Deferred-free list. The decoder pushes evicted entry storage here
+ * so strviews handed out during a decode stay valid until the next
+ * decode; the encoder passes NULL and evicted storage is freed
+ * immediately (it never exposes entry pointers). */
+typedef struct {
+    unsigned char **items;
+    size_t count;
+    size_t cap;
+} cfw_hpack_graveyard_t;
+
+typedef struct {
+    cfw_hpack_table_entry_t *entries; /* entries[0] = oldest */
+    size_t count;
+    size_t cap;
+    size_t bytes;
+    size_t limit;    /* effective current table size limit */
+    size_t max_size; /* hard cap on limit (protocol-advertised) */
+} cfw_hpack_table_t;
 
 struct cfw_hpack_decoder {
-    cfw_hpack_dyn_entry_t *dyn;
-    size_t dyn_count;
-    size_t dyn_cap;
-    size_t dyn_bytes;
-    size_t table_limit; /* effective current dynamic-table limit */
-    size_t table_cap;   /* advertised maximum (peer updates capped) */
+    cfw_hpack_table_t table;
+    cfw_hpack_graveyard_t graveyard;
     cfw_arena_t *scratch_arena;
     size_t max_decoded_bytes;
     size_t decoded_bytes;
-    unsigned char **graveyard;
-    size_t grave_count;
-    size_t grave_cap;
 };
 
-static void cfw_hpack_dyn_free_entry(cfw_hpack_dyn_entry_t *e)
+static void cfw_hpack_table_entry_free(cfw_hpack_table_entry_t *e)
 {
     free(e->data);
     e->data = NULL;
 }
 
-/* Defers an evicted entry's storage until the next decode begins so
- * strviews handed out during this decode stay valid (decoder
- * contract). */
-static cfw_status_t cfw_hpack_graveyard_push(cfw_hpack_decoder_t *dec,
-                                             unsigned char *data)
+static cfw_status_t cfw_hpack_graveyard_push(cfw_hpack_graveyard_t *g,
+                                            unsigned char *data)
 {
-    if (dec->grave_count == dec->grave_cap) {
-        size_t ncap = dec->grave_cap == 0 ? 8 : dec->grave_cap * 2;
+    if (g == NULL) {
+        free(data);
+        return CFW_OK;
+    }
+    if (g->count == g->cap) {
+        size_t ncap = g->cap == 0 ? 8 : g->cap * 2;
         unsigned char **n =
-            (unsigned char **)realloc(dec->graveyard,
-                                      ncap * sizeof(*n));
+            (unsigned char **)realloc(g->items, ncap * sizeof(*n));
         if (n == NULL) {
+            /* Entry stays in the table; decode aborts with NOMEM. */
             return CFW_ERROR_NOMEM;
         }
-        dec->graveyard = n;
-        dec->grave_cap = ncap;
+        g->items = n;
+        g->cap = ncap;
     }
-    dec->graveyard[dec->grave_count++] = data;
+    g->items[g->count++] = data;
     return CFW_OK;
 }
 
-static void cfw_hpack_graveyard_drain(cfw_hpack_decoder_t *dec)
+static void cfw_hpack_graveyard_drain(cfw_hpack_graveyard_t *g)
 {
     size_t i;
-    for (i = 0; i < dec->grave_count; i++) {
-        free(dec->graveyard[i]);
+    if (g == NULL) {
+        return;
     }
-    dec->grave_count = 0;
+    for (i = 0; i < g->count; i++) {
+        free(g->items[i]);
+    }
+    g->count = 0;
+}
+
+static void cfw_hpack_table_init(cfw_hpack_table_t *t, size_t max_size)
+{
+    memset(t, 0, sizeof(*t));
+    t->max_size = max_size != 0 ? max_size : CFW_HPACK_DEFAULT_TABLE_SIZE;
+    t->limit = t->max_size < CFW_HPACK_DEFAULT_TABLE_SIZE
+                   ? t->max_size
+                   : CFW_HPACK_DEFAULT_TABLE_SIZE;
+}
+
+/* Frees all entry storage immediately plus any deferred graveyard
+ * contents. */
+static void cfw_hpack_table_destroy(cfw_hpack_table_t *t,
+                                    cfw_hpack_graveyard_t *g)
+{
+    size_t i;
+    for (i = 0; i < t->count; i++) {
+        cfw_hpack_table_entry_free(&t->entries[i]);
+    }
+    free(t->entries);
+    memset(t, 0, sizeof(*t));
+    cfw_hpack_graveyard_drain(g);
+    if (g != NULL) {
+        free(g->items);
+        memset(g, 0, sizeof(*g));
+    }
 }
 
 /* Evicts oldest entries until `incoming` accounting bytes fit under
- * table_limit. Returns CFW_ERROR_NOMEM only on graveyard failure;
- * eviction itself cannot fail. */
-static cfw_status_t cfw_hpack_dyn_make_room(cfw_hpack_decoder_t *dec,
-                                            size_t incoming)
+ * limit. On NOMEM the failing entry stays in the table. */
+static cfw_status_t cfw_hpack_table_make_room(cfw_hpack_table_t *t,
+                                              size_t incoming,
+                                              cfw_hpack_graveyard_t *g)
 {
-    while (dec->dyn_count != 0 &&
-           dec->dyn_bytes + incoming > dec->table_limit) {
-        cfw_hpack_dyn_entry_t *old = &dec->dyn[0];
-        cfw_status_t st = cfw_hpack_graveyard_push(dec, old->data);
+    while (t->count != 0 && t->bytes + incoming > t->limit) {
+        cfw_hpack_table_entry_t *old = &t->entries[0];
+        cfw_status_t st = cfw_hpack_graveyard_push(g, old->data);
         if (st != CFW_OK) {
             return st;
         }
-        dec->dyn_bytes -= old->size;
-        memmove(dec->dyn, dec->dyn + 1,
-                (dec->dyn_count - 1) * sizeof(*dec->dyn));
-        dec->dyn_count--;
+        t->bytes -= old->size;
+        memmove(t->entries, t->entries + 1,
+                (t->count - 1) * sizeof(*t->entries));
+        t->count--;
     }
     return CFW_OK;
 }
 
-/* Inserts a copy of name/value into the dynamic table. Entries
- * larger than the whole table are dropped per RFC 7541 4.4. */
-static cfw_status_t cfw_hpack_dyn_insert(cfw_hpack_decoder_t *dec,
-                                         const unsigned char *name,
-                                         size_t name_len,
-                                         const unsigned char *value,
-                                         size_t value_len)
+/* Inserts a copy of name/value. Entries larger than the whole table
+ * empty it and add nothing, per RFC 7541 4.4. */
+static cfw_status_t cfw_hpack_table_insert(cfw_hpack_table_t *t,
+                                           const unsigned char *name,
+                                           size_t name_len,
+                                           const unsigned char *value,
+                                           size_t value_len,
+                                           cfw_hpack_graveyard_t *g)
 {
-    cfw_hpack_dyn_entry_t *e;
+    cfw_hpack_table_entry_t *e;
     size_t size;
-    cfw_status_t st;
 
     if (name_len + value_len + CFW_HPACK_DYN_ENTRY_OVERHEAD >
-        dec->table_limit) {
-        /* Oversized: empty the table, add nothing. */
-        while (dec->dyn_count != 0) {
-            cfw_hpack_dyn_entry_t *old = &dec->dyn[0];
-            st = cfw_hpack_graveyard_push(dec, old->data);
+        t->limit) {
+        cfw_status_t st;
+        while (t->count != 0) {
+            cfw_hpack_table_entry_t *old = &t->entries[0];
+            st = cfw_hpack_graveyard_push(g, old->data);
             if (st != CFW_OK) {
                 return st;
             }
-            dec->dyn_bytes -= old->size;
-            memmove(dec->dyn, dec->dyn + 1,
-                    (dec->dyn_count - 1) * sizeof(*dec->dyn));
-            dec->dyn_count--;
+            t->bytes -= old->size;
+            memmove(t->entries, t->entries + 1,
+                    (t->count - 1) * sizeof(*t->entries));
+            t->count--;
         }
         return CFW_OK;
     }
-    st = cfw_hpack_dyn_make_room(dec,
-                                 name_len + value_len +
-                                     CFW_HPACK_DYN_ENTRY_OVERHEAD);
-    if (st != CFW_OK) {
-        return st;
+    {
+        cfw_status_t st = cfw_hpack_table_make_room(
+            t, name_len + value_len + CFW_HPACK_DYN_ENTRY_OVERHEAD, g);
+        if (st != CFW_OK) {
+            return st;
+        }
     }
-    if (dec->dyn_count == dec->dyn_cap) {
-        size_t ncap = dec->dyn_cap == 0 ? 16 : dec->dyn_cap * 2;
-        cfw_hpack_dyn_entry_t *n =
-            (cfw_hpack_dyn_entry_t *)realloc(
-                dec->dyn, ncap * sizeof(*n));
+    if (t->count == t->cap) {
+        size_t ncap = t->cap == 0 ? 16 : t->cap * 2;
+        cfw_hpack_table_entry_t *n =
+            (cfw_hpack_table_entry_t *)realloc(
+                t->entries, ncap * sizeof(*n));
         if (n == NULL) {
             return CFW_ERROR_NOMEM;
         }
-        dec->dyn = n;
-        dec->dyn_cap = ncap;
+        t->entries = n;
+        t->cap = ncap;
     }
     size = name_len + value_len + CFW_HPACK_DYN_ENTRY_OVERHEAD;
-    e = &dec->dyn[dec->dyn_count];
+    e = &t->entries[t->count];
     e->data = (unsigned char *)malloc(name_len + value_len);
     if (e->data == NULL) {
         return CFW_ERROR_NOMEM;
@@ -366,9 +409,47 @@ static cfw_status_t cfw_hpack_dyn_insert(cfw_hpack_decoder_t *dec,
     e->name_len = name_len;
     e->value_len = value_len;
     e->size = size;
-    dec->dyn_count++;
-    dec->dyn_bytes += size;
+    t->count++;
+    t->bytes += size;
     return CFW_OK;
+}
+
+/* Newest-first exact match; returns the 1-based wire index (62 =
+ * newest dynamic entry) or 0 when absent. */
+static uint64_t cfw_hpack_table_find_exact(const cfw_hpack_table_t *t,
+                                           const unsigned char *name,
+                                           size_t name_len,
+                                           const unsigned char *value,
+                                           size_t value_len)
+{
+    size_t i;
+    for (i = t->count; i-- > 0;) {
+        const cfw_hpack_table_entry_t *e = &t->entries[i];
+        if (e->name_len == name_len && e->value_len == value_len &&
+            memcmp(e->data, name, name_len) == 0 &&
+            memcmp(e->data + e->name_len, value, value_len) == 0) {
+            return CFW_HPACK_STATIC_TABLE_SIZE + 1 +
+                   (t->count - 1 - i);
+        }
+    }
+    return 0;
+}
+
+/* Newest-first name-only match; returns the wire index or 0. */
+static uint64_t cfw_hpack_table_find_name(const cfw_hpack_table_t *t,
+                                          const unsigned char *name,
+                                          size_t name_len)
+{
+    size_t i;
+    for (i = t->count; i-- > 0;) {
+        const cfw_hpack_table_entry_t *e = &t->entries[i];
+        if (e->name_len == name_len &&
+            memcmp(e->data, name, name_len) == 0) {
+            return CFW_HPACK_STATIC_TABLE_SIZE + 1 +
+                   (t->count - 1 - i);
+        }
+    }
+    return 0;
 }
 
 /* Resolves a 1-based HPACK index to name/value strviews. Index 1..61
@@ -378,7 +459,7 @@ static cfw_status_t cfw_hpack_index_resolve(
     cfw_strview_t *name, cfw_strview_t *value)
 {
     const cfw_hpack_static_entry_t *se;
-    const cfw_hpack_dyn_entry_t *de;
+    const cfw_hpack_table_entry_t *de;
 
     if (index >= 1 && index <= CFW_HPACK_STATIC_TABLE_SIZE) {
         se = &cfw_hpack_static_table[index];
@@ -391,10 +472,11 @@ static cfw_status_t cfw_hpack_index_resolve(
         return CFW_OK;
     }
     if (index > CFW_HPACK_STATIC_TABLE_SIZE &&
-        index <= CFW_HPACK_STATIC_TABLE_SIZE + dec->dyn_count) {
+        index <= CFW_HPACK_STATIC_TABLE_SIZE + dec->table.count) {
         /* Wire index 62 = newest (end of array). */
-        de = &dec->dyn[dec->dyn_count - 1 -
-                       (index - CFW_HPACK_STATIC_TABLE_SIZE - 1)];
+        de = &dec->table.entries[dec->table.count - 1 -
+                                (index - CFW_HPACK_STATIC_TABLE_SIZE -
+                                 1)];
         name->data = (const char *)de->data;
         name->size = de->name_len;
         if (value != NULL) {
@@ -498,10 +580,7 @@ cfw_status_t cfw_hpack_decoder_create(
     if (dec == NULL) {
         return CFW_ERROR_NOMEM;
     }
-    dec->table_cap = table_cap;
-    dec->table_limit = table_cap < CFW_HPACK_DEFAULT_TABLE_SIZE
-                           ? table_cap
-                           : CFW_HPACK_DEFAULT_TABLE_SIZE;
+    cfw_hpack_table_init(&dec->table, table_cap);
     dec->max_decoded_bytes =
         options != NULL && options->max_decoded_bytes != 0
             ? options->max_decoded_bytes
@@ -517,18 +596,10 @@ cfw_status_t cfw_hpack_decoder_create(
 
 void cfw_hpack_decoder_destroy(cfw_hpack_decoder_t *dec)
 {
-    size_t i;
     if (dec == NULL) {
         return;
     }
-    for (i = 0; i < dec->dyn_count; i++) {
-        cfw_hpack_dyn_free_entry(&dec->dyn[i]);
-    }
-    free(dec->dyn);
-    for (i = 0; i < dec->grave_count; i++) {
-        free(dec->graveyard[i]);
-    }
-    free(dec->graveyard);
+    cfw_hpack_table_destroy(&dec->table, &dec->graveyard);
     cfw_arena_destroy(dec->scratch_arena);
     free(dec);
 }
@@ -551,7 +622,7 @@ cfw_status_t cfw_hpack_decode(cfw_hpack_decoder_t *dec,
     }
     /* Per-decode reset: scratch strings, deferred frees, counters. */
     cfw_arena_reset(dec->scratch_arena);
-    cfw_hpack_graveyard_drain(dec);
+    cfw_hpack_graveyard_drain(&dec->graveyard);
     dec->decoded_bytes = 0;
     *header_count = 0;
 
@@ -621,9 +692,10 @@ cfw_status_t cfw_hpack_decode(cfw_hpack_decoder_t *dec,
                  * name/value may point into the input block or
                  * scratch, both valid for the duration of the
                  * insert. */
-                st = cfw_hpack_dyn_insert(
-                    dec, (const unsigned char *)name.data, name.size,
-                    (const unsigned char *)value.data, value.size);
+                st = cfw_hpack_table_insert(
+                    &dec->table, (const unsigned char *)name.data,
+                    name.size, (const unsigned char *)value.data,
+                    value.size, &dec->graveyard);
                 if (st != CFW_OK) {
                     return st;
                 }
@@ -637,11 +709,12 @@ cfw_status_t cfw_hpack_decode(cfw_hpack_decoder_t *dec,
                 return st;
             }
             pos += used;
-            if (idx > dec->table_cap) {
+            if (idx > dec->table.max_size) {
                 return CFW_ERROR_INVALID_ARGUMENT;
             }
-            dec->table_limit = (size_t)idx;
-            st = cfw_hpack_dyn_make_room(dec, 0);
+            dec->table.limit = (size_t)idx;
+            st = cfw_hpack_table_make_room(&dec->table, 0,
+                                           &dec->graveyard);
             if (st != CFW_OK) {
                 return st;
             }
@@ -686,5 +759,228 @@ cfw_status_t cfw_hpack_decode(cfw_hpack_decoder_t *dec,
         count++;
     }
     *header_count = count;
+    return CFW_OK;
+}
+
+/* --- Encoder --- */
+
+struct cfw_hpack_encoder {
+    cfw_hpack_table_t table;
+    int size_update_pending; /* peer limit < 4096: must announce */
+    int size_update_sent;
+};
+
+/* First static-table index whose name matches, or 0. */
+static uint64_t cfw_hpack_static_find_name(const unsigned char *name,
+                                           size_t name_len)
+{
+    size_t i;
+    for (i = 1; i <= CFW_HPACK_STATIC_TABLE_SIZE; i++) {
+        const cfw_hpack_static_entry_t *se = &cfw_hpack_static_table[i];
+        if (strlen(se->name) == name_len &&
+            memcmp(se->name, name, name_len) == 0) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+/* First static-table index whose name AND value match, or 0. */
+static uint64_t cfw_hpack_static_find_exact(const unsigned char *name,
+                                            size_t name_len,
+                                            const unsigned char *value,
+                                            size_t value_len)
+{
+    size_t i;
+    for (i = 1; i <= CFW_HPACK_STATIC_TABLE_SIZE; i++) {
+        const cfw_hpack_static_entry_t *se = &cfw_hpack_static_table[i];
+        if (strlen(se->name) == name_len &&
+            memcmp(se->name, name, name_len) == 0 &&
+            strlen(se->value) == value_len &&
+            memcmp(se->value, value, value_len) == 0) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+/* Emits one string literal (section 5.2) at *pos: Huffman-coded when
+ * it is strictly smaller than the raw form, raw octets otherwise.
+ * The H bit and 7-bit-prefix length are written by this helper. */
+static cfw_status_t cfw_hpack_encode_string(const unsigned char *data,
+                                            size_t len,
+                                            unsigned char *out,
+                                            size_t cap, size_t *pos)
+{
+    size_t hlen = 0;
+    size_t used = 0;
+    unsigned char *tmp = NULL;
+    int use_huff = 0;
+    cfw_status_t st;
+
+    if (len != 0) {
+        /* Worst case is 30 bits per symbol plus padding. */
+        tmp = (unsigned char *)malloc(len * 4u + 8u);
+        if (tmp == NULL) {
+            return CFW_ERROR_NOMEM;
+        }
+        st = cfw_hpack_huffman_encode(data, len, tmp, len * 4u + 8u,
+                                      &hlen);
+        if (st == CFW_OK && hlen < len) {
+            use_huff = 1;
+        }
+    }
+    st = cfw_hpack_encode_integer(7, use_huff ? hlen : len,
+                                  out + *pos, cap - *pos, &used);
+    if (st != CFW_OK) {
+        free(tmp);
+        return st;
+    }
+    if (cap - *pos - used < (use_huff ? hlen : len)) {
+        free(tmp);
+        return CFW_ERROR_OVERFLOW;
+    }
+    if (use_huff) {
+        out[*pos] |= 0x80u;
+        memcpy(out + *pos + used, tmp, hlen);
+        *pos += used + hlen;
+    } else {
+        memcpy(out + *pos + used, data, len);
+        *pos += used + len;
+    }
+    free(tmp);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_hpack_encoder_create(
+    cfw_hpack_encoder_t **out,
+    const cfw_hpack_encoder_options_t *options)
+{
+    cfw_hpack_encoder_t *enc;
+
+    if (out == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    enc = (cfw_hpack_encoder_t *)calloc(1, sizeof(*enc));
+    if (enc == NULL) {
+        return CFW_ERROR_NOMEM;
+    }
+    cfw_hpack_table_init(
+        &enc->table,
+        options != NULL ? options->max_table_size : 0);
+    /* When the peer advertises less than the 4096 default we must
+     * announce our smaller table before the first header block. */
+    enc->size_update_pending =
+        enc->table.max_size < CFW_HPACK_DEFAULT_TABLE_SIZE;
+    *out = enc;
+    return CFW_OK;
+}
+
+void cfw_hpack_encoder_destroy(cfw_hpack_encoder_t *enc)
+{
+    if (enc == NULL) {
+        return;
+    }
+    cfw_hpack_table_destroy(&enc->table, NULL);
+    free(enc);
+}
+
+cfw_status_t cfw_hpack_encode_header(cfw_hpack_encoder_t *enc,
+                                     cfw_strview_t name,
+                                     cfw_strview_t value,
+                                     unsigned char *out, size_t cap,
+                                     size_t *written)
+{
+    const unsigned char *n = (const unsigned char *)name.data;
+    const unsigned char *v = (const unsigned char *)value.data;
+    size_t pos = 0;
+    size_t used = 0;
+    uint64_t idx = 0;
+    cfw_status_t st;
+
+    if (enc == NULL || written == NULL || out == NULL ||
+        name.data == NULL || name.size == 0 ||
+        (value.data == NULL && value.size != 0)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    *written = 0;
+
+    /* Dynamic table size update precedes the first field of the
+     * first header block when the peer limit is below 4096. */
+    if (enc->size_update_pending && !enc->size_update_sent) {
+        st = cfw_hpack_encode_integer(5, enc->table.limit,
+                                      out, cap, &used);
+        if (st != CFW_OK) {
+            return st;
+        }
+        out[0] |= 0x20u;
+        pos = used;
+        enc->size_update_sent = 1;
+        enc->size_update_pending = 0;
+    }
+
+    idx = cfw_hpack_static_find_exact(n, name.size, v, value.size);
+    if (idx == 0) {
+        idx = cfw_hpack_table_find_exact(&enc->table, n, name.size, v,
+                                         value.size);
+    }
+    if (idx != 0) {
+        /* Indexed header field: 1xxxxxxx, 7-bit prefix. */
+        st = cfw_hpack_encode_integer(7, idx, out + pos, cap - pos,
+                                      &used);
+        if (st != CFW_OK) {
+            return st;
+        }
+        out[pos] |= 0x80u;
+        pos += used;
+        *written = pos;
+        return CFW_OK;
+    }
+
+    /* Literal: prefer incremental indexing when the entry fits the
+     * dynamic table, else without indexing. */
+    {
+        uint64_t name_idx = cfw_hpack_static_find_name(n, name.size);
+        int indexing;
+        unsigned prefix_bits;
+        unsigned char rep;
+
+        if (name_idx == 0) {
+            name_idx = cfw_hpack_table_find_name(&enc->table, n,
+                                                 name.size);
+        }
+        indexing = name.size + value.size +
+                       CFW_HPACK_DYN_ENTRY_OVERHEAD <=
+                   enc->table.limit;
+        prefix_bits = indexing ? 6u : 4u;
+        rep = indexing ? 0x40u : 0x00u;
+
+        st = cfw_hpack_encode_integer(prefix_bits, name_idx,
+                                      out + pos, cap - pos, &used);
+        if (st != CFW_OK) {
+            return st;
+        }
+        out[pos] |= rep;
+        pos += used;
+
+        if (name_idx == 0) {
+            st = cfw_hpack_encode_string(n, name.size, out, cap, &pos);
+            if (st != CFW_OK) {
+                return st;
+            }
+        }
+        st = cfw_hpack_encode_string(v, value.size, out, cap, &pos);
+        if (st != CFW_OK) {
+            return st;
+        }
+        if (indexing) {
+            st = cfw_hpack_table_insert(&enc->table, n, name.size, v,
+                                        value.size, NULL);
+            if (st != CFW_OK) {
+                return st;
+            }
+        }
+    }
+    *written = pos;
     return CFW_OK;
 }

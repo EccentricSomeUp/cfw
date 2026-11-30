@@ -539,6 +539,349 @@ static int test_hpack_decode_errors(void)
     return 0;
 }
 
+
+/* --- Encoder tests: encode -> decode round-trips --- */
+
+static cfw_strview_t cfw_test_sv(const char *s)
+{
+    cfw_strview_t v;
+    v.data = s;
+    v.size = strlen(s);
+    return v;
+}
+
+/* Encodes `fields` (name/value C-string pairs) with one encoder and
+ * decodes the concatenated block with one decoder; verifies the
+ * decoded list matches the input exactly. */
+static int cfw_test_hpack_roundtrip(
+    const char *const *names, const char *const *values, size_t n,
+    size_t enc_table_max)
+{
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_encoder_options_t eopts;
+    cfw_hpack_decoder_options_t dopts;
+    unsigned char block[8192];
+    size_t pos = 0;
+    cfw_hpack_header_t headers[64];
+    size_t count = 0;
+    size_t i;
+    int bad = 0;
+
+    memset(&eopts, 0, sizeof(eopts));
+    eopts.max_table_size = enc_table_max;
+    memset(&dopts, 0, sizeof(dopts));
+    dopts.max_table_size = enc_table_max;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &eopts), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &dopts), CFW_OK);
+
+    for (i = 0; i < n; i++) {
+        size_t written = 0;
+        CFW_TEST_ASSERT_EQ(
+            cfw_hpack_encode_header(enc, cfw_test_sv(names[i]),
+                                    cfw_test_sv(values[i]),
+                                    block + pos, sizeof(block) - pos,
+                                    &written),
+            CFW_OK);
+        pos += written;
+    }
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, pos, headers, 64,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, n);
+    for (i = 0; i < n && i < count; i++) {
+        bad |= cfw_test_expect_header(&headers[i], names[i], values[i]);
+    }
+    cfw_hpack_encoder_destroy(enc);
+    cfw_hpack_decoder_destroy(dec);
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    return 0;
+}
+
+static int test_hpack_encode_static_and_literal(void)
+{
+    static const char *const names[] = {
+        ":method", ":scheme", ":path", ":authority",
+        "content-type", "x-custom-header"};
+    static const char *const values[] = {
+        "GET", "https", "/index.html", "www.example.com",
+        "text/html; charset=utf-8", "some-value"};
+    return cfw_test_hpack_roundtrip(names, values, 6, 0);
+}
+
+static int test_hpack_encode_dynamic_reuse(void)
+{
+    /* Repeat a custom header: the second encode should hit the
+     * dynamic table (verified implicitly by round-trip; also check
+     * the second block is smaller than literal re-encoding would
+     * be by decoding successfully across two blocks). */
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_encoder_options_t eopts;
+    cfw_hpack_decoder_options_t dopts;
+    unsigned char b1[256], b2[256];
+    size_t w1 = 0, w2 = 0;
+    cfw_hpack_header_t headers[8];
+    size_t count = 0;
+    int bad = 0;
+
+    memset(&eopts, 0, sizeof(eopts));
+    memset(&dopts, 0, sizeof(dopts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &eopts), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &dopts), CFW_OK);
+
+    /* Block 1: two fields. */
+    CFW_TEST_ASSERT_EQ(
+        cfw_hpack_encode_header(enc, cfw_test_sv("x-repeat"),
+                                cfw_test_sv("alpha-bravo-charlie"),
+                                b1, sizeof(b1), &w1),
+        CFW_OK);
+    CFW_TEST_ASSERT_EQ(
+        cfw_hpack_encode_header(enc, cfw_test_sv("x-other"),
+                                cfw_test_sv("delta"), b1 + w1,
+                                sizeof(b1) - w1, &w2),
+        CFW_OK);
+    w1 += w2;
+    w2 = 0;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, b1, w1, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 2u);
+    bad |= cfw_test_expect_header(&headers[0], "x-repeat",
+                                  "alpha-bravo-charlie");
+    bad |= cfw_test_expect_header(&headers[1], "x-other", "delta");
+
+    /* Block 2: repeat the first field — dynamic-table hit, must be
+     * a single indexed field (1 byte). */
+    CFW_TEST_ASSERT_EQ(
+        cfw_hpack_encode_header(enc, cfw_test_sv("x-repeat"),
+                                cfw_test_sv("alpha-bravo-charlie"),
+                                b2, sizeof(b2), &w2),
+        CFW_OK);
+    CFW_TEST_ASSERT_EQ(w2, 1u);
+    CFW_TEST_ASSERT_TRUE((b2[0] & 0x80u) != 0);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, b2, w2, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1u);
+    bad |= cfw_test_expect_header(&headers[0], "x-repeat",
+                                  "alpha-bravo-charlie");
+
+    cfw_hpack_encoder_destroy(enc);
+    cfw_hpack_decoder_destroy(dec);
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    return 0;
+}
+
+static int test_hpack_encode_huffman_choice(void)
+{
+    /* A long ASCII-ish value must Huffman-encode (strictly smaller);
+     * verify the H bit is set on the value string and the block
+     * round-trips. */
+    static const char *const names[] = {"x-huff"};
+    static const char *const values[] = {
+        "the quick brown fox jumps over the lazy dog "
+        "the quick brown fox jumps over the lazy dog"};
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_encoder_options_t eopts;
+    cfw_hpack_decoder_options_t dopts;
+    unsigned char block[512];
+    size_t written = 0;
+    cfw_hpack_header_t headers[4];
+    size_t count = 0;
+    int bad = 0;
+    int saw_huff = 0;
+    size_t i;
+
+    memset(&eopts, 0, sizeof(eopts));
+    memset(&dopts, 0, sizeof(dopts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &eopts), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &dopts), CFW_OK);
+    CFW_TEST_ASSERT_EQ(
+        cfw_hpack_encode_header(enc, cfw_test_sv(names[0]),
+                                cfw_test_sv(values[0]), block,
+                                sizeof(block), &written),
+        CFW_OK);
+    /* Scan for a string-literal length octet with the H bit set
+     * (0x80|len where len < 0x80). */
+    for (i = 0; i + 1 < written; i++) {
+        if ((block[i] & 0x80u) != 0 && (block[i] & 0x7fu) < 0x7fu &&
+            block[i] != 0xffu) {
+            saw_huff = 1;
+            break;
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(saw_huff);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, written, headers,
+                                      4, &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1u);
+    bad |= cfw_test_expect_header(&headers[0], "x-huff", values[0]);
+    cfw_hpack_encoder_destroy(enc);
+    cfw_hpack_decoder_destroy(dec);
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    return 0;
+}
+
+static int test_hpack_encode_table_size_update(void)
+{
+    /* Peer advertises a 100-byte table: encoder must emit a size
+     * update (001xxxxx) before the first field, and the decoder
+     * configured with the same cap accepts it. */
+    static const char *const names[] = {"x-a", "x-b"};
+    static const char *const values[] = {"1", "2"};
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_encoder_options_t eopts;
+    cfw_hpack_decoder_options_t dopts;
+    unsigned char block[256];
+    size_t pos = 0;
+    cfw_hpack_header_t headers[8];
+    size_t count = 0;
+    size_t i;
+    int bad = 0;
+
+    memset(&eopts, 0, sizeof(eopts));
+    eopts.max_table_size = 100;
+    memset(&dopts, 0, sizeof(dopts));
+    dopts.max_table_size = 100;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &eopts), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &dopts), CFW_OK);
+    for (i = 0; i < 2; i++) {
+        size_t written = 0;
+        CFW_TEST_ASSERT_EQ(
+            cfw_hpack_encode_header(enc, cfw_test_sv(names[i]),
+                                    cfw_test_sv(values[i]),
+                                    block + pos, sizeof(block) - pos,
+                                    &written),
+            CFW_OK);
+        pos += written;
+    }
+    /* First byte: 001 prefix + size 100 -> 0x20 | (100-32=68) = 0x64? */
+    /* 100 >= 31 -> low5=31 -> first byte 0x3f; cont 69 -> 0x45. */
+    CFW_TEST_ASSERT_EQ(block[0], 0x3fu);
+    CFW_TEST_ASSERT_EQ(block[1], 0x45u);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, pos, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 2u);
+    for (i = 0; i < 2; i++) {
+        bad |= cfw_test_expect_header(&headers[i], names[i], values[i]);
+    }
+    cfw_hpack_encoder_destroy(enc);
+    cfw_hpack_decoder_destroy(dec);
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    return 0;
+}
+
+static int test_hpack_encode_eviction_sync(void)
+{
+    /* Encode enough unique entries to exceed the 4096 default table
+     * and force evictions; the decoder must stay in sync (round-trip
+     * of the tail still resolves correctly). */
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_encoder_options_t eopts;
+    cfw_hpack_decoder_options_t dopts;
+    unsigned char block[16384];
+    size_t pos = 0;
+    cfw_hpack_header_t headers[256];
+    size_t count = 0;
+    char name[32], value[64];
+    int i;
+    int bad = 0;
+
+    memset(&eopts, 0, sizeof(eopts));
+    memset(&dopts, 0, sizeof(dopts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &eopts), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &dopts), CFW_OK);
+
+    /* ~120 entries * ~60 bytes each > 4096 table. */
+    for (i = 0; i < 120; i++) {
+        size_t written = 0;
+        snprintf(name, sizeof(name), "x-evict-%03d", i);
+        memset(value, 'a' + (i % 26), sizeof(value) - 1);
+        value[sizeof(value) - 1] = '\0';
+        CFW_TEST_ASSERT_EQ(
+            cfw_hpack_encode_header(enc, cfw_test_sv(name),
+                                    cfw_test_sv(value),
+                                    block + pos, sizeof(block) - pos,
+                                    &written),
+            CFW_OK);
+        pos += written;
+        if (pos > sizeof(block) - 256) {
+            break;
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(pos <= sizeof(block));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, pos, headers, 256,
+                                      &count),
+                       CFW_OK);
+    /* Spot-check first and last decoded fields. Entry i used
+     * fill char 'a' + (i % 26). */
+    {
+        char v0[64], vlast[64];
+        char lname[32];
+        memset(v0, 'a', sizeof(v0) - 1);
+        v0[sizeof(v0) - 1] = '\0';
+        memset(vlast, 'a' + (119 % 26), sizeof(vlast) - 1);
+        vlast[sizeof(vlast) - 1] = '\0';
+        snprintf(lname, sizeof(lname), "x-evict-%03d", 119);
+        bad |= cfw_test_expect_header(&headers[0], "x-evict-000", v0);
+        bad |= cfw_test_expect_header(&headers[count - 1], lname,
+                                      vlast);
+    }
+    cfw_hpack_encoder_destroy(enc);
+    cfw_hpack_decoder_destroy(dec);
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    return 0;
+}
+
+static int test_hpack_encode_errors(void)
+{
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_encoder_options_t opts;
+    unsigned char out[64];
+    size_t written = 0;
+    cfw_strview_t name = cfw_test_sv("x-a");
+    cfw_strview_t value = cfw_test_sv("v");
+
+    memset(&opts, 0, sizeof(opts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &opts), CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encode_header(NULL, name, value, out,
+                                             sizeof(out), &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encode_header(enc, name, value, out,
+                                             sizeof(out), NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    {
+        cfw_strview_t empty = {NULL, 0};
+        CFW_TEST_ASSERT_EQ(cfw_hpack_encode_header(enc, empty, value,
+                                                 out, sizeof(out),
+                                                 &written),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
+    /* Capacity: a long value with a tiny buffer -> OVERFLOW. */
+    {
+        char big[300];
+        cfw_strview_t bv;
+        memset(big, 'x', sizeof(big) - 1);
+        big[sizeof(big) - 1] = '\0';
+        bv.data = big;
+        bv.size = sizeof(big) - 1;
+        CFW_TEST_ASSERT_EQ(cfw_hpack_encode_header(enc, name, bv, out,
+                                                 4, &written),
+                           CFW_ERROR_OVERFLOW);
+    }
+    cfw_hpack_encoder_destroy(NULL);
+    cfw_hpack_encoder_destroy(enc);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(NULL, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    return 0;
+}
+
 const cfw_test_case cfw_test_hpack_cases[] = {
     {"hpack_integer_roundtrip", test_hpack_integer_roundtrip},
     {"hpack_huffman_rfc_vectors", test_hpack_huffman_rfc_vectors},
@@ -550,5 +893,13 @@ const cfw_test_case cfw_test_hpack_cases[] = {
      test_hpack_decode_literal_indexing},
     {"hpack_decode_size_update", test_hpack_decode_size_update},
     {"hpack_decode_errors", test_hpack_decode_errors},
+    {"hpack_encode_static_and_literal",
+     test_hpack_encode_static_and_literal},
+    {"hpack_encode_dynamic_reuse", test_hpack_encode_dynamic_reuse},
+    {"hpack_encode_huffman_choice", test_hpack_encode_huffman_choice},
+    {"hpack_encode_table_size_update",
+     test_hpack_encode_table_size_update},
+    {"hpack_encode_eviction_sync", test_hpack_encode_eviction_sync},
+    {"hpack_encode_errors", test_hpack_encode_errors},
     {NULL, NULL},
 };
