@@ -110,6 +110,15 @@ typedef struct cfw_http_proxy_options {
      * in-flight requests, ties rotating from the round-robin
      * cursor. 0 (default) keeps pure round-robin. */
     int least_connections;
+    /* Consecutive transport-level upstream failures before an
+     * upstream is marked down and skipped by selection (ADR 0099).
+     * 0 selects 3. HTTP error statuses do not count — only failed
+     * exchanges (connect/IO/timeout/protocol). */
+    size_t upstream_failure_threshold;
+    /* How long a failed upstream stays marked down, refreshed by each
+     * further failure while down. 0 selects 30 seconds. When every
+     * upstream is down the health filter is bypassed. */
+    cfw_duration_t upstream_retry_cooldown;
 } cfw_http_proxy_options_t;
 
 typedef struct cfw_http_proxy cfw_http_proxy_t;

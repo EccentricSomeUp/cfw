@@ -30,6 +30,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   least-connections upstream scheduling — each request goes to the
   upstream with the fewest in-flight requests, ties rotating from
   the round-robin cursor. Default 0 keeps pure round-robin.
+- `cfw_http_proxy_options_t.upstream_failure_threshold` /
+  `upstream_retry_cooldown` (ADR 0099): reactive upstream health —
+  an upstream that fails `upstream_failure_threshold` (default 3)
+  consecutive transport-level exchanges is skipped by selection for
+  `upstream_retry_cooldown` (default 30 s), refreshed by further
+  failures. When every upstream is down the filter is bypassed so a
+  fully degraded pool still serves.
 - `cfw/http_proxy.h`: L7 HTTP/1.1 reverse proxy (ADR 0096) —
   `cfw_http_proxy_t` accepts downstream HTTP/1.1 connections via
   `cfw_http1_conn_t`, forwards requests through a shared

@@ -113,6 +113,10 @@ struct cfw_hp_upstream {
     /* In-flight requests on this upstream (least-connections
      * scheduling, ADR 0098); loop-thread only. */
     size_t active;
+    /* Reactive health (ADR 0099): consecutive transport failures
+     * and the deadline until which the upstream is skipped. */
+    size_t consecutive_failures;
+    cfw_timepoint_t down_deadline;
 };
 
 struct cfw_http_proxy {
@@ -127,6 +131,8 @@ struct cfw_http_proxy {
     size_t upstream_count;
     size_t next_upstream;
     int least_connections;
+    size_t upstream_failure_threshold;
+    cfw_duration_t upstream_retry_cooldown;
     cfw_tls_ctx_t *tls_ctx;
     cfw_http_async_client_t *client;
     cfw_http_async_options_t client_options;
@@ -766,6 +772,30 @@ static void cfw_hp_on_done(void *user,
         conn->proxy->upstreams[conn->upstream_idx].active--;
     }
 
+    /* Reactive upstream health (ADR 0099): count transport-level
+     * failures, mark the upstream down for the cooldown once the
+     * threshold is crossed, reset on any successful exchange. */
+    if (conn->proxy != NULL &&
+        conn->upstream_idx < conn->proxy->upstream_count) {
+        struct cfw_hp_upstream *up =
+            &conn->proxy->upstreams[conn->upstream_idx];
+        if (res->status == CFW_OK) {
+            up->consecutive_failures = 0;
+        } else {
+            cfw_timepoint_t now;
+            up->consecutive_failures++;
+            if (up->consecutive_failures >=
+                    conn->proxy->upstream_failure_threshold &&
+                cfw_time_now(&now) == CFW_OK &&
+                cfw_timepoint_add(&now,
+                                  &conn->proxy->upstream_retry_cooldown,
+                                  &up->down_deadline) != CFW_OK) {
+                memset(&up->down_deadline, 0,
+                       sizeof(up->down_deadline));
+            }
+        }
+    }
+
     if (conn->state == CFW_HP_ORPHAN) {
         /* Downstream conn already gone; just release the slot. */
         cfw_hp_conn_release(conn);
@@ -814,34 +844,80 @@ static void cfw_hp_on_done(void *user,
 /* Upstream request dispatch                                            */
 /* ------------------------------------------------------------------ */
 
+/* True while the upstream is inside its failure cooldown (ADR 0099).
+ * A zero deadline (never failed) is always eligible. */
+static int cfw_hp_upstream_down(const struct cfw_hp_upstream *up)
+{
+    int expired = 1;
+
+    if (up->consecutive_failures == 0) {
+        return 0;
+    }
+    if (cfw_deadline_expired(&up->down_deadline, &expired) != CFW_OK) {
+        return 0;
+    }
+    return !expired;
+}
+
+/* Picks an upstream index honouring the health filter when
+ * healthy_only is set; returns (size_t)-1 when no candidate
+ * qualifies. Round-robin scans from the cursor; least-connections
+ * takes the minimum active count (ties keep cursor order). */
+static size_t cfw_hp_select_upstream(cfw_http_proxy_t *proxy,
+                                     int healthy_only)
+{
+    size_t idx = (size_t)-1;
+    size_t i;
+
+    if (!proxy->least_connections) {
+        for (i = 0; i < proxy->upstream_count; i++) {
+            size_t cand =
+                (proxy->next_upstream + i) % proxy->upstream_count;
+            if (healthy_only &&
+                cfw_hp_upstream_down(&proxy->upstreams[cand])) {
+                continue;
+            }
+            idx = cand;
+            break;
+        }
+        if (idx != (size_t)-1) {
+            proxy->next_upstream = (idx + 1u) % proxy->upstream_count;
+        }
+        return idx;
+    }
+    for (i = 0; i < proxy->upstream_count; i++) {
+        size_t cand =
+            (proxy->next_upstream + i) % proxy->upstream_count;
+        if (healthy_only &&
+            cfw_hp_upstream_down(&proxy->upstreams[cand])) {
+            continue;
+        }
+        if (idx == (size_t)-1 ||
+            proxy->upstreams[cand].active <
+                proxy->upstreams[idx].active) {
+            idx = cand;
+        }
+    }
+    if (idx != (size_t)-1) {
+        proxy->next_upstream = (idx + 1u) % proxy->upstream_count;
+    }
+    return idx;
+}
+
 /* Selects the upstream for the next request. Round-robin advances
  * the shared cursor; least-connections (ADR 0098) picks the lowest
  * in-flight count scanning from the cursor so ties rotate fairly.
- * Selection is per request: a keep-alive downstream conn may see
- * its requests land on different upstreams. */
+ * Upstreams inside their failure cooldown are skipped (ADR 0099);
+ * when every upstream is down the filter is bypassed. Selection is
+ * per request: a keep-alive downstream conn may see its requests
+ * land on different upstreams. */
 static size_t cfw_hp_pick_upstream(cfw_http_proxy_t *proxy)
 {
-    size_t idx;
+    size_t idx = cfw_hp_select_upstream(proxy, 1);
 
-    if (!proxy->least_connections) {
-        idx = proxy->next_upstream;
-        proxy->next_upstream =
-            (proxy->next_upstream + 1u) % proxy->upstream_count;
-        return idx;
+    if (idx == (size_t)-1) {
+        idx = cfw_hp_select_upstream(proxy, 0);
     }
-    idx = proxy->next_upstream;
-    {
-        size_t i;
-        for (i = 1; i < proxy->upstream_count; i++) {
-            size_t cand =
-                (proxy->next_upstream + i) % proxy->upstream_count;
-            if (proxy->upstreams[cand].active <
-                proxy->upstreams[idx].active) {
-                idx = cand;
-            }
-        }
-    }
-    proxy->next_upstream = (idx + 1u) % proxy->upstream_count;
     return idx;
 }
 
@@ -1312,6 +1388,18 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
     }
     proxy->step_quantum = options->step_quantum;
     proxy->least_connections = options->least_connections;
+    proxy->upstream_failure_threshold =
+        options->upstream_failure_threshold != 0
+            ? options->upstream_failure_threshold
+            : 3;
+    proxy->upstream_retry_cooldown = options->upstream_retry_cooldown;
+    if (proxy->upstream_retry_cooldown.nanoseconds == 0 &&
+        cfw_duration_from_millis(30000,
+                                 &proxy->upstream_retry_cooldown) !=
+            CFW_OK) {
+        free(proxy);
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
     if (proxy->step_quantum.nanoseconds == 0 &&
         cfw_duration_from_millis(CFW_HP_DEFAULT_STEP_QUANTUM_MS,
                                  &proxy->step_quantum) != CFW_OK) {

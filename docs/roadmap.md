@@ -252,8 +252,10 @@ Candidates, each gated on its own ADR and audit pass:
   upstreams, header rewriting, XFF, bounded buffering). Response
   streaming landed on top (ADR 0097: head/body sink callbacks with
   backpressure on the async client, incremental relay with framing
-  translation in the proxy). L7 health checks, least-connection
-  scheduling, and streaming request bodies remain open (own ADRs).
+  translation in the proxy). Upstream scheduling landed too:
+  least-connections (ADR 0098) and reactive failure-based health
+  with cooldown (ADR 0099). Active L7 health probes and streaming
+  request bodies remain open (own ADRs).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 

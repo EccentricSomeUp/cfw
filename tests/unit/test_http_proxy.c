@@ -751,6 +751,76 @@ cleanup:
     return rc;
 }
 
+/* ADR 0099: an upstream that keeps failing transport-level exchanges
+ * is marked down and skipped by selection; the healthy upstream
+ * absorbs all subsequent requests. */
+static int cfw_test_http_proxy_upstream_health(void)
+{
+    cfw_hp_upstream_t up[2];
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t c;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    int i;
+    uint16_t dead_port;
+    cfw_http_proxy_options_t opts;
+    cfw_http_proxy_upstream_t table[2];
+    static const char *req = "GET / HTTP/1.1\r\nhost: h\r\n\r\n";
+    static const char ok_script[] =
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+
+    memset(up, 0, sizeof(up));
+    memset(&opts, 0, sizeof(opts));
+    memset(table, 0, sizeof(table));
+    dead_port = cfw_hp_test_free_port();
+    CFW_HP_ASSERT(dead_port != 0);
+    table[0].host = "127.0.0.1";
+    table[0].port = dead_port; /* nothing listens here */
+    table[1].host = "127.0.0.1";
+    for (i = 0; i < 8; i++) {
+        up[1].httpd.responses[i] = ok_script;
+    }
+    up[1].httpd.response_count = 8;
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up[1], 0) == 0);
+    table[1].port = up[1].httpd.port;
+
+    opts.upstreams = table;
+    opts.upstream_count = 2;
+    opts.upstream_failure_threshold = 2;
+    opts.upstream_retry_cooldown.nanoseconds = 60000000000ull;
+    CFW_HP_ASSERT(cfw_http_proxy_create(&proxy, &opts) == CFW_OK);
+
+    /* Round-robin order with up0 dead: r1->up0 (fail 1), r2->up1,
+     * r3->up0 (fail 2 -> down), r4..r6->up1 (up0 skipped). */
+    for (i = 0; i < 6; i++) {
+        int want_502 = (i == 0 || i == 2);
+        cfw_fd_init(&c);
+        CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                          &c) == CFW_OK);
+        CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &c, req, resp,
+                                           sizeof(resp),
+                                           &resp_len) == 0);
+        if (want_502) {
+            CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "502"));
+        } else {
+            CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "200"));
+        }
+        cfw_fd_close(&c);
+    }
+    /* up1 served r2, r4, r5, r6 = 4 requests. */
+    CFW_HP_ASSERT(
+        atomic_load_explicit(&up[1].httpd.request_count,
+                             memory_order_relaxed) == 4);
+    rc = 0;
+cleanup:
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_upstream_stop(&up[1]);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_proxy_tls_downstream(void);
 #endif
@@ -769,6 +839,8 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_stream_http10", cfw_test_http_proxy_stream_http10},
     {"http_proxy_least_connections",
      cfw_test_http_proxy_least_connections},
+    {"http_proxy_upstream_health",
+     cfw_test_http_proxy_upstream_health},
 #if CFW_HAVE_TLS
     {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
 #endif
