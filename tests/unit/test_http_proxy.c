@@ -180,11 +180,12 @@ static void cfw_hp_upstream_stop(cfw_hp_upstream_t *u)
     cfw_test_httpd_stop(&u->httpd, &u->thread);
 }
 
-static cfw_status_t cfw_hp_proxy_create(cfw_http_proxy_t **out,
-                                        cfw_hp_upstream_t *ups,
-                                        size_t up_count,
-                                        int client_keep_alive,
-                                        uint64_t max_req_body)
+static cfw_status_t cfw_hp_proxy_create_ex(cfw_http_proxy_t **out,
+                                           cfw_hp_upstream_t *ups,
+                                           size_t up_count,
+                                           int client_keep_alive,
+                                           uint64_t max_req_body,
+                                           int least_connections)
 {
     cfw_http_proxy_options_t opts;
     size_t i;
@@ -201,7 +202,18 @@ static cfw_status_t cfw_hp_proxy_create(cfw_http_proxy_t **out,
     opts.upstream_count = up_count;
     opts.client_options.keep_alive = client_keep_alive;
     opts.max_request_body_size = max_req_body;
+    opts.least_connections = least_connections;
     return cfw_http_proxy_create(out, &opts);
+}
+
+static cfw_status_t cfw_hp_proxy_create(cfw_http_proxy_t **out,
+                                        cfw_hp_upstream_t *ups,
+                                        size_t up_count,
+                                        int client_keep_alive,
+                                        uint64_t max_req_body)
+{
+    return cfw_hp_proxy_create_ex(out, ups, up_count, client_keep_alive,
+                                  max_req_body, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -671,6 +683,74 @@ cleanup:
     return rc;
 }
 
+/* Least-connections scheduling (ADR 0098): with one upstream held
+ * (request never completes), subsequent requests must all land on
+ * the idle upstream rather than rotating onto the busy one. */
+static int cfw_test_http_proxy_least_connections(void)
+{
+    cfw_hp_upstream_t up[2];
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t c1, c2, c3;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    int spins;
+    static const char *req = "GET / HTTP/1.1\r\nhost: h\r\n\r\n";
+    static const char *ok_script =
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nup1!!";
+
+    memset(up, 0, sizeof(up));
+    /* up0 accepts but never responds: its in-flight count stays 1. */
+    up[0].httpd.hold = 1;
+    up[0].httpd.responses[0] = ok_script;
+    up[0].httpd.response_count = 1;
+    up[1].httpd.responses[0] = ok_script;
+    up[1].httpd.responses[1] = ok_script;
+    up[1].httpd.response_count = 2;
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up[0], 0) == 0);
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up[1], 0) == 0);
+    CFW_HP_ASSERT(cfw_hp_proxy_create_ex(&proxy, up, 2, 0, 0, 1) ==
+                  CFW_OK);
+
+    /* Request 1 pins up0 (first pick, tie -> cursor order). */
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &c1) == CFW_OK);
+    {
+        size_t sent = 0;
+        CFW_HP_ASSERT(cfw_net_send(&c1, req, strlen(req), &sent) ==
+                          CFW_OK &&
+                      sent == strlen(req));
+        for (spins = 0; spins < 100; spins++) {
+            (void)cfw_http_proxy_step(proxy, NULL);
+        }
+    }
+
+    /* Requests 2 and 3 must both be served by up1: least-connections
+     * sees up0.active == 1 while up1 drains back to 0. */
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &c2) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &c2, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "up1!"));
+
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &c3) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &c3, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "up1!"));
+    rc = 0;
+cleanup:
+    cfw_fd_close(&c1);
+    cfw_fd_close(&c2);
+    cfw_fd_close(&c3);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_upstream_stop(&up[0]);
+    cfw_hp_upstream_stop(&up[1]);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_proxy_tls_downstream(void);
 #endif
@@ -687,6 +767,8 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_stream_large_chunked",
      cfw_test_http_proxy_stream_large_chunked},
     {"http_proxy_stream_http10", cfw_test_http_proxy_stream_http10},
+    {"http_proxy_least_connections",
+     cfw_test_http_proxy_least_connections},
 #if CFW_HAVE_TLS
     {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
 #endif

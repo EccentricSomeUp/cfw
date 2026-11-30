@@ -110,6 +110,9 @@ struct cfw_hp_upstream {
     cfw_addr_t addr;
     char *host;
     cfw_tls_ctx_t *tls_ctx;
+    /* In-flight requests on this upstream (least-connections
+     * scheduling, ADR 0098); loop-thread only. */
+    size_t active;
 };
 
 struct cfw_http_proxy {
@@ -123,6 +126,7 @@ struct cfw_http_proxy {
     struct cfw_hp_upstream *upstreams;
     size_t upstream_count;
     size_t next_upstream;
+    int least_connections;
     cfw_tls_ctx_t *tls_ctx;
     cfw_http_async_client_t *client;
     cfw_http_async_options_t client_options;
@@ -753,6 +757,15 @@ static void cfw_hp_on_done(void *user,
 {
     cfw_hp_conn_t *conn = user;
 
+    /* The done callback fires exactly once per accepted upstream
+     * request — including the orphan path — so the in-flight count
+     * always balances the dispatch-time increment (ADR 0098). */
+    if (conn->proxy != NULL &&
+        conn->upstream_idx < conn->proxy->upstream_count &&
+        conn->proxy->upstreams[conn->upstream_idx].active > 0) {
+        conn->proxy->upstreams[conn->upstream_idx].active--;
+    }
+
     if (conn->state == CFW_HP_ORPHAN) {
         /* Downstream conn already gone; just release the slot. */
         cfw_hp_conn_release(conn);
@@ -801,14 +814,40 @@ static void cfw_hp_on_done(void *user,
 /* Upstream request dispatch                                            */
 /* ------------------------------------------------------------------ */
 
+/* Selects the upstream for the next request. Round-robin advances
+ * the shared cursor; least-connections (ADR 0098) picks the lowest
+ * in-flight count scanning from the cursor so ties rotate fairly.
+ * Selection is per request: a keep-alive downstream conn may see
+ * its requests land on different upstreams. */
+static size_t cfw_hp_pick_upstream(cfw_http_proxy_t *proxy)
+{
+    size_t idx;
+
+    if (!proxy->least_connections) {
+        idx = proxy->next_upstream;
+        proxy->next_upstream =
+            (proxy->next_upstream + 1u) % proxy->upstream_count;
+        return idx;
+    }
+    idx = proxy->next_upstream;
+    {
+        size_t i;
+        for (i = 1; i < proxy->upstream_count; i++) {
+            size_t cand =
+                (proxy->next_upstream + i) % proxy->upstream_count;
+            if (proxy->upstreams[cand].active <
+                proxy->upstreams[idx].active) {
+                idx = cand;
+            }
+        }
+    }
+    proxy->next_upstream = (idx + 1u) % proxy->upstream_count;
+    return idx;
+}
+
 static void cfw_hp_dispatch(cfw_http_proxy_t *proxy, cfw_hp_conn_t *conn)
 {
-    /* Round-robin is per request, not per connection: a keep-alive
-     * downstream conn may see its requests land on different
-     * upstreams. */
-    conn->upstream_idx = proxy->next_upstream;
-    proxy->next_upstream =
-        (proxy->next_upstream + 1u) % proxy->upstream_count;
+    conn->upstream_idx = cfw_hp_pick_upstream(proxy);
     {
     cfw_http_async_request_t req;
     cfw_status_t st;
@@ -848,6 +887,7 @@ static void cfw_hp_dispatch(cfw_http_proxy_t *proxy, cfw_hp_conn_t *conn)
         cfw_hp_conn_clear_request(conn);
         return;
     }
+    proxy->upstreams[conn->upstream_idx].active++;
     conn->state = CFW_HP_UPSTREAM;
     }
 }
@@ -1271,6 +1311,7 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
         return CFW_ERROR_INVALID_ARGUMENT;
     }
     proxy->step_quantum = options->step_quantum;
+    proxy->least_connections = options->least_connections;
     if (proxy->step_quantum.nanoseconds == 0 &&
         cfw_duration_from_millis(CFW_HP_DEFAULT_STEP_QUANTUM_MS,
                                  &proxy->step_quantum) != CFW_OK) {

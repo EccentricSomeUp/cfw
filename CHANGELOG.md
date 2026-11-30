@@ -26,6 +26,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   and mid-stream downstream death uses the orphan state so sink
   callbacks never touch freed staging. Per-connection memory is now
   bounded by `2 * out_buffer_size` regardless of body size.
+- `cfw_http_proxy_options_t.least_connections` (ADR 0098): opt-in
+  least-connections upstream scheduling — each request goes to the
+  upstream with the fewest in-flight requests, ties rotating from
+  the round-robin cursor. Default 0 keeps pure round-robin.
 - `cfw/http_proxy.h`: L7 HTTP/1.1 reverse proxy (ADR 0096) —
   `cfw_http_proxy_t` accepts downstream HTTP/1.1 connections via
   `cfw_http1_conn_t`, forwards requests through a shared

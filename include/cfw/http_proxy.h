@@ -105,6 +105,11 @@ typedef struct cfw_http_proxy_options {
      * 10 milliseconds. Bounds added latency when both legs are
      * idle. */
     cfw_duration_t step_quantum;
+    /* Nonzero selects least-connections upstream scheduling
+     * (ADR 0098): each request goes to the upstream with the fewest
+     * in-flight requests, ties rotating from the round-robin
+     * cursor. 0 (default) keeps pure round-robin. */
+    int least_connections;
 } cfw_http_proxy_options_t;
 
 typedef struct cfw_http_proxy cfw_http_proxy_t;
