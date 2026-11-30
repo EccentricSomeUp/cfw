@@ -125,6 +125,21 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   smaller, and an automatic dynamic-table size update when the
   peer's SETTINGS_HEADER_TABLE_SIZE is below 4096. Round-trip
   tested against the decoder including eviction-sync stress.
+- `cfw/http2_conn.h`: HTTP/2 server connection (ADR 0089 Phase B1) —
+  `cfw_http2_conn_init`/`_next_event`/`_flush`/`_free` bind an
+  accepted nonblocking socket (or the shared transport override) to
+  the RFC 9113 connection preface, SETTINGS handshake (our SETTINGS
+  is queued at init; peer settings are parsed with RFC 6.9.2
+  INITIAL_WINDOW_SIZE delta semantics), HEADERS/CONTINUATION header
+  blocks decoded through `cfw_hpack_decode`, DATA body events with
+  connection+stream flow-control windows and automatic
+  WINDOW_UPDATE replenishment, PING/SETTINGS ACKs, RST_STREAM for
+  refused streams (`max_streams` enforced), GOAWAY on
+  `close_after_write`, and protocol-error GOAWAYs. Stream state
+  machine covers open/half-closed-remote plus refused-block draining;
+  header-block continuation exclusivity, odd/increasing stream-id
+  rules, frame-size and header-block caps are enforced. Application
+  response serialization (HEADERS/DATA for streams) is Phase C.
 - `cfw/http2_frame.h`: HTTP/2 frame codec (ADR 0089 Phase A) —
   `cfw_h2_frame_parse_header`/`_encode_header` round-trip the 9-octet
   frame header (24-bit length, type, flags, 31-bit stream id with

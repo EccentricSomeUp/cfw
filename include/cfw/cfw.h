@@ -18,6 +18,7 @@
 #include <cfw/dispatch.h>
 #include <cfw/error_response.h>
 #include <cfw/http1_conn.h>
+#include <cfw/http2_conn.h>
 #include <cfw/http2_frame.h>
 #include <cfw/hpack.h>
 #include <cfw/log.h>
