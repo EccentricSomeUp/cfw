@@ -11,7 +11,10 @@ ADR 0089 shipped server-side HTTP/2 in phases and explicitly deferred
 the cleartext `Upgrade: h2c` mechanism (RFC 7540 §3.2 / RFC 9113 §3.2),
 landing only prior-knowledge detection of the `PRI * HTTP/2.0`
 preface. That leaves browsers and intermediaries that only speak h2c
-through the HTTP/1.1 upgrade path unserved.
+through the HTTP/1.1 upgrade path unserved. RFC 9113 §3.1 has since
+deprecated the `h2c` and `HTTP2-Settings` tokens — the mechanism was
+never widely deployed — but prior-knowledge h2c remains common, so the
+server implements the upgrade for interoperability at low cost.
 
 The upgrade is not a normal dispatch response: the server must answer
 `101 Switching Protocols`, preserve the HTTP/1.1 request as stream 1,
@@ -31,12 +34,16 @@ hook (ADR 0034), which hands a raw fd to application code.
    `cfw_http2_app`; POLLIN is masked during the drain so no HTTP/2
    preface bytes are fed to the HTTP/1 reader.
 
-2. **Strict candidate rules.** The request must be HTTP/1.1, bodyless
-   (`CFW_HTTP_BODY_NONE`), carry exactly one `Upgrade` field containing
-   the `h2c` token, `Connection` tokens for both `Upgrade` and
-   `HTTP2-Settings`, and exactly one `HTTP2-Settings` field. TLS
-   connections are excluded (ALPN selects `h2` instead). Body-bearing
-   or malformed candidates fall back to ordinary HTTP/1.1 dispatch;
+2. **Strict candidate rules.** The request must be HTTP/1.1, carry
+   exactly one `Upgrade` field containing the `h2c` token, `Connection`
+   tokens for both `Upgrade` and `HTTP2-Settings`, and exactly one
+   `HTTP2-Settings` field. TLS connections are excluded (ALPN selects
+   `h2` instead). A request body is permitted only when the HTTP/1.1
+   reader fully buffers it before MESSAGE_DONE — i.e. when the
+   server's `upload_begin` hook is unset; the buffered body becomes
+   stream-1 DATA on adoption (chunked bodies get an injected
+   `Content-Length`, matching the HPACK path). Upload-backed bodies
+   and malformed candidates fall back to ordinary HTTP/1.1 dispatch;
    they are never partially upgraded.
 
 3. **HTTP2-Settings handling.** The header value is base64url-decoded
@@ -79,9 +86,10 @@ hook (ADR 0034), which hands a raw fd to application code.
   overrides them: `cfw_server_conn_start_h2` clears them for
   prior-knowledge/TLS paths, and the h2c path supplies the decoded
   payload only for the upgrade connection.
-- Deferred still: server push, h2c upgrade for requests with bodies
-  (the HTTP/1.1 body would have to be replayed as DATA before the
-  response), and any client-side h2c support.
+- Deferred still: server push and any client-side h2c support. The
+  RFC 7540 §3.2 mechanism itself is deprecated by RFC 9113 §3.1; this
+  implementation exists for interoperability and carries no forward
+  commitment.
 - Audits: protocol state machine and downgrade ordering (audit 3/8),
   base64url/settings bounds and memory ownership across the fd handoff
   (audits 1/6), single-threaded per-connection concurrency (audit 5).

@@ -848,6 +848,34 @@ static int cfw_chaos_test_h2c_rst_after_upgrade(void)
     return 0;
 }
 
+/* Same transition with a buffered request body (ADR 0109): the body is
+ * adopted as stream-1 DATA, then an abortive close must still reap the
+ * h2 connection cleanly. */
+static int cfw_chaos_test_h2c_body_rst_after_upgrade(void)
+{
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
+                           &srv, &client,
+                           "GET /ok HTTP/1.1\r\n"
+                           "Host: chaos\r\n"
+                           "Content-Length: 4\r\n"
+                           "Upgrade: h2c\r\n"
+                           "Connection: Upgrade, HTTP2-Settings\r\n"
+                           "HTTP2-Settings: AAQAABAA\r\n"
+                           "\r\n"
+                           "body"),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 30), 0);
+    cfw_chaos_rst(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
 /* A client that pipelines the HTTP/2 preface before the 101 violates
  * the upgrade ordering; the server must decline the upgrade and serve
  * the request as ordinary HTTP/1.1 (ADR 0109). */
@@ -908,6 +936,8 @@ const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_rst_during_response", cfw_chaos_test_rst_during_response},
     {"chaos_h2c_rst_after_upgrade",
      cfw_chaos_test_h2c_rst_after_upgrade},
+    {"chaos_h2c_body_rst_after_upgrade",
+     cfw_chaos_test_h2c_body_rst_after_upgrade},
     {"chaos_h2c_early_preface_declined",
      cfw_chaos_test_h2c_early_preface_declined},
 #if CFW_PLATFORM_LINUX

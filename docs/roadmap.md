@@ -217,8 +217,8 @@ Candidates, each gated on its own ADR and audit pass:
   server wiring (ALPN "h2" for TLS, prior-knowledge preface sniff
   and RFC 7540 §3.2 `Upgrade: h2c` for cleartext — ADR 0109).
   Remaining deferred items each need their own ADR: server push,
-  priority, trailer semantics, h2 client, TLS-without-ALPN prior
-  knowledge, and h2c upgrade for requests with bodies.
+  priority, trailer semantics, h2 client, and TLS-without-ALPN prior
+  knowledge.
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a

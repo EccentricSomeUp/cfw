@@ -5211,6 +5211,57 @@ static int test_server_http2c_upgrade(void)
     return 0;
 }
 
+static int test_server_http2c_upgrade_with_body(void)
+{
+    cfw_test_server ts;
+    cfw_fd_t client;
+    unsigned char buf[16384];
+    size_t n;
+    size_t head_end;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup_h2(
+                           &ts, (cfw_duration_t){0},
+                           (cfw_duration_t){0}, 8),
+                       0);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+    /* RFC 7540 3.2 permits a payload body when it is sent in full
+     * before the HTTP/2 frames; the buffered body becomes stream-1
+     * DATA via the adopted request. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /hello HTTP/1.1\r\n"
+                                     "Host: h2c\r\n"
+                                     "Content-Length: 4\r\n"
+                                     "Upgrade: h2c\r\n"
+                                     "Connection: Upgrade, HTTP2-Settings\r\n"
+                                     "HTTP2-Settings: AAQAABAA\r\n"
+                                     "\r\n"
+                                     "body"),
+                       0);
+    n = cfw_test_h2_await(&ts.server, &client, buf, sizeof(buf), 96);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains((const char *)buf, n,
+                                           "HTTP/1.1 101 Switching Protocols"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains((const char *)buf, n,
+                                           "srv-ok"));
+    head_end = 0;
+    for (size_t i = 0; i + 4 <= n; i++) {
+        if (memcmp(buf + i, "\r\n\r\n", 4) == 0) {
+            head_end = i + 4;
+            break;
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(head_end != 0 && head_end + 9 <= n);
+    CFW_TEST_ASSERT_EQ(buf[head_end + 3], CFW_H2_FRAME_SETTINGS);
+    CFW_TEST_ASSERT_EQ(buf[head_end + 4], 0);
+
+    cfw_fd_close(&client);
+    cfw_test_server_teardown(&ts);
+    return 0;
+}
+
 static int test_server_http2c_requires_settings(void)
 {
     cfw_test_server ts;
@@ -5829,6 +5880,8 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_http2_post_body", test_server_http2_post_body},
     {"server_http2_http1_fallback", test_server_http2_http1_fallback},
     {"server_http2c_upgrade", test_server_http2c_upgrade},
+    {"server_http2c_upgrade_with_body",
+     test_server_http2c_upgrade_with_body},
     {"server_http2c_requires_settings",
      test_server_http2c_requires_settings},
     {"server_http2c_invalid_settings", test_server_http2c_invalid_settings},

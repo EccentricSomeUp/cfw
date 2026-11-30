@@ -221,7 +221,7 @@ struct cfw_server_conn {
     int proto_unknown;
     int h2c_sniff;
     /* h2c Upgrade transition (ADR 0109): h2c_upgrade marks a validated
-     * bodyless Upgrade: h2c request whose MESSAGE_DONE will switch the
+     * Upgrade: h2c request whose MESSAGE_DONE will switch the
      * connection; h2c_switch means the 101 response is queued/draining
      * and the fd must not return to HTTP/1 parsing; h2c_settings holds
      * the decoded HTTP2-Settings payload until the app adopts stream 1. */
@@ -608,6 +608,9 @@ static cfw_status_t cfw_server_conn_start_h2_upgrade(
         return st;
     }
     cfw_http1_conn_free(&conn->http);
+    /* The adopted stream copied any request body into the h2 app;
+     * release the h1 accumulation buffer promptly. */
+    cfw_buffer_free(&conn->body);
     conn->proto_unknown = 0;
     conn->h2c_sniff = 0;
     conn->h2c_upgrade = 0;
@@ -1674,14 +1677,16 @@ static int cfw_server_h2c_settings_valid(const unsigned char *p,
 }
 
 /* Validates an HTTP/1.1 h2c Upgrade request (RFC 7540 3.2) and decodes
- * its HTTP2-Settings payload into conn->h2c_settings. Returns 1 for a
- * bodyless upgrade candidate, 0 for ordinary HTTP/1.1, and -1 on
- * allocation failure (caller marks the conn dead). Body-bearing
- * requests are declined here: they remain normal HTTP/1.1 requests. */
+ * its HTTP2-Settings payload into conn->h2c_settings. Returns 1 for an
+ * upgrade candidate, 0 for ordinary HTTP/1.1, and -1 on allocation
+ * failure (caller marks the conn dead). A request body is allowed only
+ * when it will be fully buffered by the HTTP/1 reader (no upload hooks);
+ * upload-backed bodies stay normal HTTP/1.1 requests. */
 static int cfw_server_h2c_request(cfw_server_t *server,
                                   cfw_server_conn_t *conn)
 {
     cfw_http_message_framing_t framing;
+    int carries_body;
     cfw_strview_t block;
     cfw_strview_t settings_value;
     size_t cursor = 0;
@@ -1692,8 +1697,13 @@ static int cfw_server_h2c_request(cfw_server_t *server,
     if (!server->options.http2 || conn->tls != NULL ||
         conn->head.request_line.version.major != 1 ||
         conn->head.request_line.version.minor != 1 ||
-        cfw_http_request_framing(&conn->head, &framing) != CFW_OK ||
-        framing.framing != CFW_HTTP_BODY_NONE ||
+        cfw_http_request_framing(&conn->head, &framing) != CFW_OK) {
+        return 0;
+    }
+    carries_body = framing.framing == CFW_HTTP_BODY_CHUNKED ||
+                   (framing.framing == CFW_HTTP_BODY_CONTENT_LENGTH &&
+                    framing.content_length != 0);
+    if ((carries_body && server->options.upload_begin != NULL) ||
         cfw_server_head_header_count(&conn->head, "upgrade") != 1 ||
         !cfw_server_head_header_has_token(&conn->head, "upgrade", "h2c") ||
         !cfw_server_head_header_has_token(&conn->head, "connection",
@@ -1789,7 +1799,6 @@ static void cfw_server_h2c_finish(cfw_server_t *server,
     conn->h2c_switch = 1;
     conn->have_head = 0;
     conn->audit_pending = 0; /* the h2 stream emits the audit record */
-    cfw_buffer_clear(&conn->body);
     cfw_server_conn_deadline(conn, server->options.keep_alive_timeout);
     if (cfw_http1_conn_flush(&conn->http) == CFW_ERROR_IO) {
         conn->dead = 1;
@@ -1943,9 +1952,9 @@ static void cfw_server_service_read(cfw_server_t *server,
                     cfw_server_expect_continue(server, conn);
                 }
             }
-            /* h2c Upgrade (ADR 0109): a validated bodyless
-             * Upgrade: h2c request switches protocols at MESSAGE_DONE
-             * instead of dispatching as HTTP/1.1. */
+            /* h2c Upgrade (ADR 0109): a validated Upgrade: h2c
+             * request switches protocols at MESSAGE_DONE instead of
+             * dispatching as HTTP/1.1. */
             {
                 int h2c = cfw_server_h2c_request(server, conn);
                 if (h2c < 0) {
