@@ -17,6 +17,17 @@
       }
     },
     {
+      "name": "quick",
+      "displayName": "Quick inner-loop tier (no examples, Debug)",
+      "binaryDir": "${sourceDir}/build/quick",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CFW_ENABLE_WERROR": "ON",
+        "CFW_ENABLE_SANITIZERS": "OFF",
+        "CFW_BUILD_EXAMPLES": "OFF"
+      }
+    },
+    {
       "name": "release",
       "displayName": "Release",
       "binaryDir": "${sourceDir}/build/release",
@@ -103,6 +114,10 @@
       "configurePreset": "debug"
     },
     {
+      "name": "quick",
+      "configurePreset": "quick"
+    },
+    {
       "name": "release",
       "configurePreset": "release"
     },
@@ -135,6 +150,14 @@
     {
       "name": "debug",
       "configurePreset": "debug",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "quick",
+      "configurePreset": "quick",
       "configuration": "Debug",
       "output": {
         "outputOnFailure": true

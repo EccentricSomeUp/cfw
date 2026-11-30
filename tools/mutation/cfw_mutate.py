@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+"""Minimal source mutator for cfw (testing-roadmap: mutation testing).
+
+Mutates comparison and logical operators in src/cfw/*.c one site at
+a time, rebuilds cfw_unit_tests incrementally, and runs the unit
+suite (or a per-file filter subset) as the kill oracle. Reports
+killed / survived / invalid / timeout per file and a total kill
+rate — the honest answer to "are the tests actually testing?".
+
+This is a deliberate lightweight alternative to Mull/mutagen: it
+needs only Python 3 stdlib + the debug preset. It is NOT a CI gate;
+run it before releases or when changing parser/security-critical
+code. Typical cost is ~30-60s per mutant.
+
+Usage:
+    python3 tools/mutation/cfw_mutate.py [options]
+
+Options:
+    --files F [F ...]   src files to mutate (default: the parser and
+                        dispatch core below)
+    --max-per-file N    mutants per file, evenly spaced (default 12)
+    --build-dir DIR     preset build dir (default build/debug)
+    --timeout SEC       per-mutant test timeout (default 240)
+    --filter TEXT       run only unit cases matching TEXT for every
+                        file (default: per-file suite map, else all)
+    --list              print mutation sites without mutating
+    -h, --help          this help
+
+Kill semantics: a mutant is KILLED when the test run exits nonzero
+(assertion failure, sanitizer report, crash) or times out; SURVIVED
+when the suite passes; INVALID when the mutant does not compile.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+UNIT_BIN = os.path.join("tests", "cfw_unit_tests")
+
+DEFAULT_FILES = [
+    "src/cfw/http1.c",
+    "src/cfw/http1_conn.c",
+    "src/cfw/http.c",
+    "src/cfw/dispatch.c",
+]
+
+# file -> unit-test --filter substrings. The filter matches suite or
+# case names; several filters run the binary once each.
+FILE_FILTERS = {
+    "src/cfw/http1.c": ["http1", "server"],
+    "src/cfw/http1_conn.c": ["http1_conn", "server"],
+    "src/cfw/http.c": ["http", "dispatch", "server"],
+    "src/cfw/dispatch.c": ["dispatch", "server", "route"],
+}
+
+# Ordered operator mutations. Multi-char operators must precede the
+# single-char ones they contain.
+MUTATIONS = [
+    ("==", "!="),
+    ("!=", "=="),
+    ("<=", "<"),
+    (">=", ">"),
+    ("&&", "||"),
+    ("||", "&&"),
+    ("<", "<="),
+    (">", ">="),
+]
+
+# Matches comments and literals so operator sites inside them are
+# never mutated.
+SKIP_RE = re.compile(
+    r"//[^\n]*"          # line comment
+    r"|/\*.*?\*/"        # block comment
+    r'|"(?:\\.|[^"\\\n])*"'  # string literal
+    r"|'(?:\\.|[^'\\\n])'"   # char literal
+    , re.DOTALL)
+
+
+def mutation_sites(text):
+    """Return [(offset, old, new), ...] for every mutable operator
+    occurrence outside comments, literals, and preprocessor lines,
+    in file order."""
+    import bisect
+
+    masked = [(m.start(), m.end()) for m in SKIP_RE.finditer(text)]
+    starts = [s for s, _ in masked]
+
+    # Line-start offsets for the preprocessor check.
+    line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+
+    def in_skip(off):
+        i = bisect.bisect_right(starts, off) - 1
+        return i >= 0 and off < masked[i][1]
+
+    def in_preprocessor(off):
+        li = bisect.bisect_right(line_starts, off) - 1
+        ls = line_starts[li]
+        nl = text.find("\n", ls)
+        line = text[ls:nl if nl != -1 else len(text)]
+        return line.lstrip().startswith("#")
+
+    raw = []
+    for seq, (old, new) in enumerate(MUTATIONS):
+        for m in re.finditer(re.escape(old), text):
+            off = m.start()
+            end = off + len(old)
+            if in_skip(off) or in_skip(end - 1) or \
+                    in_preprocessor(off):
+                continue
+            before = text[off - 1] if off > 0 else " "
+            after = text[end] if end < len(text) else " "
+            if len(old) == 1:
+                # Reject runs ('<<', '>>', '<=', '>=') and '->'.
+                if before == old or after == old:
+                    continue
+                if old == ">" and before == "-":
+                    continue
+            else:
+                # Two-char ops: reject when embedded in a longer run
+                # of the same characters ('<<=', '!==', ...).
+                if before in old or after in old:
+                    continue
+            raw.append((off, seq, old, new))
+    # Keep the earliest operator at each offset (multi-char ops were
+    # enumerated first, so they win over their single-char tails).
+    raw.sort(key=lambda t: (t[0], t[1]))
+    chosen = []
+    last_end = -1
+    for off, _seq, old, new in raw:
+        if off >= last_end:
+            chosen.append((off, old, new))
+            last_end = off + len(old)
+    return chosen
+
+
+def build_and_test(build_dir, filters, timeout):
+    """Incremental build + filtered unit run. Returns
+    'killed' | 'survived' | 'invalid' | 'timeout'."""
+    b = subprocess.run(
+        ["cmake", "--build", build_dir, "--target", "cfw_unit_tests",
+         "--parallel"],
+        cwd=REPO, capture_output=True, text=True)
+    if b.returncode != 0:
+        tail = "\n".join((b.stdout + b.stderr).splitlines()[-15:])
+        print("    build failed:\n" + "\n".join(
+            "      " + l for l in tail.splitlines()))
+        return "invalid"
+    binpath = os.path.join(build_dir, UNIT_BIN)
+    if not filters:
+        filters = [None]
+    for f in filters:
+        cmd = [binpath]
+        if f:
+            cmd += ["--filter", f]
+        try:
+            r = subprocess.run(cmd, cwd=REPO, capture_output=True,
+                               text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        if r.returncode != 0:
+            # Surface the first failing assertion for triage.
+            for line in (r.stdout + r.stderr).splitlines():
+                if "assertion failed" in line or "FAIL " in line:
+                    print("    killed by: " + line.strip())
+                    break
+            return "killed"
+    return "survived"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=
+                                 argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--files", nargs="+", default=DEFAULT_FILES)
+    ap.add_argument("--max-per-file", type=int, default=12)
+    ap.add_argument("--build-dir", default="build/debug")
+    ap.add_argument("--timeout", type=int, default=240)
+    ap.add_argument("--filter", default=None)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--json", default=None)
+    args = ap.parse_args()
+
+    results = {}
+    totals = {"killed": 0, "survived": 0, "invalid": 0, "timeout": 0}
+
+    for rel in args.files:
+        path = os.path.join(REPO, rel)
+        if not os.path.isfile(path):
+            print(f"skip {rel}: not found", file=sys.stderr)
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        sites = mutation_sites(text)
+        if not sites:
+            print(f"{rel}: no mutation sites")
+            continue
+        if len(sites) > args.max_per_file:
+            # Evenly spaced selection across the file.
+            step = len(sites) / args.max_per_file
+            sites = [sites[int(i * step)] for i in
+                     range(args.max_per_file)]
+        print(f"{rel}: {len(sites)} mutants")
+        if args.list:
+            for off, old, new in sites:
+                line = text.count("\n", 0, off) + 1
+                print(f"  L{line}: {old} -> {new}")
+            continue
+
+        filters = ([args.filter] if args.filter
+                   else FILE_FILTERS.get(rel, [None]))
+        file_res = {"killed": 0, "survived": 0, "invalid": 0,
+                    "timeout": 0}
+        for idx, (off, old, new) in enumerate(sites, 1):
+            line = text.count("\n", 0, off) + 1
+            mutated = text[:off] + new + text[off + len(old):]
+            label = f"{rel}:{line} {old}->{new}"
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(mutated)
+            try:
+                verdict = build_and_test(args.build_dir, filters,
+                                         args.timeout)
+            finally:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            file_res[verdict] += 1
+            totals[verdict] += 1
+            print(f"  [{idx}/{len(sites)}] {label}: {verdict}")
+        killable = file_res["killed"] + file_res["survived"] + \
+            file_res["timeout"]
+        rate = (100.0 * (file_res["killed"] + file_res["timeout"]) /
+                killable) if killable else 0.0
+        print(f"  {rel}: kill rate "
+              f"{file_res['killed'] + file_res['timeout']}/{killable} "
+              f"({rate:.0f}%) "
+              f"[invalid {file_res['invalid']}, "
+              f"survived {file_res['survived']}]")
+        results[rel] = file_res
+
+    done = totals["killed"] + totals["survived"] + totals["timeout"]
+    if done:
+        rate = 100.0 * (totals["killed"] + totals["timeout"]) / done
+        print(f"TOTAL: {totals['killed'] + totals['timeout']}/{done} "
+              f"mutants detected ({rate:.0f}%), "
+              f"{totals['survived']} survived, "
+              f"{totals['invalid']} invalid")
+    if args.json:
+        with open(args.json, "w") as fh:
+            json.dump({"files": results, "totals": totals}, fh, indent=2)
+
+
+if __name__ == "__main__":
+    main()

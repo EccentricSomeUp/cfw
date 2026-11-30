@@ -99,6 +99,20 @@ ctest --preset debug --output-on-failure
 ctest --preset sanitizers --output-on-failure
 ```
 
+### Quick inner-loop tier
+
+The `quick` preset builds the same Debug configuration minus the
+examples (`CFW_BUILD_EXAMPLES=OFF`), which is the bulk of link time:
+
+```sh
+cmake --preset quick && cmake --build --preset quick
+ctest --preset quick -R 'cfw_(unit|security)' --output-on-failure
+```
+
+`ctest -R` narrows to the unit and security binaries (~30s) and skips
+the integration, pollset-variant, and install-smoke legs; the full
+`debug` preset run remains the merge gate.
+
 `cfw_unit_tests` also replays the adversarial corpus in `tests/fuzz/corpus`
 (see `tests/fuzz/README.md`) and, when a C++ compiler is available, builds a
 `cfw_cpp_consumer` test proving the public headers compile as C++. The
@@ -207,6 +221,35 @@ Aspirational directions for deepening the suite — fuzzing maturity,
 chaos/fault-injection testing, property-based and metamorphic oracles,
 deterministic simulation, mutation testing, and targeted test selection —
 are recorded in `docs/testing-roadmap.md`.
+
+## Mutation testing
+
+`tools/mutation/cfw_mutate.py` is a stdlib-only source mutator: it
+flips comparison and logical operators in `src/cfw/*.c` one site at
+a time, rebuilds `cfw_unit_tests` incrementally, and runs the unit
+suite (or a per-file filter subset) as the kill oracle. It reports
+killed / survived / invalid / timeout per file plus a total kill
+rate — a direct measure of whether the suite actually exercises the
+mutated logic, complementing line coverage.
+
+```sh
+python3 tools/mutation/cfw_mutate.py                     # default file set
+python3 tools/mutation/cfw_mutate.py --list --files src/cfw/http1.c
+python3 tools/mutation/cfw_mutate.py --files src/cfw/http.c \
+    --max-per-file 20 --json /tmp/mutants.json
+```
+
+It is not a CI gate — expect ~30-60s per mutant. The mutator edits
+`src/cfw` files in place while running: do not run it concurrently
+with other builds or test runs, and never while you have uncommitted
+work you haven't reviewed (it restores each file after every
+mutant, but a killed run could leave one applied — `git diff` will
+show it). Run it before
+releases or after changing parser- and security-critical code, and
+investigate SURVIVED mutants: each one is either an untested path or
+a test asserting the wrong thing. TIMEOUT counts as detected (a hang
+is a found bug); INVALID means the mutant did not compile and is
+excluded from the rate.
 
 ## Coverage and sanitizer expectations
 

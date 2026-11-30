@@ -88,10 +88,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
 
 ### Test-strength measurement
 
-- **Mutation testing.** Mull (LLVM) or `mutagen`-style source mutators:
-  measure the fraction of injected bugs the suite kills. For critical
-  infrastructure this answers "are the tests actually testing?" — a
-  per-module kill-rate dashboard is far more honest than line coverage.
+- **Mutation testing.** *Tooling landed:* `tools/mutation/cfw_mutate.py`
+  flips comparison/logical operators in `src/cfw/*.c`, rebuilds
+  incrementally, and reports per-file kill rates against the unit
+  suite — a stdlib-only stand-in for Mull/mutagen, run manually
+  pre-release. Remaining: a scheduled/nightly CI job that tracks
+  kill-rate trends per module, and surviving-mutant triage into new
+  tests.
 - **Branch coverage gates.** *Landed:* the `coverage`
   configure preset (Clang `-fprofile-instr-generate`),
   `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a
@@ -231,9 +234,12 @@ human change loops. Support targeted runs at three levels:
    trigger unit + security + the relevant fuzz replay, while `src/cfw/ws*`
    pulls the websocket suites. Agents and developers run only the mapped
    subset; CI runs everything.
-3. **Preset tiers.** A `quick` build/test tier (unit + security only, no
-   TLS, no fuzz replay) for inner-loop iteration; `full` remains the release
-   gate. Document the tier commands in `docs/process/testing.md`.
+3. **Preset tiers.** *Landed:* the `quick` configure/build/test
+   presets build Debug without examples
+   (`CFW_BUILD_EXAMPLES=OFF`); inner-loop verification is
+   `ctest --preset quick -R 'cfw_(unit|security)'`. The full `debug`
+   run remains the merge gate. Documented in
+   `docs/process/testing.md`.
 
 The goal is that a change to one subsystem can be verified in seconds-to-
 minutes rather than a 10+ minute full-suite run, while release and audit

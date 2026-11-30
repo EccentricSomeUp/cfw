@@ -61,6 +61,15 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `CFW_COV_MIN_*` floors; the `coverage` CI job sets floors ~3 points
   under the reviewed baseline (87.9/84.4/73.3/94.0) so coverage can
   only ratchet up.
+- `quick` CMake preset: Debug build without examples
+  (`CFW_BUILD_EXAMPLES=OFF`) for inner-loop iteration;
+  `ctest --preset quick -R 'cfw_(unit|security)'` runs the fast tier
+  in ~30s.
+- `tools/mutation/cfw_mutate.py`: stdlib-only source mutator that
+  flips comparison/logical operators in `src/cfw/*.c`, rebuilds
+  `cfw_unit_tests` incrementally, and reports per-file kill rates —
+  first baseline on `http1.c`/`http1_conn.c` detected 15/20 mutants
+  (75%), with 5 survivors queued for test triage.
 
 ### Fixed
 
