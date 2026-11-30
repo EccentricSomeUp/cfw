@@ -326,6 +326,11 @@ typedef struct cfw_http2_client_result {
      * only during the callback. */
     const cfw_hpack_header_t *headers;
     size_t header_count;
+    /* Decoded response trailer fields when a second HEADERS block
+     * arrived before stream end. Valid only during the done callback;
+     * trailer_count is zero when no trailers were received. */
+    const cfw_hpack_header_t *trailers;
+    size_t trailer_count;
     /* Accumulated decoded body when the request supplied no
      * body_sink; empty otherwise. Valid only during the callback. */
     cfw_strview_t body;

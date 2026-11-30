@@ -52,6 +52,7 @@ typedef struct cfw_test_h2cl_result {
     uint64_t body_bytes;
     size_t body_len;
     char body[8192];
+    size_t trailer_count;
     int calls;
 } cfw_test_h2cl_result_t;
 
@@ -66,6 +67,7 @@ static void cfw_test_h2cl_done(void *user,
     r->status_code = result->status_code;
     r->error_code = result->error_code;
     r->header_count = result->header_count;
+    r->trailer_count = result->trailer_count;
     r->body_bytes = result->body_bytes;
     r->saw_content_type = 0;
     for (i = 0; i < result->header_count; i++) {
@@ -255,7 +257,7 @@ static void cfw_test_h2cl_server_respond(cfw_test_h2cl_server_t *srv,
 
     if (!r->hdr_sent) {
         st = cfw_http2_conn_send_response_headers(
-            &srv->h2, sid, status, hdrs, 1, body_len == 0);
+            &srv->h2, sid, status, hdrs, 1, body_len == 0 && srv->mode != 3);
         if (st != CFW_OK) {
             srv->failed = 1;
             return;
@@ -270,13 +272,34 @@ static void cfw_test_h2cl_server_respond(cfw_test_h2cl_server_t *srv,
         size_t accepted = 0;
         st = cfw_http2_conn_send_data(
             &srv->h2, sid, srv->body + r->sent, body_len - r->sent,
-            1, &accepted);
+            srv->mode != 3, &accepted);
         if (st != CFW_OK) {
             srv->failed = 1;
             return;
         }
         r->sent += accepted;
-        if (r->sent == body_len) {
+        if (srv->mode == 3 && r->sent == body_len) {
+            static const char tn[] = "x-checksum";
+            static const char tv[] = "abc123";
+            cfw_hpack_header_t trailers[1];
+            cfw_strview_t empty_status;
+            trailers[0].name.data = tn;
+            trailers[0].name.size = sizeof(tn) - 1;
+            trailers[0].value.data = tv;
+            trailers[0].value.size = sizeof(tv) - 1;
+            empty_status.data = srv->status;
+            empty_status.size = strlen(srv->status);
+            st = cfw_http2_conn_send_response_headers(
+                &srv->h2, sid, empty_status, trailers, 1, 1);
+            if (st != CFW_OK) {
+                srv->failed = 1;
+                return;
+            }
+            r->hdr_sent = 2;
+            r->used = 0;
+        }
+        if (r->sent == body_len &&
+            (srv->mode != 3 || r->hdr_sent == 2)) {
             r->used = 0;
         }
     }
@@ -992,6 +1015,46 @@ cleanup:
     return rc;
 }
 
+static int test_h2cl_response_trailers(void)
+{
+    cfw_test_h2cl_server_t srv;
+    cfw_http2_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http2_client_request_t req;
+    cfw_test_h2cl_result_t result;
+    int rc = 1;
+
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_listen(&srv), 0);
+    srv.mode = 3;
+    CFW_H2CL_ASSERT_EQ(cfw_http2_client_create(&client, NULL), CFW_OK);
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_addr(srv.port, &addr), CFW_OK);
+
+    memset(&result, 0, sizeof(result));
+    atomic_init(&result.done, 0);
+    memset(&req, 0, sizeof(req));
+    req.remote = &addr;
+    req.host = "example.test";
+    req.method = CFW_HTTP_METHOD_GET;
+    req.target = "/trailers";
+    req.done = cfw_test_h2cl_done;
+    req.user = &result;
+
+    CFW_H2CL_ASSERT_EQ(cfw_http2_client_perform(client, &req), CFW_OK);
+    CFW_H2CL_ASSERT_EQ(
+        cfw_test_h2cl_drive(client, &srv, &result.done, 2000), 0);
+
+    CFW_H2CL_ASSERT_EQ(result.status, CFW_OK);
+    CFW_H2CL_ASSERT_EQ(result.status_code, 200);
+    CFW_H2CL_ASSERT_EQ(result.trailer_count, 1);
+    CFW_H2CL_ASSERT_EQ(result.header_count, 0);
+    rc = 0;
+
+cleanup:
+    cfw_http2_client_destroy(client);
+    cfw_test_h2cl_server_stop(&srv);
+    return rc;
+}
+
 /* Silent server: the request deadline produces CFW_ERROR_TIMEOUT. */
 static int test_h2cl_timeout(void)
 {
@@ -1174,6 +1237,7 @@ const cfw_test_case cfw_test_h2_client_async_cases[] = {
     {"h2cl_multiplex", test_h2cl_multiplex},
     {"h2cl_pending_serial", test_h2cl_pending_serial},
     {"h2cl_head_sink", test_h2cl_head_sink},
+    {"h2cl_response_trailers", test_h2cl_response_trailers},
     {"h2cl_timeout", test_h2cl_timeout},
     {"h2cl_connect_refused", test_h2cl_connect_refused},
     {"h2cl_goaway_reconnect", test_h2cl_goaway_reconnect},

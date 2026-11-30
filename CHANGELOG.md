@@ -12,6 +12,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- HTTP/2 client response trailers (ADR 0113):
+  `cfw_http2_client_result_t` now exposes bounded decoded trailer
+  fields after the response head, with protocol-error handling for
+  malformed or repeated trailer blocks.
 - HTTP/2 upstreams for `cfw_http_proxy_t` (ADR 0112): per-upstream
   `use_http2` selects the multiplexed h2 client, with HTTP/1.1 fallback
   retained for existing upstreams. Proxies can now serve h2-only origins,

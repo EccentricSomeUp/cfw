@@ -101,6 +101,7 @@ typedef struct cfw_h2cl_stream {
     size_t hdr_count;
     size_t hdr_cap;
     int head_sink_done;
+    int trailer_received;
     cfw_buffer_t body_acc;
     uint64_t body_bytes;
     uint64_t max_body;
@@ -275,6 +276,12 @@ static void cfw_h2cl_stream_finish(cfw_h2cl_conn_t *conn,
         result.status_code = s->status_code;
         result.headers = s->hdrs;
         result.header_count = s->hdr_count;
+        if (s->trailer_received) {
+            /* Trailer storage replaced the response-head storage. */
+            result.header_count = 0;
+            result.trailers = s->hdrs;
+            result.trailer_count = s->hdr_count;
+        }
         if (s->req.body_sink == NULL) {
             result.body.data = (const char *)s->body_acc.data;
             result.body.size = s->body_acc.size;
@@ -781,16 +788,28 @@ static int cfw_h2cl_conn_send_all(cfw_h2cl_conn_t *conn)
 
 /* Copies a decoded header block into the stream's hdr_mem/hdrs,
  * skipping pseudo-header (":"-prefixed) fields, enforcing the
- * client's max_head_size byte cap. */
+ * client's max_head_size byte cap. When replace is nonzero, prior
+ * stored fields are discarded first (trailers replace the response
+ * head storage because the head was already delivered or copied). */
 static cfw_status_t cfw_h2cl_stream_store_headers(
     cfw_http2_client_t *client, cfw_h2cl_stream_t *s,
-    const cfw_hpack_header_t *headers, size_t header_count)
+    const cfw_hpack_header_t *headers, size_t header_count, int replace)
 {
     size_t i;
     size_t head_bytes = 0;
     size_t copy_bytes = 0;
     size_t needed;
+    size_t base_size;
     cfw_status_t st;
+
+    if (replace) {
+        cfw_buffer_clear(&s->hdr_mem);
+        free(s->hdrs);
+        s->hdrs = NULL;
+        s->hdr_count = 0;
+        s->hdr_cap = 0;
+    }
+    base_size = s->hdr_mem.size;
 
     for (i = 0; i < header_count; i++) {
         size_t field_bytes;
@@ -824,7 +843,7 @@ static cfw_status_t cfw_h2cl_stream_store_headers(
     if (head_bytes > client->max_head_size) {
         return CFW_ERROR_OVERFLOW;
     }
-    st = cfw_checked_add_size(s->hdr_mem.size, copy_bytes, &needed);
+    st = cfw_checked_add_size(base_size, copy_bytes, &needed);
     if (st != CFW_OK) {
         return st;
     }
@@ -900,27 +919,36 @@ static int cfw_h2cl_status_code(const cfw_hpack_header_t *headers,
     return 0;
 }
 
-/* Handles one decoded response HEADERS block on `s`. Trailers
- * (a second HEADERS on the same stream) are ignored in v1. */
+/* Handles one decoded response HEADERS block on `s`. A second block
+ * is a trailer set: it replaces the already-delivered head storage,
+ * is validated against the same cap, and is exposed through the done
+ * result. */
 static void cfw_h2cl_on_headers(cfw_http2_client_t *client,
                                 cfw_h2cl_conn_t *conn,
                                 cfw_h2cl_stream_t *s,
                                 const cfw_http2_event_t *event)
 {
     cfw_status_t st;
+    int is_trailer = s->head_received != 0;
 
-    if (s->head_received) {
-        return; /* trailers: not delivered in v1 */
+    if (is_trailer && s->trailer_received) {
+        cfw_h2cl_stream_fail(conn, s, CFW_ERROR_INVALID_ARGUMENT, 0);
+        return;
     }
-    if (!cfw_h2cl_status_code(event->headers, event->header_count,
+    if (!is_trailer &&
+        !cfw_h2cl_status_code(event->headers, event->header_count,
                               &s->status_code)) {
         cfw_h2cl_stream_fail(conn, s, CFW_ERROR_INVALID_ARGUMENT, 0);
         return;
     }
     st = cfw_h2cl_stream_store_headers(client, s, event->headers,
-                                       event->header_count);
+                                       event->header_count, is_trailer);
     if (st != CFW_OK) {
         cfw_h2cl_stream_fail(conn, s, st, 0);
+        return;
+    }
+    if (is_trailer) {
+        s->trailer_received = 1;
         return;
     }
     s->head_received = 1;

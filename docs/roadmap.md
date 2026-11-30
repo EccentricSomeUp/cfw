@@ -216,11 +216,11 @@ Candidates, each gated on its own ADR and audit pass:
   sharing the existing pipeline, and `cfw_server_options_t.http2`
   server wiring (ALPN "h2" for TLS, prior-knowledge preface sniff
   and RFC 7540 §3.2 `Upgrade: h2c` for cleartext — ADR 0109).
-  Remaining deferred items each need their own ADR: server push,
-  priority, and trailer semantics. HTTP/2 proxy upstreams are met
-  under ADR 0112; the connection-level `cfw_http2_client_conn_t`
-  and multiplexed event client `cfw_http2_client_t` landed under
-  ADR 0111 phases A and B.
+  Remaining deferred items each need their own ADR: server push
+  and priority. HTTP/2 proxy upstreams are met under ADR 0112;
+  client response trailers are met under ADR 0113; the
+  connection-level `cfw_http2_client_conn_t` and multiplexed event
+  client `cfw_http2_client_t` landed under ADR 0111 phases A and B.
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a
