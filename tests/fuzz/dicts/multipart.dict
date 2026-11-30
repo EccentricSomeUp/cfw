@@ -1,0 +1,34 @@
+# libFuzzer dictionary for multipart target (fuzz_multipart):
+# boundary syntax, part headers, and framing tokens.
+
+boundary="boundary="
+boundary_val="----cfwtestboundary"
+dash_dash="--"
+dash_crlf="\x0d\x0a--"
+dash_end="\x0d\x0a--boundary--\x0d\x0a"
+dash_mid="\x0d\x0a--boundary\x0d\x0a"
+
+hdr_disposition="content-disposition: form-data; name=\""
+hdr_filename="filename=\""
+hdr_ctype="content-type: "
+hdr_cl="content-length: "
+hdr_te="transfer-encoding: "
+crlf="\x0d\x0a"
+crlfcrlf="\x0d\x0a\x0d\x0a"
+
+field_name="field1"
+filename_txt="file.txt"
+filename_exe="evil.exe"
+filename_path="../../etc/passwd"
+filename_abs="C:\\Windows\\System32\\cmd.exe"
+filename_quote="a\"b.txt"
+ctype_txt="text/plain"
+ctype_octet="application/octet-stream"
+ctype_html="text/html"
+body_text="hello world"
+body_bin="\x00\x01\x02\xff"
+
+preamble="preamble-junk\x0d\x0a"
+epilogue="\x0d\x0a\x0d\x0a"
+nested_boundary="--inner--"
+long_boundary="----this-is-a-rather-long-boundary-string-for-testing"

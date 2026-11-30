@@ -23,10 +23,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   into `tests/fuzz/corpus/` with provenance notes, and reports coverage.
   Add a nightly long-run job on self-hosted or OSS-Fuzz-style infrastructure.
 - **Dictionaries and structured mutators.** Raw byte mutation wastes budget
-  re-discovering `\r\n`, chunked framing, and WebSocket opcodes. Provide
-  libFuzzer dictionaries per target plus custom mutators that splice valid
-  grammar fragments — valid prefixes with mutated tails reach deeper parser
-  states faster.
+  re-discovering `\r\n`, chunked framing, and WebSocket opcodes. ~~Provide
+  libFuzzer dictionaries per target~~ **Done:** `tests/fuzz/dicts/` ships
+  per-family dictionaries (http, ws, uri, multipart, static) and
+  `tests/fuzz/run.sh` wires them into `-dict=` runs under libFuzzer,
+  with standalone-driver corpus replay on non-Clang toolchains.
+  Remaining: custom mutators that splice valid grammar fragments —
+  valid prefixes with mutated tails reach deeper parser states faster.
 - **Per-target coverage reporting.** `-print_coverage` / `llvm-cov` over the
   corpus run to identify unreached parser states, then write targeted seeds
   for those states.

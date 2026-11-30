@@ -1,0 +1,37 @@
+# libFuzzer dictionary for WebSocket targets (fuzz_ws_proto,
+# fuzz_ws_client, fuzz_ws_server): frame header fields, opcodes,
+# masking, and length encodings.
+
+fin="\x80"
+fin_clear="\x00"
+rsv1="\x40"
+rsv2="\x20"
+rsv3="\x10"
+op_cont="\x00"
+op_text="\x01"
+op_bin="\x02"
+op_close="\x08"
+op_ping="\x09"
+op_pong="\x0a"
+op_bad="\x0b"
+mask_bit="\x80"
+
+len0="\x00"
+len1="\x01"
+len125="\x7d"
+len126="\x7e"
+len127="\x7f"
+len126_ext="\x7e\xff\xff"
+len127_ext="\x7f\x7f\xff\xff\xff\xff\xff\xff"
+
+mask_key="\x01\x02\x03\x04"
+close_code="\x03\xe8"
+ping_payload="ping!"
+pong_payload="pong!"
+text_hello="hello"
+bin_bytes="\x00\x01\x02\x03"
+
+upgrade_get="GET /chat HTTP/1.1\x0d\x0ahost: x\x0d\x0aupgrade: websocket\x0d\x0aconnection: Upgrade\x0d\x0asec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\x0d\x0asec-websocket-version: 13\x0d\x0a\x0d\x0a"
+accept_hash="s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+version_8="\x08"
+version_13="\x0d"

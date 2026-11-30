@@ -30,3 +30,24 @@ When adding entries:
   requests, upgrade requests, and truncated inputs.
 - Keep files small (the test reads at most 8 KiB per file).
 - Inputs may contain arbitrary bytes, including NULs.
+
+## Grammar dictionaries
+
+`dicts/` holds libFuzzer dictionaries (`-dict=`) per grammar family:
+`http.dict` (methods, versions, framing headers, chunked tokens),
+`ws.dict` (frame opcodes, masking, length encodings), `uri.dict`
+(percent-encoding, delimiters, query forms), `multipart.dict`
+(boundaries, part headers), `static.dict` (traversal and encoding
+edge forms). Dictionaries reach deeper parser states faster than raw
+byte mutation alone.
+
+`run.sh` executes every target with its dictionary, the shared
+corpus, and a per-target time budget:
+
+```sh
+cmake --preset fuzz && cmake --build --preset fuzz
+tests/fuzz/run.sh [build-dir] [seconds-per-target]
+```
+
+Crash artifacts land in `build/fuzz-artifacts/`; minimize and add
+them to `corpus/` as regression seeds.

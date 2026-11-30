@@ -97,6 +97,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   cancelled/replaced polls are dropped safely. Default builds are
   unchanged; a `CFW_POLLF_BACKEND=iouring` fixture runs the full
   pollset suite against the backend when the probe succeeds.
+- libFuzzer grammar dictionaries for the fuzz targets
+  (`tests/fuzz/dicts/`): `http.dict` (methods, versions, framing
+  headers, chunked tokens), `ws.dict` (frame opcodes, masking,
+  length encodings), `uri.dict` (percent-encoding and query forms),
+  `multipart.dict` (boundaries and part headers), and
+  `static.dict` (traversal and encoding edge forms). The new
+  `tests/fuzz/run.sh` runs every target against the shared corpus
+  with its dictionary under libFuzzer (`CC=clang` fuzz preset), or
+  replays the corpus through the standalone driver on other
+  toolchains. Custom mutators and per-target coverage reporting
+  remain on the testing roadmap.
 
 ## [1.3.0] - 2026-11-30
 

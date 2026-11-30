@@ -1,0 +1,54 @@
+# libFuzzer dictionary for HTTP/1.x targets (fuzz_http, fuzz_http1_conn,
+# fuzz_http_client, fuzz_head_reader). Grammar fragments that raw byte
+# mutation re-discovers slowly: methods, versions, framing headers,
+# chunked encoding, and line endings.
+
+method_get="GET "
+method_head="HEAD "
+method_post="POST "
+method_put="PUT "
+method_delete="DELETE "
+method_connect="CONNECT "
+method_options="OPTIONS "
+method_trace="TRACE "
+method_patch="PATCH "
+
+ver_11="HTTP/1.1"
+ver_10="HTTP/1.0"
+ver_09="HTTP/0.9"
+crlf="\x0d\x0a"
+crlfcrlf="\x0d\x0a\x0d\x0a"
+
+hdr_host="host: "
+hdr_cl="content-length: "
+hdr_cl0="content-length: 0\x0d\x0a"
+hdr_te="transfer-encoding: "
+hdr_te_chunked="transfer-encoding: chunked\x0d\x0a"
+hdr_conn_close="connection: close\x0d\x0a"
+hdr_conn_keep="connection: keep-alive\x0d\x0a"
+hdr_upgrade="upgrade: "
+hdr_te_trailers="te: trailers\x0d\x0a"
+hdr_trailer="trailer: "
+hdr_expect="expect: "
+hdr_100="100-continue"
+hdr_ctype="content-type: "
+hdr_chunked_ext=";foo=bar"
+
+status_200="HTTP/1.1 200 OK\x0d\x0a"
+status_204="HTTP/1.1 204 No Content\x0d\x0a"
+status_304="HTTP/1.1 304 Not Modified\x0d\x0a"
+status_400="HTTP/1.1 400 Bad Request\x0d\x0a"
+status_413="HTTP/1.1 413 Payload Too Large\x0d\x0a"
+status_505="HTTP/1.1 505 HTTP Version Not Supported\x0d\x0a"
+
+chunk_start="5\x0d\xaachunk\x0d\xaachunk-data"
+chunk_end="0\x0d\x0a\x0d\x0a"
+chunk_ext="5;ext=1\x0d\x0aa"
+chunk_bad_size="zz\x0d\x0a"
+chunk_leading_ws=" 5\x0d\x0aaaaa\x0d\x0a"
+trailer_field="x-trailer: done\x0d\x0a"
+
+obs_fold=" folded\x0d\x0a"
+bare_lf="\x0a"
+bare_cr="\x0d"
+nul="\x00"
