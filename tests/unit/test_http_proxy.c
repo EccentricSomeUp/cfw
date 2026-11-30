@@ -695,13 +695,15 @@ static int cfw_test_http_proxy_stream_large_chunked(void)
     CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "0\r\n\r\n"));
     rc = 0;
 cleanup:
-    free(script);
     free(resp);
     cfw_fd_close(&client);
     if (proxy != NULL) {
         cfw_http_proxy_destroy(proxy);
     }
+    /* The scripted response buffer is read by the upstream thread's
+     * last send(); it must stay valid until that thread is joined. */
     cfw_hp_upstream_stop(&up);
+    free(script);
     return rc;
 }
 
