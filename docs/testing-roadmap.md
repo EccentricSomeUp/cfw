@@ -145,6 +145,12 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   every timeout race is testable by construction. Fuzz the scheduler seed to
   enumerate interleavings of accept/read/timeout/shutdown — turning "we
   tested shutdown once" into "we tested ~10⁶ shutdown orderings."
+- *Partially landed:* `src/cfw/private/time_hook.h` provides a
+  symbol-hidden `cfw_time_set_now_hook` seam and
+  `tests/unit/test_vclock.c` exercises request-timeout,
+  keep-alive-timeout, and repeated deadline advancement
+  deterministically over real loopback sockets. The virtual *network*
+  scheduler and interleaving fuzzing remain open.
 - This is how graceful-shutdown, fd-leak, and cancellation logic gets real
   confidence without flaky timing tests.
 

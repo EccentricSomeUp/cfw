@@ -34,6 +34,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   audit in `docs/security/audit-catalog.md` must map to at least one
   resolving test-case, file, preset, or job reference, so "covered by"
   claims are mechanically enforced rather than asserted.
+- Virtual-clock test hook (`src/cfw/private/time_hook.h`,
+  `cfw_time_set_now_hook`): private, symbol-hidden test seam that
+  replaces the monotonic clock so `tests/unit/test_vclock.c` can drive
+  request-timeout, keep-alive-timeout, and deadline arithmetic
+  deterministically over real loopback sockets. Not public API; the
+  symbol is not exported from shared builds.
 
 ### Fixed
 

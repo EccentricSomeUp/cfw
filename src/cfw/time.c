@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 #include "private/platform_detect.h"
+#include "private/time_hook.h"
 
 #include <cfw/time.h>
 
@@ -262,6 +263,13 @@ cfw_status_t cfw_duration_to_millis(const cfw_duration_t *duration,
     return CFW_OK;
 }
 
+static cfw_time_now_fn cfw_time_now_hook;
+
+void cfw_time_set_now_hook(cfw_time_now_fn fn)
+{
+    cfw_time_now_hook = fn;
+}
+
 cfw_status_t cfw_time_now(cfw_timepoint_t *timepoint)
 {
     int64_t nanoseconds;
@@ -269,6 +277,9 @@ cfw_status_t cfw_time_now(cfw_timepoint_t *timepoint)
 
     if (timepoint == NULL) {
         return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (cfw_time_now_hook != NULL) {
+        return cfw_time_now_hook(timepoint);
     }
 
     status = cfw_time_monotonic_ns(&nanoseconds);
