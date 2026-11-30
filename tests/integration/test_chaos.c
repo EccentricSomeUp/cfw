@@ -176,7 +176,7 @@ static int cfw_chaos_send_all(cfw_chaos_srv *srv, cfw_fd_t *client,
 {
     const uint8_t *p = (const uint8_t *)data;
     size_t off = 0;
-    int attempts;
+    int attempts = 0;
 
     while (off < len) {
         size_t sent = 0;
