@@ -12,6 +12,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Opt-in keep-alive pooling for `cfw_http_async_client_t` (ADR 0095):
+  `options.keep_alive` sends `Connection: keep-alive` and returns
+  cleanly completed connections to a bounded idle pool
+  (`max_idle_connections`, `idle_timeout`), reused by requests with
+  the same remote address, host string, and `tls_ctx`. Pooled
+  connections that died while idle are retried transparently once.
+  Disabled by default; ADR 0094 one-shot semantics are unchanged.
 - `cfw/http_async.h`: event-driven asynchronous HTTP/1.1 client
   (ADR 0094) — `cfw_http_async_perform` enqueues requests driven by
   `cfw_http_async_step`/`cfw_http_async_run` on the caller's event

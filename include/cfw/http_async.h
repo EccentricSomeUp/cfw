@@ -40,8 +40,8 @@ extern "C" {
  * seam as the server, ADR 0058), request write, response read. There
  * is NO keep-alive pooling, redirect following, or retry in v1 —
  * `Connection: close` is always sent and the socket closes after the
- * response. Pooling is planned as a follow-up; redirects/retries stay
- * application concerns.
+ * response. Pooling is opt-in via options.keep_alive (ADR 0095);
+ * redirects/retries stay application concerns.
  *
  * Memory is bounded at create: at most max_connections sockets each
  * holding io_buffer_size read staging plus serialized-head and
@@ -81,6 +81,21 @@ typedef struct cfw_http_async_options {
      * write, and read; 0 selects 30 seconds. A request may override
      * with its own timeout field. */
     cfw_duration_t request_timeout;
+    /* Nonzero enables keep-alive pooling (ADR 0095): requests send
+     * `Connection: keep-alive` and cleanly completed connections
+     * return to an idle pool, reused by later requests with the same
+     * remote address, host string, and tls_ctx pointer. Default 0
+     * disables pooling — every request opens and closes its own
+     * connection. */
+    int keep_alive;
+    /* Maximum idle pooled connections; 0 selects max_connections.
+     * Idle connections occupy connection slots; when no slot is
+     * free, the oldest idle entry is evicted to make room — active
+     * work always wins over pooled capacity. */
+    size_t max_idle_connections;
+    /* Lifetime of an idle pooled connection; 0 selects 30 seconds.
+     * Expired idle connections are closed during step(). */
+    cfw_duration_t idle_timeout;
 } cfw_http_async_options_t;
 
 /* Completion record delivered to the request's done callback. All

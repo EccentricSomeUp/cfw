@@ -39,6 +39,7 @@
 #define CFW_HA_DEFAULT_MAX_BODY (4ull * 1024ull * 1024ull)
 #define CFW_HA_DEFAULT_CONNECT_TIMEOUT_MS 5000LL
 #define CFW_HA_DEFAULT_REQUEST_TIMEOUT_MS 30000LL
+#define CFW_HA_DEFAULT_IDLE_TIMEOUT_MS 30000LL
 /* step() wakes at least this often so cfw_http_async_client_stop is
  * observed promptly without a dedicated wake channel. */
 #define CFW_HA_POLL_SLICE_MS 100LL
@@ -69,8 +70,11 @@ typedef enum cfw_ha_state {
     CFW_HA_TLS_HANDSHAKE,
     CFW_HA_SENDING,
     CFW_HA_READING_HEAD,
-    CFW_HA_READING_BODY
+    CFW_HA_READING_BODY,
+    CFW_HA_IDLE
 } cfw_ha_state_t;
+
+typedef struct cfw_ha_conn cfw_ha_conn_t;
 
 typedef struct cfw_ha_conn {
     int used;
@@ -108,6 +112,24 @@ typedef struct cfw_ha_conn {
     uint64_t body_bytes;
     uint64_t max_body;
     cfw_buffer_t body_acc;
+
+    /* Keep-alive pooling (ADR 0095). While IDLE the request snapshot
+     * pointers may dangle, so the pool key is copied: remote address
+     * value, owned host string, and the tls_ctx pointer identity. */
+    cfw_addr_t idle_remote;
+    char *idle_host;
+    cfw_tls_ctx_t *idle_tls;
+    cfw_ha_conn_t *idle_next;
+    cfw_timepoint_t idle_deadline;
+    /* Nonzero when this request reused a pooled connection; enables
+     * the single stale-connection retry. */
+    int reused;
+    int retried;
+    /* Nonzero once any response byte arrived this request; gates the
+     * stale retry (only a completely silent connection may retry). */
+    int response_seen;
+    /* Connection header value for the next request on this conn. */
+    int send_keep_alive;
 } cfw_ha_conn_t;
 
 typedef struct cfw_ha_pending {
@@ -130,11 +152,23 @@ struct cfw_http_async_client {
     cfw_duration_t request_timeout;
     cfw_poll_event_t *events;
     cfw_hac_stop_flag_t stopping;
+
+    /* Keep-alive pool (ADR 0095): singly-linked FIFO of IDLE conns
+     * inside the same conns array; head is oldest. */
+    int keep_alive;
+    size_t max_idle_connections;
+    cfw_duration_t idle_timeout;
+    cfw_ha_conn_t *idle_head;
+    cfw_ha_conn_t *idle_tail;
+    size_t idle_count;
 };
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
+
+static void cfw_ha_conn_fail(cfw_http_async_client_t *client,
+                             cfw_ha_conn_t *conn, cfw_status_t status);
 
 static int cfw_ha_name_is_forbidden(const cfw_strview_t *name)
 {
@@ -188,11 +222,44 @@ static int cfw_ha_deadline_is_expired(const cfw_timepoint_t *deadline)
 /* Connection lifecycle                                                */
 /* ------------------------------------------------------------------ */
 
+/* Unlinks conn from the client's idle list when it is a member.
+ * Must run before the conn storage is memset/reused. */
+static void cfw_ha_idle_unlink(cfw_http_async_client_t *client,
+                               cfw_ha_conn_t *conn)
+{
+    cfw_ha_conn_t **link = &client->idle_head;
+
+    while (*link != NULL) {
+        if (*link == conn) {
+            *link = conn->idle_next;
+            if (client->idle_tail == conn) {
+                /* Tail is only correct when conn is last; recompute
+                 * by walking (list is short and bounded). */
+                cfw_ha_conn_t *prev = NULL;
+                cfw_ha_conn_t *cur = client->idle_head;
+                while (cur != NULL && cur != conn) {
+                    prev = cur;
+                    cur = cur->idle_next;
+                }
+                client->idle_tail = prev;
+            }
+            client->idle_count--;
+            conn->idle_next = NULL;
+            return;
+        }
+        link = &(*link)->idle_next;
+    }
+}
+
 /* Releases all connection resources without invoking the done
- * callback (used by destroy for abandoned requests). */
+ * callback (used by destroy for abandoned requests and for evicted
+ * idle entries). */
 static void cfw_ha_conn_release(cfw_http_async_client_t *client,
                                 cfw_ha_conn_t *conn)
 {
+    if (conn->state == CFW_HA_IDLE) {
+        cfw_ha_idle_unlink(client, conn);
+    }
     if (conn->registered) {
         (void)cfw_pollset_remove(client->pollset, conn->handle);
         conn->registered = 0;
@@ -206,6 +273,8 @@ static void cfw_ha_conn_release(cfw_http_async_client_t *client,
     cfw_buffer_free(&conn->out_head);
     cfw_buffer_free(&conn->in);
     cfw_buffer_free(&conn->body_acc);
+    free(conn->idle_host);
+    conn->idle_host = NULL;
     if (conn->reader_ready) {
         cfw_http_head_reader_free(&conn->reader);
         conn->reader_ready = 0;
@@ -214,13 +283,187 @@ static void cfw_ha_conn_release(cfw_http_async_client_t *client,
     cfw_fd_init(&conn->fd);
 }
 
+/* Scans a Connection header value (comma-separated tokens, optional
+ * whitespace) for `token` case-insensitively. */
+static int cfw_ha_connection_has_token(const cfw_strview_t *value,
+                                       const char *token)
+{
+    cfw_strview_t want;
+    size_t start = 0;
+    size_t i;
+
+    if (cfw_strview_from_cstr(&want, token) != CFW_OK) {
+        return 0;
+    }
+    for (i = 0; i <= value->size; i++) {
+        int is_sep = (i == value->size) || value->data[i] == ',' ||
+                     value->data[i] == ' ' || value->data[i] == '\t';
+        if (!is_sep) {
+            continue;
+        }
+        /* Trim trailing OWS inside [start, i). */
+        {
+            size_t end = i;
+            cfw_strview_t part;
+            int equal = 0;
+            while (end > start &&
+                   (value->data[end - 1] == ' ' ||
+                    value->data[end - 1] == '\t')) {
+                end--;
+            }
+            while (start < end &&
+                   (value->data[start] == ' ' ||
+                    value->data[start] == '\t')) {
+                start++;
+            }
+            part.data = value->data + start;
+            part.size = end - start;
+            if (part.size != 0 &&
+                cfw_strview_equal_nocase(&part, &want, &equal) ==
+                    CFW_OK &&
+                equal) {
+                return 1;
+            }
+        }
+        start = i + 1;
+    }
+    return 0;
+}
+
+/* True when the completed exchange may return to the idle pool:
+ * pooling enabled, clean EOF-free finish, HTTP/1.1 (or explicit
+ * keep-alive on older), no Connection: close, non-close-delimited
+ * framing, and no unread bytes trailing the body. */
+static int cfw_ha_response_poolable(cfw_http_async_client_t *client,
+                                    cfw_ha_conn_t *conn)
+{
+    int saw_close = 0;
+    int saw_keepalive = 0;
+    int http11_or_later;
+    size_t cursor = 0;
+    cfw_http_header_t header;
+    int done = 0;
+    cfw_strview_t conn_name;
+
+    if (!client->keep_alive || conn->input_closed ||
+        conn->framing.framing == CFW_HTTP_BODY_UNTIL_CLOSE ||
+        conn->in_pos < conn->in.size) {
+        return 0;
+    }
+    http11_or_later = conn->resp_head.version.major > 1 ||
+                      (conn->resp_head.version.major == 1 &&
+                       conn->resp_head.version.minor >= 1);
+    (void)cfw_strview_from_cstr(&conn_name, "connection");
+    while (cfw_http_headers_next(&conn->resp_head.headers, &cursor,
+                                 &header, &done) == CFW_OK &&
+           !done) {
+        int equal = 0;
+        if (cfw_strview_equal_nocase(&header.name, &conn_name,
+                                     &equal) != CFW_OK ||
+            !equal) {
+            continue;
+        }
+        if (cfw_ha_connection_has_token(&header.value, "close")) {
+            saw_close = 1;
+        }
+        if (cfw_ha_connection_has_token(&header.value, "keep-alive")) {
+            saw_keepalive = 1;
+        }
+    }
+    if (saw_close) {
+        return 0;
+    }
+    if (!http11_or_later && !saw_keepalive) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Resets all per-request protocol state while preserving the
+ * transport (fd + tls conn) and buffer capacities, for reuse either
+ * as an idle pool entry or for a fresh request on a pooled conn. */
+static void cfw_ha_conn_reset_io(cfw_ha_conn_t *conn)
+{
+    conn->out_pos = 0;
+    conn->body_sent = 0;
+    conn->out_head.size = 0;
+    conn->in_pos = 0;
+    conn->in.size = 0;
+    conn->input_closed = 0;
+    conn->body_bytes = 0;
+    conn->body_remaining = 0;
+    conn->decoder_ready = 0;
+    conn->response_seen = 0;
+    conn->reused = 0;
+    conn->retried = 0;
+    memset(&conn->resp_head, 0, sizeof(conn->resp_head));
+    memset(&conn->framing, 0, sizeof(conn->framing));
+    cfw_buffer_clear(&conn->body_acc);
+    if (conn->reader_ready) {
+        cfw_http_head_reader_reset(&conn->reader);
+    }
+}
+
+/* Snapshots the pool key BEFORE the done callback: request pointer
+ * fields are only guaranteed valid until done returns, so the idle
+ * entry must own its copies by then. Returns 0 on allocation failure
+ * (caller falls back to closing the connection). */
+static int cfw_ha_conn_snapshot_key(cfw_ha_conn_t *conn)
+{
+    conn->idle_remote = *conn->req.remote;
+    free(conn->idle_host);
+    conn->idle_host = NULL;
+    if (conn->req.host != NULL) {
+        size_t hlen = strlen(conn->req.host) + 1;
+        conn->idle_host = (char *)malloc(hlen);
+        if (conn->idle_host == NULL) {
+            return 0;
+        }
+        memcpy(conn->idle_host, conn->req.host, hlen);
+    }
+    conn->idle_tls = conn->req.tls_ctx;
+    return 1;
+}
+
+/* Parks a successfully completed connection in the idle pool: drops
+ * pollset registration, links FIFO, arms the idle deadline. The pool
+ * key was already snapshotted by cfw_ha_conn_snapshot_key. */
+static void cfw_ha_conn_to_idle(cfw_http_async_client_t *client,
+                                cfw_ha_conn_t *conn)
+{
+    if (conn->registered) {
+        (void)cfw_pollset_remove(client->pollset, conn->handle);
+        conn->registered = 0;
+    }
+    conn->interest = 0;
+    cfw_ha_conn_reset_io(conn);
+    conn->state = CFW_HA_IDLE;
+
+    if (client->idle_tail != NULL) {
+        client->idle_tail->idle_next = conn;
+    } else {
+        client->idle_head = conn;
+    }
+    conn->idle_next = NULL;
+    client->idle_tail = conn;
+    client->idle_count++;
+    (void)cfw_deadline_from_now(&conn->idle_deadline,
+                                client->idle_timeout);
+}
+
 /* Completes the request: invokes done with the result record, then
- * releases the slot. Result views are valid only during the callback
- * because release frees the backing buffers immediately after. */
+ * releases the slot or parks it in the idle pool. Result views are
+ * valid only during the callback because release frees the backing
+ * buffers immediately after. */
 static void cfw_ha_conn_finish(cfw_http_async_client_t *client,
                                cfw_ha_conn_t *conn, cfw_status_t status)
 {
     cfw_http_async_result_t result;
+
+    if (!conn->used) {
+        return;
+    }
+    int pool = 0;
 
     if (!conn->used) {
         return;
@@ -234,9 +477,19 @@ static void cfw_ha_conn_finish(cfw_http_async_client_t *client,
             result.body.data = (const char *)conn->body_acc.data;
             result.body.size = conn->body_acc.size;
         }
+        /* Decide pooling and snapshot the key while the request
+         * pointers are still valid (done may invalidate them). */
+        if (client->idle_count < client->max_idle_connections &&
+            cfw_ha_response_poolable(client, conn)) {
+            pool = cfw_ha_conn_snapshot_key(conn);
+        }
     }
     if (conn->req.done != NULL) {
         conn->req.done(conn->req.user, &result);
+    }
+    if (pool) {
+        cfw_ha_conn_to_idle(client, conn);
+        return;
     }
     cfw_ha_conn_release(client, conn);
 }
@@ -279,6 +532,10 @@ static void cfw_ha_conn_update_interest(cfw_http_async_client_t *client,
         if (conn->tls != NULL && cfw_tls_conn_want_write(conn->tls)) {
             want |= CFW_POLL_OUT;
         }
+        break;
+    case CFW_HA_IDLE:
+        /* Parked pool entries are unregistered; nothing to wait on. */
+        want = 0;
         break;
     }
     if (want != conn->interest) {
@@ -404,7 +661,9 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
         cfw_strview_from_cstr(&un, "user-agent");
         cfw_strview_from_cstr(&cn, "content-length");
         cfw_strview_from_cstr(&xn, "connection");
-        cfw_strview_from_cstr(&conn_value, "close");
+        cfw_strview_from_cstr(&conn_value,
+                              conn->send_keep_alive ? "keep-alive"
+                                                    : "close");
         host_value.data = (const char *)authority.data;
         host_value.size = authority.size;
         headers_all[0].name = hn;
@@ -529,6 +788,7 @@ static cfw_status_t cfw_ha_conn_fill(cfw_http_async_client_t *client,
         return CFW_OK;
     }
     conn->in.size += done;
+    conn->response_seen = 1;
     return CFW_OK;
 }
 
@@ -839,7 +1099,7 @@ static void cfw_ha_conn_service(cfw_http_async_client_t *client,
 {
     unsigned guard;
 
-    if (!conn->used) {
+    if (!conn->used || conn->state == CFW_HA_IDLE) {
         return;
     }
     for (guard = 0; guard < CFW_HA_SERVICE_GUARD; guard++) {
@@ -924,7 +1184,7 @@ static void cfw_ha_conn_service(cfw_http_async_client_t *client,
                 break;
             }
             if (st != CFW_OK) {
-                cfw_ha_conn_finish(client, conn, st);
+                cfw_ha_conn_fail(client, conn, st);
                 return;
             }
             conn->state = CFW_HA_READING_HEAD;
@@ -935,7 +1195,7 @@ static void cfw_ha_conn_service(cfw_http_async_client_t *client,
                 break;
             }
             if (st != CFW_OK) {
-                cfw_ha_conn_finish(client, conn, st);
+                cfw_ha_conn_fail(client, conn, st);
                 return;
             }
             break;
@@ -945,13 +1205,17 @@ static void cfw_ha_conn_service(cfw_http_async_client_t *client,
                 break;
             }
             if (st != CFW_OK) {
-                cfw_ha_conn_finish(client, conn, st);
+                cfw_ha_conn_fail(client, conn, st);
                 return;
             }
             if (finished) {
                 cfw_ha_conn_finish(client, conn, CFW_OK);
                 return;
             }
+            break;
+        case CFW_HA_IDLE:
+            /* Parked pool entries are never serviced: they are
+             * unregistered and only touched by refill/destroy. */
             break;
         }
         /* Every case above either finishes the request, returns an
@@ -988,31 +1252,22 @@ static cfw_status_t cfw_ha_deadline_for(
     return cfw_deadline_from_now(deadline, timeout);
 }
 
-/* Moves a pending request onto a free connection slot and starts the
- * connect. The slot is released immediately (with done invoked) on
- * synchronous failure. */
-static void cfw_ha_activate(cfw_http_async_client_t *client,
-                            cfw_ha_conn_t *conn,
-                            const cfw_ha_pending_t *pending)
+/* Creates the socket and starts the nonblocking connect, registering
+ * POLL_OUT — or IN|OUT when connect completes synchronously. Returns
+ * 1 only for the synchronous-connect case (caller may drive one
+ * service pass immediately); 0 for WOULDBLOCK and for failures, where
+ * the slot was already released via done. */
+static int cfw_ha_conn_connect(cfw_http_async_client_t *client,
+                               cfw_ha_conn_t *conn)
 {
     cfw_status_t st;
     int domain;
-
-    memset(conn, 0, sizeof(*conn));
-    cfw_fd_init(&conn->fd);
-    conn->used = 1;
-    conn->state = CFW_HA_CONNECTING;
-    conn->req = pending->req;
-    conn->deadline = pending->deadline;
-    conn->max_body = client->max_body_size;
-    (void)cfw_deadline_from_now(&conn->connect_deadline,
-                                client->connect_timeout);
 
     domain = cfw_addr_is_ipv6(conn->req.remote) ? AF_INET6 : AF_INET;
     st = cfw_net_socket(domain, SOCK_STREAM, 0, &conn->fd);
     if (st != CFW_OK) {
         cfw_ha_conn_finish(client, conn, st);
-        return;
+        return 0;
     }
     st = cfw_net_connect(&conn->fd, conn->req.remote);
     if (st == CFW_ERROR_WOULDBLOCK) {
@@ -1021,20 +1276,116 @@ static void cfw_ha_activate(cfw_http_async_client_t *client,
                              CFW_POLL_OUT, conn);
         if (st != CFW_OK) {
             cfw_ha_conn_finish(client, conn, st);
-            return;
+            return 0;
         }
         conn->registered = 1;
         conn->interest = CFW_POLL_OUT;
-        return;
+        return 0;
     }
+    if (st != CFW_OK) {
+        cfw_ha_conn_finish(client, conn, st);
+        return 0;
+    }
+
+    /* Connected synchronously: register IN|OUT; the caller drives the
+     * state machine so handshake/write progress happens without
+     * waiting for an extra event. */
+    conn->handle = cfw_fd_get(&conn->fd);
+    st = cfw_pollset_add(client->pollset, conn->handle,
+                         CFW_POLL_IN | CFW_POLL_OUT, conn);
+    if (st != CFW_OK) {
+        cfw_ha_conn_finish(client, conn, st);
+        return 0;
+    }
+    conn->registered = 1;
+    conn->interest = CFW_POLL_IN | CFW_POLL_OUT;
+    return 1;
+}
+
+/* Moves a pending request onto a free connection slot and starts the
+ * connect. The slot is released immediately (with done invoked) on
+ * synchronous failure. */
+static void cfw_ha_activate(cfw_http_async_client_t *client,
+                            cfw_ha_conn_t *conn,
+                            const cfw_ha_pending_t *pending)
+{
+    memset(conn, 0, sizeof(*conn));
+    cfw_fd_init(&conn->fd);
+    conn->used = 1;
+    conn->state = CFW_HA_CONNECTING;
+    conn->req = pending->req;
+    conn->deadline = pending->deadline;
+    conn->max_body = client->max_body_size;
+    conn->send_keep_alive = client->keep_alive;
+    (void)cfw_deadline_from_now(&conn->connect_deadline,
+                                client->connect_timeout);
+
+    if (cfw_ha_conn_connect(client, conn) != 0) {
+        cfw_ha_conn_service(client, conn);
+    }
+}
+
+/* True when the idle conn's pool key matches the request: identical
+ * remote address bytes, equal host strings (NULL matches NULL), and
+ * the same tls_ctx pointer. */
+static int cfw_ha_addr_equal(const cfw_addr_t *a, const cfw_addr_t *b)
+{
+    return a->length == b->length &&
+           memcmp(a->storage.opaque, b->storage.opaque, a->length) == 0;
+}
+
+static cfw_ha_conn_t *cfw_ha_idle_find(cfw_http_async_client_t *client,
+                                       const cfw_http_async_request_t *req)
+{
+    cfw_ha_conn_t *cur;
+
+    for (cur = client->idle_head; cur != NULL; cur = cur->idle_next) {
+        const char *h1 = cur->idle_host;
+        const char *h2 = req->host;
+        int host_eq;
+        if (!cfw_ha_addr_equal(&cur->idle_remote, req->remote) ||
+            cur->idle_tls != req->tls_ctx) {
+            continue;
+        }
+        if (h1 == NULL || h2 == NULL) {
+            host_eq = (h1 == h2);
+        } else {
+            host_eq = strcmp(h1, h2) == 0;
+        }
+        if (host_eq) {
+            return cur;
+        }
+    }
+    return NULL;
+}
+
+/* Assigns a request to a pooled idle conn: drops it from the idle
+ * list, snapshots fresh per-request state, rebuilds the request head,
+ * re-registers the still-open socket, and drives one service pass. */
+static void cfw_ha_activate_pooled(cfw_http_async_client_t *client,
+                                   cfw_ha_conn_t *conn,
+                                   const cfw_ha_pending_t *pending)
+{
+    cfw_status_t st;
+
+    conn->req = pending->req;
+    conn->deadline = pending->deadline;
+    conn->max_body = client->max_body_size;
+    conn->send_keep_alive = client->keep_alive;
+    conn->reused = 1;
+    conn->retried = 0;
+    free(conn->idle_host);
+    conn->idle_host = NULL;
+    memset(&conn->idle_remote, 0, sizeof(conn->idle_remote));
+    conn->idle_tls = NULL;
+
+    st = cfw_ha_prepare_send(conn);
     if (st != CFW_OK) {
         cfw_ha_conn_finish(client, conn, st);
         return;
     }
+    conn->state = CFW_HA_SENDING;
 
-    /* Connected synchronously: register, then drive the state
-     * machine once so handshake/write progress happens without
-     * waiting for an extra event. */
     conn->handle = cfw_fd_get(&conn->fd);
     st = cfw_pollset_add(client->pollset, conn->handle,
                          CFW_POLL_IN | CFW_POLL_OUT, conn);
@@ -1044,14 +1395,56 @@ static void cfw_ha_activate(cfw_http_async_client_t *client,
     }
     conn->registered = 1;
     conn->interest = CFW_POLL_IN | CFW_POLL_OUT;
-    conn->state = CFW_HA_CONNECTING;
     cfw_ha_conn_service(client, conn);
+}
+
+/* Drops the (possibly dead) transport of a reused conn and starts a
+ * fresh connect for the same request — the single stale-connection
+ * retry. Per-request I/O state is reset first; the deadline and
+ * request snapshot are preserved. */
+static void cfw_ha_conn_reconnect(cfw_http_async_client_t *client,
+                                  cfw_ha_conn_t *conn)
+{
+    if (conn->registered) {
+        (void)cfw_pollset_remove(client->pollset, conn->handle);
+        conn->registered = 0;
+    }
+    conn->interest = 0;
+    if (conn->tls != NULL) {
+        cfw_tls_conn_destroy(conn->tls);
+        conn->tls = NULL;
+    }
+    cfw_fd_close(&conn->fd);
+    cfw_fd_init(&conn->fd);
+    cfw_ha_conn_reset_io(conn);
+    conn->retried = 1;
+    conn->state = CFW_HA_CONNECTING;
+    (void)cfw_deadline_from_now(&conn->connect_deadline,
+                                client->connect_timeout);
+    (void)cfw_ha_conn_connect(client, conn);
+}
+
+/* Failure path for SENDING/READING_* states: a pooled conn that died
+ * before delivering any response byte gets exactly one transparent
+ * reconnect+resend; everything else completes with the error. */
+static void cfw_ha_conn_fail(cfw_http_async_client_t *client,
+                             cfw_ha_conn_t *conn, cfw_status_t status)
+{
+    if (conn->reused && !conn->retried && !conn->response_seen &&
+        conn->used) {
+        cfw_ha_conn_reconnect(client, conn);
+        return;
+    }
+    cfw_ha_conn_finish(client, conn, status);
 }
 
 /* ------------------------------------------------------------------ */
 /* Queue operations                                                    */
 /* ------------------------------------------------------------------ */
 
+/* Returns a free conn slot. When every slot is occupied, the oldest
+ * idle pool entry is evicted first — pooled capacity always yields
+ * to active work (ADR 0095). */
 static cfw_ha_conn_t *cfw_ha_free_slot(cfw_http_async_client_t *client)
 {
     size_t i;
@@ -1059,6 +1452,12 @@ static cfw_ha_conn_t *cfw_ha_free_slot(cfw_http_async_client_t *client)
         if (!client->conns[i].used) {
             return &client->conns[i];
         }
+    }
+    if (client->idle_head != NULL) {
+        cfw_ha_conn_t *victim = client->idle_head;
+        cfw_ha_idle_unlink(client, victim);
+        cfw_ha_conn_release(client, victim);
+        return victim;
     }
     return NULL;
 }
@@ -1069,6 +1468,18 @@ static void cfw_ha_pending_push(cfw_http_async_client_t *client,
     size_t idx = (client->pending_head + client->pending_count) %
                  client->max_pending;
     client->pending[idx] = *entry;
+    client->pending_count++;
+}
+
+/* Re-inserts at the head, preserving FIFO order — used when a popped
+ * request finds no connection slot. */
+static void cfw_ha_pending_push_front(cfw_http_async_client_t *client,
+                                      const cfw_ha_pending_t *entry)
+{
+    client->pending_head =
+        (client->pending_head + client->max_pending - 1) %
+        client->max_pending;
+    client->pending[client->pending_head] = *entry;
     client->pending_count++;
 }
 
@@ -1130,16 +1541,39 @@ static void cfw_ha_expire_pending(cfw_http_async_client_t *client)
     client->pending_count = w;
 }
 
-/* Pulls queued requests onto free connection slots. */
+/* Closes idle pool entries past their deadline. The list is FIFO and
+ * deadlines are non-decreasing along it, so only the head can be
+ * expired. */
+static void cfw_ha_expire_idle(cfw_http_async_client_t *client)
+{
+    while (client->idle_head != NULL &&
+           cfw_ha_deadline_is_expired(&client->idle_head->idle_deadline)) {
+        cfw_ha_conn_t *victim = client->idle_head;
+        cfw_ha_idle_unlink(client, victim);
+        cfw_ha_conn_release(client, victim);
+    }
+}
+
+/* Pulls queued requests onto pooled or fresh connection slots. */
 static void cfw_ha_refill(cfw_http_async_client_t *client)
 {
     while (client->pending_count != 0) {
-        cfw_ha_conn_t *slot = cfw_ha_free_slot(client);
-        cfw_ha_pending_t entry;
+        cfw_ha_pending_t entry = cfw_ha_pending_pop(client);
+        cfw_ha_conn_t *idle = cfw_ha_idle_find(client, &entry.req);
+        cfw_ha_conn_t *slot;
+
+        if (idle != NULL) {
+            cfw_ha_idle_unlink(client, idle);
+            cfw_ha_activate_pooled(client, idle, &entry);
+            continue;
+        }
+        slot = cfw_ha_free_slot(client);
         if (slot == NULL) {
+            /* No slot even after idle eviction: restore FIFO order
+             * and stop — the next completion will retry. */
+            cfw_ha_pending_push_front(client, &entry);
             return;
         }
-        entry = cfw_ha_pending_pop(client);
         cfw_ha_activate(client, slot, &entry);
     }
 }
@@ -1192,6 +1626,15 @@ cfw_status_t cfw_http_async_client_create(
             return CFW_ERROR_INTERNAL;
         }
     }
+    if (opts.max_idle_connections == 0) {
+        opts.max_idle_connections = opts.max_connections;
+    }
+    if (opts.idle_timeout.nanoseconds == 0) {
+        if (cfw_duration_from_millis(CFW_HA_DEFAULT_IDLE_TIMEOUT_MS,
+                                     &opts.idle_timeout) != CFW_OK) {
+            return CFW_ERROR_INTERNAL;
+        }
+    }
 
     created = (cfw_http_async_client_t *)calloc(1, sizeof(*created));
     if (created == NULL) {
@@ -1209,6 +1652,9 @@ cfw_status_t cfw_http_async_client_create(
     created->max_body_size = opts.max_body_size;
     created->connect_timeout = opts.connect_timeout;
     created->request_timeout = opts.request_timeout;
+    created->keep_alive = opts.keep_alive;
+    created->max_idle_connections = opts.max_idle_connections;
+    created->idle_timeout = opts.idle_timeout;
     atomic_init(&created->stopping, 0);
 
     created->conns = (cfw_ha_conn_t *)calloc(opts.max_connections,
@@ -1326,14 +1772,17 @@ cfw_status_t cfw_http_async_step(cfw_http_async_client_t *client,
     }
 
     /* Expire in-flight requests first so their slots free before
-     * refill. */
+     * refill. IDLE pool entries carry a stale request deadline and
+     * are expired separately by cfw_ha_expire_idle. */
     for (i = 0; i < client->max_connections; i++) {
         cfw_ha_conn_t *conn = &client->conns[i];
-        if (conn->used && cfw_ha_deadline_is_expired(&conn->deadline)) {
+        if (conn->used && conn->state != CFW_HA_IDLE &&
+            cfw_ha_deadline_is_expired(&conn->deadline)) {
             cfw_ha_conn_finish(client, conn, CFW_ERROR_TIMEOUT);
         }
     }
     cfw_ha_expire_pending(client);
+    cfw_ha_expire_idle(client);
     cfw_ha_refill(client);
 
     /* Wait deadline: caller's, the ~100 ms stop-observation slice,
@@ -1466,7 +1915,8 @@ size_t cfw_http_async_client_active(const cfw_http_async_client_t *client)
         return 0;
     }
     for (i = 0; i < client->max_connections; i++) {
-        if (client->conns[i].used) {
+        if (client->conns[i].used &&
+            client->conns[i].state != CFW_HA_IDLE) {
             count++;
         }
     }

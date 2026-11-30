@@ -43,12 +43,23 @@ typedef struct {
     cfw_atomic_int done;
     const char *responses[8];
     size_t response_count;
-    size_t response_idx;
+    cfw_atomic_int response_idx;
     int hold;
-    /* Last request received, NUL-terminated within capture[]. */
+    /* Keep-alive mode: serve multiple requests per accepted conn and
+     * count connections separately from requests. close_after_response
+     * shuts each conn after one response even when the client asked
+     * for keep-alive (simulates an idle-timeout close for stale-pool
+     * tests). */
+    int keep_alive;
+    int close_after_response;
+    cfw_atomic_int conn_count;
+    cfw_atomic_int request_count;
+    cfw_thread_t workers[16];
+    int worker_count;
+    /* Last request received (sequential mode only), NUL-terminated
+     * within capture[]. */
     char capture[16384];
     size_t capture_len;
-    size_t request_count;
     uint16_t port;
 } cfw_test_httpd_t;
 
@@ -113,40 +124,27 @@ static size_t cfw_test_httpd_content_length(const char *buf, size_t len)
     return (size_t)-1;
 }
 
-static int cfw_test_httpd_run(void *arg)
+/* Serves requests on one accepted conn until the peer closes, the
+ * response script is exhausted, keep-alive mode ends, or `done`.
+ * Returns 1 when the caller should exit its thread (hold mode). */
+static int cfw_test_httpd_serve_conn(cfw_test_httpd_t *h, cfw_fd_t *conn)
 {
-    cfw_test_httpd_t *h = (cfw_test_httpd_t *)arg;
-
     for (;;) {
-        cfw_fd_t conn;
-        cfw_addr_t peer;
-        cfw_status_t st;
         char buf[16384];
         size_t len = 0;
         size_t need = (size_t)-1;
         int head_done = 0;
-
-        cfw_fd_init(&conn);
-        st = cfw_net_accept(&h->listener, &peer, &conn);
-        if (st == CFW_ERROR_WOULDBLOCK || st != CFW_OK) {
-            if (atomic_load_explicit(&h->done, memory_order_acquire) !=
-                0) {
-                return 0;
-            }
-            cfw_test_sleep_us(1000);
-            continue;
-        }
+        int req_keep_alive = 0;
+        int serve_next;
 
         /* Read one request: head terminator plus any Content-Length
          * body bytes. */
         while (atomic_load_explicit(&h->done, memory_order_acquire) ==
                0) {
             size_t got = 0;
-            st = cfw_net_recv(&conn, buf + len,
-                              sizeof(buf) - len > 0
-                                  ? sizeof(buf) - len
-                                  : 0,
-                              &got);
+            cfw_status_t st = cfw_net_recv(
+                conn, buf + len,
+                sizeof(buf) - len > 0 ? sizeof(buf) - len : 0, &got);
             if (st == CFW_ERROR_WOULDBLOCK) {
                 cfw_test_sleep_us(1000);
                 continue;
@@ -159,12 +157,10 @@ static int cfw_test_httpd_run(void *arg)
                 const char *end =
                     cfw_test_memmem(buf, len, "\r\n\r\n", 4);
                 if (end != NULL) {
-                    size_t head_len =
-                        (size_t)(end - buf) + 4;
+                    size_t head_len = (size_t)(end - buf) + 4;
                     size_t cl =
                         cfw_test_httpd_content_length(buf, head_len);
-                    need = head_len +
-                           (cl == (size_t)-1 ? 0 : cl);
+                    need = head_len + (cl == (size_t)-1 ? 0 : cl);
                     head_done = 1;
                 }
             }
@@ -177,13 +173,20 @@ static int cfw_test_httpd_run(void *arg)
         }
 
         if (len > 0) {
-            size_t keep = len < sizeof(h->capture) - 1
-                              ? len
-                              : sizeof(h->capture) - 1;
-            memcpy(h->capture, buf, keep);
-            h->capture[keep] = '\0';
-            h->capture_len = keep;
-            h->request_count++;
+            if (!h->keep_alive) {
+                /* Sequential mode: safe to publish the capture. */
+                size_t keep = len < sizeof(h->capture) - 1
+                                  ? len
+                                  : sizeof(h->capture) - 1;
+                memcpy(h->capture, buf, keep);
+                h->capture[keep] = '\0';
+                h->capture_len = keep;
+            }
+            (void)atomic_fetch_add_explicit(&h->request_count, 1,
+                                            memory_order_relaxed);
+            req_keep_alive =
+                cfw_test_memmem(buf, len, "connection: keep-alive",
+                                22) != NULL;
         }
 
         if (h->hold) {
@@ -191,19 +194,93 @@ static int cfw_test_httpd_run(void *arg)
                                         memory_order_acquire) == 0) {
                 cfw_test_sleep_us(5000);
             }
-            cfw_fd_close(&conn);
-            return 0;
+            return 1;
         }
+        if (!head_done) {
+            break;
+        }
+        {
+            int idx = atomic_fetch_add_explicit(&h->response_idx, 1,
+                                                memory_order_relaxed);
+            if ((size_t)idx >= h->response_count) {
+                break;
+            }
+            (void)cfw_test_httpd_write_all(
+                conn, h->responses[idx], strlen(h->responses[idx]));
+        }
+        serve_next = h->keep_alive && req_keep_alive &&
+                     !h->close_after_response;
+        if (!serve_next) {
+            break;
+        }
+    }
+    return 0;
+}
 
-        if (head_done && h->response_idx < h->response_count) {
-            const char *resp =
-                h->responses[h->response_idx++];
-            (void)cfw_test_httpd_write_all(&conn, resp,
-                                           strlen(resp));
+typedef struct {
+    cfw_test_httpd_t *h;
+    cfw_fd_t conn;
+} cfw_test_httpd_arg_t;
+
+/* Per-connection worker for keep-alive mode: lets the listener keep
+ * accepting while pooled conns stay open. */
+static int cfw_test_httpd_worker(void *arg)
+{
+    cfw_test_httpd_arg_t *a = (cfw_test_httpd_arg_t *)arg;
+    cfw_fd_t conn = a->conn;
+    cfw_test_httpd_t *h = a->h;
+
+    cfw_fd_init(&a->conn);
+    free(a);
+    (void)cfw_test_httpd_serve_conn(h, &conn);
+    cfw_fd_close(&conn);
+    return 0;
+}
+
+static int cfw_test_httpd_run(void *arg)
+{
+    cfw_test_httpd_t *h = (cfw_test_httpd_t *)arg;
+
+    for (;;) {
+        cfw_fd_t conn;
+        cfw_addr_t peer;
+        cfw_status_t st;
+
+        cfw_fd_init(&conn);
+        st = cfw_net_accept(&h->listener, &peer, &conn);
+        if (st == CFW_ERROR_WOULDBLOCK || st != CFW_OK) {
+            if (atomic_load_explicit(&h->done, memory_order_acquire) !=
+                0) {
+                return 0;
+            }
+            cfw_test_sleep_us(1000);
+            continue;
         }
+        (void)atomic_fetch_add_explicit(&h->conn_count, 1,
+                                        memory_order_relaxed);
+
+        if (h->keep_alive && h->worker_count < 16) {
+            cfw_test_httpd_arg_t *a =
+                (cfw_test_httpd_arg_t *)malloc(sizeof(*a));
+            if (a != NULL) {
+                a->h = h;
+                a->conn = conn;
+                cfw_fd_init(&conn);
+                if (cfw_thread_create(
+                        &h->workers[h->worker_count],
+                        cfw_test_httpd_worker, a) == CFW_OK) {
+                    h->worker_count++;
+                    continue;
+                }
+                cfw_fd_close(&a->conn);
+                free(a);
+            }
+        }
+        (void)cfw_test_httpd_serve_conn(h, &conn);
         cfw_fd_close(&conn);
     }
 }
+
 
 static cfw_status_t cfw_test_httpd_start(cfw_test_httpd_t *h)
 {
@@ -213,6 +290,10 @@ static cfw_status_t cfw_test_httpd_start(cfw_test_httpd_t *h)
 
     cfw_fd_init(&h->listener);
     atomic_init(&h->done, 0);
+    atomic_init(&h->response_idx, 0);
+    atomic_init(&h->conn_count, 0);
+    atomic_init(&h->request_count, 0);
+    h->worker_count = 0;
     /* Script fields (responses, response_count, hold, capture) are
      * configured by the caller before start and left untouched. */
 
@@ -246,10 +327,14 @@ static cfw_status_t cfw_test_httpd_start(cfw_test_httpd_t *h)
 static void cfw_test_httpd_stop(cfw_test_httpd_t *h, cfw_thread_t *thread)
 {
     int code = 0;
+    int i;
 
     atomic_store_explicit(&h->done, 1, memory_order_release);
     if (thread != NULL) {
         (void)cfw_thread_join(thread, &code);
+    }
+    for (i = 0; i < h->worker_count; i++) {
+        (void)cfw_thread_join(&h->workers[i], &code);
     }
     cfw_fd_close(&h->listener);
 }
@@ -333,6 +418,18 @@ static cfw_status_t cfw_test_make_client(cfw_http_async_client_t **out,
     memset(&opts, 0, sizeof(opts));
     opts.max_connections = max_conn;
     opts.max_pending = max_pending;
+    return cfw_http_async_client_create(out, &opts);
+}
+
+static cfw_status_t cfw_test_make_client_ka(cfw_http_async_client_t **out,
+                                            int keep_alive)
+{
+    cfw_http_async_options_t opts;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_connections = 4;
+    opts.max_pending = 16;
+    opts.keep_alive = keep_alive;
     return cfw_http_async_client_create(out, &opts);
 }
 
@@ -702,6 +799,237 @@ cleanup:
     return rc;
 }
 
+static const char cfw_test_resp_ka[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Length: 2\r\n"
+    "\r\n"
+    "ok";
+
+static const char cfw_test_resp_close[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Length: 2\r\n"
+    "Connection: close\r\n"
+    "\r\n"
+    "ok";
+
+static void cfw_test_req_get(cfw_http_async_request_t *req,
+                             cfw_addr_t *addr, const char *host,
+                             const char *target, cfw_test_result_t *result)
+{
+    memset(req, 0, sizeof(*req));
+    req->remote = addr;
+    req->host = host;
+    req->method = CFW_HTTP_METHOD_GET;
+    req->target = target;
+    req->done = cfw_test_done;
+    req->user = result;
+}
+
+static int cfw_test_http_async_keepalive_reuse(void)
+{
+    cfw_test_httpd_t httpd;
+    cfw_thread_t thread;
+    cfw_http_async_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http_async_request_t req;
+    cfw_test_result_t r1;
+    cfw_test_result_t r2;
+    int rc = 1;
+
+    memset(&httpd, 0, sizeof(httpd));
+    httpd.keep_alive = 1;
+    httpd.responses[0] = cfw_test_resp_ka;
+    httpd.responses[1] = cfw_test_resp_ka;
+    httpd.response_count = 2;
+    CFW_HA_ASSERT(cfw_test_httpd_start(&httpd) == CFW_OK);
+    CFW_HA_ASSERT(cfw_thread_create(&thread, cfw_test_httpd_run,
+                                    &httpd) == CFW_OK);
+
+    CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_make_client_ka(&client, 1) == CFW_OK);
+
+    memset(&r1, 0, sizeof(r1));
+    atomic_init(&r1.done, 0);
+    cfw_test_req_get(&req, &addr, "example.test", "/a", &r1);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r1.done) == 0);
+    CFW_HA_ASSERT(r1.status == CFW_OK);
+
+    memset(&r2, 0, sizeof(r2));
+    atomic_init(&r2.done, 0);
+    cfw_test_req_get(&req, &addr, "example.test", "/b", &r2);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r2.done) == 0);
+    CFW_HA_ASSERT(r2.status == CFW_OK);
+    CFW_HA_ASSERT(strcmp(r2.body, "ok") == 0);
+
+    /* Both requests rode a single connection. */
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.conn_count,
+                                          memory_order_acquire),
+                     1);
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.request_count,
+                                          memory_order_acquire),
+                     2);
+    rc = 0;
+
+cleanup:
+    cfw_http_async_client_destroy(client);
+    cfw_test_httpd_stop(&httpd, &thread);
+    return rc;
+}
+
+static int cfw_test_http_async_keepalive_close_not_pooled(void)
+{
+    cfw_test_httpd_t httpd;
+    cfw_thread_t thread;
+    cfw_http_async_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http_async_request_t req;
+    cfw_test_result_t r1;
+    cfw_test_result_t r2;
+    int rc = 1;
+
+    memset(&httpd, 0, sizeof(httpd));
+    httpd.keep_alive = 1;
+    httpd.responses[0] = cfw_test_resp_close;
+    httpd.responses[1] = cfw_test_resp_close;
+    httpd.response_count = 2;
+    CFW_HA_ASSERT(cfw_test_httpd_start(&httpd) == CFW_OK);
+    CFW_HA_ASSERT(cfw_thread_create(&thread, cfw_test_httpd_run,
+                                    &httpd) == CFW_OK);
+
+    CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_make_client_ka(&client, 1) == CFW_OK);
+
+    memset(&r1, 0, sizeof(r1));
+    atomic_init(&r1.done, 0);
+    cfw_test_req_get(&req, &addr, "example.test", "/a", &r1);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r1.done) == 0);
+
+    memset(&r2, 0, sizeof(r2));
+    atomic_init(&r2.done, 0);
+    cfw_test_req_get(&req, &addr, "example.test", "/b", &r2);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r2.done) == 0);
+    CFW_HA_ASSERT(r2.status == CFW_OK);
+
+    /* Connection: close in the response forced a second socket. */
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.conn_count, memory_order_acquire), 2);
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.request_count, memory_order_acquire), 2);
+    rc = 0;
+
+cleanup:
+    cfw_http_async_client_destroy(client);
+    cfw_test_httpd_stop(&httpd, &thread);
+    return rc;
+}
+
+static int cfw_test_http_async_keepalive_stale_retry(void)
+{
+    cfw_test_httpd_t httpd;
+    cfw_thread_t thread;
+    cfw_http_async_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http_async_request_t req;
+    cfw_test_result_t r1;
+    cfw_test_result_t r2;
+    int rc = 1;
+
+    memset(&httpd, 0, sizeof(httpd));
+    httpd.keep_alive = 1;
+    /* Responses look keep-alive-able so the client pools the conn,
+     * but the server closes it anyway — the classic idle-timeout
+     * race the stale retry exists for. */
+    httpd.close_after_response = 1;
+    httpd.responses[0] = cfw_test_resp_ka;
+    httpd.responses[1] = cfw_test_resp_ka;
+    httpd.response_count = 2;
+    CFW_HA_ASSERT(cfw_test_httpd_start(&httpd) == CFW_OK);
+    CFW_HA_ASSERT(cfw_thread_create(&thread, cfw_test_httpd_run,
+                                    &httpd) == CFW_OK);
+
+    CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_make_client_ka(&client, 1) == CFW_OK);
+
+    memset(&r1, 0, sizeof(r1));
+    atomic_init(&r1.done, 0);
+    cfw_test_req_get(&req, &addr, "example.test", "/a", &r1);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r1.done) == 0);
+    CFW_HA_ASSERT(r1.status == CFW_OK);
+
+    /* Give the server's FIN a moment to arrive, then reuse the
+     * pooled (now dead) connection: the client must transparently
+     * reconnect and still deliver the response. */
+    cfw_test_sleep_us(50000);
+
+    memset(&r2, 0, sizeof(r2));
+    atomic_init(&r2.done, 0);
+    cfw_test_req_get(&req, &addr, "example.test", "/b", &r2);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r2.done) == 0);
+    CFW_HA_ASSERT(r2.status == CFW_OK);
+    CFW_HA_ASSERT_EQ(r2.status_code, 200);
+    CFW_HA_ASSERT(strcmp(r2.body, "ok") == 0);
+
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.conn_count, memory_order_acquire), 2);
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.request_count, memory_order_acquire), 2);
+    rc = 0;
+
+cleanup:
+    cfw_http_async_client_destroy(client);
+    cfw_test_httpd_stop(&httpd, &thread);
+    return rc;
+}
+
+static int cfw_test_http_async_keepalive_key_isolation(void)
+{
+    cfw_test_httpd_t httpd;
+    cfw_thread_t thread;
+    cfw_http_async_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http_async_request_t req;
+    cfw_test_result_t r1;
+    cfw_test_result_t r2;
+    int rc = 1;
+
+    memset(&httpd, 0, sizeof(httpd));
+    httpd.keep_alive = 1;
+    httpd.responses[0] = cfw_test_resp_ka;
+    httpd.responses[1] = cfw_test_resp_ka;
+    httpd.response_count = 2;
+    CFW_HA_ASSERT(cfw_test_httpd_start(&httpd) == CFW_OK);
+    CFW_HA_ASSERT(cfw_thread_create(&thread, cfw_test_httpd_run,
+                                    &httpd) == CFW_OK);
+
+    CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_make_client_ka(&client, 1) == CFW_OK);
+
+    memset(&r1, 0, sizeof(r1));
+    atomic_init(&r1.done, 0);
+    cfw_test_req_get(&req, &addr, "a.test", "/a", &r1);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r1.done) == 0);
+
+    memset(&r2, 0, sizeof(r2));
+    atomic_init(&r2.done, 0);
+    cfw_test_req_get(&req, &addr, "b.test", "/b", &r2);
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &r2.done) == 0);
+    CFW_HA_ASSERT(r2.status == CFW_OK);
+
+    /* Different Host keys must not share a pooled connection. */
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.conn_count, memory_order_acquire), 2);
+    CFW_HA_ASSERT_EQ(atomic_load_explicit(&httpd.request_count, memory_order_acquire), 2);
+    rc = 0;
+
+cleanup:
+    cfw_http_async_client_destroy(client);
+    cfw_test_httpd_stop(&httpd, &thread);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_async_tls_get(void);
 #endif
@@ -715,6 +1043,13 @@ const cfw_test_case cfw_test_http_async_cases[] = {
     {"http_async_pending_overflow", cfw_test_http_async_pending_overflow},
     {"http_async_rejects_managed_header",
      cfw_test_http_async_rejects_managed_header},
+    {"http_async_keepalive_reuse", cfw_test_http_async_keepalive_reuse},
+    {"http_async_keepalive_close_not_pooled",
+     cfw_test_http_async_keepalive_close_not_pooled},
+    {"http_async_keepalive_stale_retry",
+     cfw_test_http_async_keepalive_stale_retry},
+    {"http_async_keepalive_key_isolation",
+     cfw_test_http_async_keepalive_key_isolation},
 #if CFW_HAVE_TLS
     {"http_async_tls_get", cfw_test_http_async_tls_get},
 #endif
