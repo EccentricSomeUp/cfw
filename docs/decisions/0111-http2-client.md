@@ -36,11 +36,14 @@ responses.
      HEADERS/DATA/END_STREAM/RST_STREAM/GOAWAY/WINDOW_UPDATE/PING/
      SETTINGS-ACK handling, and the same readiness contract
      (`next_event`/`flush`/`pending_out`/`is_closed`).
-   - **Phase B (follow-up ADR or continuation):** a high-level
-     event-driven `cfw_http2_client_t` on the `cfw_http_async_client_t`
-     model — connect, optional TLS through the ADR 0058 transport
-     seam, request queue with per-request done callbacks, head/body
-     sink delivery, and deadlines.
+   - **Phase B (landed):** the high-level event-driven
+     `cfw_http2_client_t` on the `cfw_http_async_client_t` model —
+     `perform` queues requests (method, target, headers, buffered or
+     pull-style streaming bodies, per-request deadline, response
+     head/body sinks); `step`/`run` drive pooled
+     `cfw_http2_client_conn_t` connections keyed by (remote, host,
+     tls_ctx) with per-request `done` callbacks, WOULDBLOCK sink
+     pause/resume, and `stop` shutdown.
    - **Phase C (deferred):** h2 upstreams for `cfw_http_proxy_t`.
 
 2. **Separate module, shared primitives.** The client connection is a

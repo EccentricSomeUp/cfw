@@ -71,9 +71,11 @@ abstraction exists.
 - `http2`: HTTP/2 protocol stack — HPACK codec
   (`cfw/hpack.h`), frame codec (`cfw/http2_frame.h`), server
   connection state machine with flow control (`cfw/http2_conn.h`),
-  a client connection state machine (`cfw/http2_client.h`, ADR 0111
-  phase A: prior-knowledge preface, request HEADERS/DATA send,
-  response event stream), and a server dispatch adapter
+  client connection and multiplexed event client state machines
+  (`cfw/http2_client.h`, ADR 0111: prior-knowledge preface, request
+  HEADERS/DATA send, response event stream; `cfw_http2_client_t`
+  pools connections and multiplexes requests with done callbacks,
+  body sinks/sources, and deadlines), and a server dispatch adapter
   (`cfw/http2_app.h`) that runs h2 streams through
   the shared `cfw_dispatch` pipeline; enabled per server via
   `cfw_server_options_t.http2` (TLS ALPN "h2" or prior-knowledge

@@ -5,7 +5,10 @@
 
 #include <cfw/http.h>
 #include <cfw/http2_conn.h>
+#include <cfw/net.h>
 #include <cfw/status.h>
+#include <cfw/time.h>
+#include <cfw/tls.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -218,6 +221,277 @@ CFW_API cfw_status_t cfw_http2_client_conn_send_data(
 CFW_API cfw_status_t cfw_http2_client_conn_reset_stream(
     cfw_http2_client_conn_t *conn, uint32_t stream_id,
     uint32_t error_code);
+
+/* ------------------------------------------------------------------ */
+/* High-level multiplexed client (ADR 0111, Phase B)                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * cfw_http2_client_t is the event-driven counterpart to
+ * cfw_http_async_client_t for HTTP/2: requests are queued with
+ * cfw_http2_client_perform and driven by cfw_http2_client_step /
+ * cfw_http2_client_run on the caller's thread, completing through a
+ * per-request done callback.
+ *
+ * Unlike the HTTP/1.1 async client (one connection per request), h2
+ * multiplexes: the client maintains a small pool of
+ * cfw_http2_client_conn_t connections keyed by (remote address, host
+ * string, tls_ctx pointer), and each connection carries up to
+ * max_streams_per_conn concurrent requests. Requests matching an
+ * existing connection's key reuse it while it has stream capacity;
+ * otherwise a new connection is opened (bounded by max_connections).
+ *
+ * Transport: cleartext is prior-knowledge h2c (the RFC 9113 preface
+ * is sent immediately — correct for h2c-only origins). With
+ * request.tls_ctx set, the client performs a nonblocking TLS
+ * handshake first; the negotiated ALPN must be "h2" or empty
+ * (prior-knowledge h2 per ADR 0110) — any other protocol fails the
+ * request's connection. The deprecated RFC 7540 Upgrade: h2c dance
+ * is not implemented.
+ *
+ * Memory is bounded at create: max_connections sockets each with
+ * conn buffers plus max_streams_per_conn per-stream request/response
+ * staging, and max_pending queued requests.
+ *
+ * Threading: perform/step/run/count queries are single-threaded on
+ * the loop thread. cfw_http2_client_stop is the supported
+ * cross-thread shutdown path. cfw_http2_client_destroy must not race
+ * step/run.
+ *
+ * DNS: `remote` must already be resolved (cfw_addr_resolve is a
+ * blocking call — resolve at init, never inside the loop).
+ */
+
+typedef struct cfw_http2_client_options {
+    /* Maximum simultaneous h2 connections; each multiplexes up to
+     * max_streams_per_conn requests. 0 selects 8. */
+    size_t max_connections;
+    /* Maximum concurrent streams per connection (also bounds the
+     * per-conn stream table). The peer's SETTINGS_MAX_CONCURRENT_STREAMS
+     * may lower it further. 0 selects 32. */
+    size_t max_streams_per_conn;
+    /* Maximum queued (not yet assigned to a stream) requests;
+     * perform fails CFW_ERROR_OVERFLOW beyond it. 0 selects 256. */
+    size_t max_pending;
+    /* Maximum bytes of decoded response header fields retained per
+     * request (name+value octets, excluding the strview array).
+     * 0 selects 65536. Exceeding it fails the request
+     * CFW_ERROR_OVERFLOW. */
+    size_t max_head_size;
+    /* Maximum cumulative decoded response-body size per request;
+     * 0 selects 4 MiB. Exceeding it fails the request
+     * CFW_ERROR_OVERFLOW — for both sink and buffered delivery. */
+    uint64_t max_body_size;
+    /* Deadline for TCP connect (and TLS handshake); 0 selects 5 s. */
+    cfw_duration_t connect_timeout;
+    /* Default per-request deadline covering queueing, connect,
+     * handshake, and the full exchange; 0 selects 30 s. A request
+     * may override with its own timeout field. */
+    cfw_duration_t request_timeout;
+    /* Lifetime of an idle connection (no active streams); 0 selects
+     * 30 s. Expired connections are closed during step(). */
+    cfw_duration_t idle_timeout;
+    /* SETTINGS advertised to each peer in the client preface.
+     * Zero fields select the cfw_http2_settings_t defaults; clients
+     * always advertise ENABLE_PUSH=0. */
+    cfw_http2_settings_t settings;
+    /* Maximum queued outbound frame bytes per connection; 0 selects
+     * 1 MiB. */
+    size_t max_out_size;
+} cfw_http2_client_options_t;
+
+/* Completion record delivered to the request's done callback. All
+ * views (headers, body) point into client-owned storage and are
+ * valid ONLY for the duration of the callback — copy anything that
+ * must outlive it. */
+typedef struct cfw_http2_client_result {
+    /* CFW_OK when a complete response was received (check
+     * status_code for the HTTP status — any code is "success"
+     * here, matching the synchronous client). Otherwise the failure:
+     * CFW_ERROR_IO transport/protocol failure, CFW_ERROR_TIMEOUT
+     * deadline expiry, CFW_ERROR_OVERFLOW head/body cap,
+     * CFW_ERROR_UNAVAILABLE after GOAWAY/connection refusal,
+     * CFW_ERROR_INVALID_ARGUMENT malformed response, CFW_ERROR_NOMEM. */
+    cfw_status_t status;
+    /* Response :status pseudo-header as an integer (e.g. 200). 0
+     * when status != CFW_OK or the peer sent no :status. */
+    uint32_t status_code;
+    /* RFC 9113 error code when the stream/connection failed with a
+     * protocol error (RST_STREAM/GOAWAY/CONNECTION_ERROR); 0
+     * otherwise. */
+    uint32_t error_code;
+    /* Decoded response header fields excluding pseudo-headers
+     * (":status" is reported via status_code; other ":"-prefixed
+     * fields, including trailers, are not delivered in v1). Valid
+     * only during the callback. */
+    const cfw_hpack_header_t *headers;
+    size_t header_count;
+    /* Accumulated decoded body when the request supplied no
+     * body_sink; empty otherwise. Valid only during the callback. */
+    cfw_strview_t body;
+    /* Total decoded body bytes delivered (to sink or buffer). */
+    uint64_t body_bytes;
+} cfw_http2_client_result_t;
+
+typedef void (*cfw_http2_client_done_fn)(
+    void *user, const cfw_http2_client_result_t *result);
+
+/* Pull-style request-body source (same contract as
+ * cfw_http_async_body_source_fn): invoked on the loop thread when the
+ * client needs body bytes; must not block. On CFW_OK the callback
+ * sets *size to the bytes written to buf (capacity available) and
+ * *done to nonzero when no more body bytes will be produced.
+ * CFW_ERROR_WOULDBLOCK pauses production; any other non-OK status
+ * fails the request. CFW_OK with size == 0 and done == 0 is invalid. */
+typedef cfw_status_t (*cfw_http2_client_body_source_fn)(
+    void *user, void *buf, size_t capacity, size_t *size, int *done);
+
+typedef struct cfw_http2_client cfw_http2_client_t;
+
+typedef struct cfw_http2_client_request {
+    /* Resolved connect target including port (cfw_addr_resolve output
+     * or cfw_addr_from_str). Required. */
+    const cfw_addr_t *remote;
+    /* Optional authority name for the :authority pseudo-header and
+     * TLS SNI. When NULL the numeric address text (with port) is
+     * used. Need not be the DNS name `remote` resolved from. */
+    const char *host;
+    /* Optional client-role cfw_tls_ctx_t enabling TLS on the
+     * connection this request is assigned to. NULL is cleartext
+     * prior-knowledge h2c. Must be client-role. Requests with
+     * different (remote, host, tls_ctx) keys never share a
+     * connection. */
+    cfw_tls_ctx_t *tls_ctx;
+    /* HTTP method; must be a known cfw_http_method_t value. */
+    cfw_http_method_t method;
+    /* Request target: origin-form ("/path?query"), absolute-form
+     * ("http://host/path"), or "*" for OPTIONS. Converted to :path;
+     * must not contain control characters or whitespace. Required. */
+    const char *target;
+    /* Additional request headers sent after the pseudo-headers.
+     * Hop-by-hop/framing headers are generated or forbidden: "host",
+     * "content-length", "connection", "keep-alive",
+     * "proxy-connection", "transfer-encoding", "upgrade", "te",
+     * "trailer", "expect", and any name beginning with ':' are
+     * rejected by perform. content-length is generated automatically
+     * for buffered bodies. */
+    const cfw_http_header_t *headers;
+    size_t header_count;
+    /* Optional buffered request body; body_size bytes are sent as
+     * flow-controlled DATA frames with END_STREAM on the last chunk.
+     * Caller must keep it valid until the done callback fires.
+     * NULL only when body_size == 0. Mutually exclusive with
+     * body_source. */
+    const void *body;
+    size_t body_size;
+    /* Optional streaming request body (pull model, same contract as
+     * cfw_http2_client_body_source_fn). When set, body must be NULL
+     * and no Content-Length is generated (h2 has no chunked
+     * framing). body_source and its user pointer must remain valid
+     * until done fires. */
+    cfw_http2_client_body_source_fn body_source;
+    void *body_source_user;
+    /* Per-request deadline override covering the whole exchange;
+     * zero selects the client default request_timeout. */
+    cfw_duration_t timeout;
+    /* Optional streaming response-body sink (same contract as the
+     * synchronous client): invoked on the loop thread with decoded
+     * DATA payloads; must return CFW_OK to continue. On
+     * CFW_ERROR_WOULDBLOCK the chunk is retained privately and the
+     * connection stops delivering until
+     * cfw_http2_client_sink_resume is called (head-of-line: other
+     * streams on the same connection pause too). Any other non-OK
+     * status fails the request. When NULL the body accumulates
+     * (bounded by max_body_size) into result.body. */
+    cfw_status_t (*body_sink)(void *user, const void *data,
+                              size_t size);
+    void *body_sink_user;
+    /* Optional response-head callback: invoked exactly once on the
+     * loop thread when the response HEADERS block has been decoded —
+     * status_code and headers are valid only for the call. Return
+     * CFW_OK to proceed to body delivery; any other status fails the
+     * request and done fires with that status. There is no pause
+     * semantics — the callback must not block. NULL skips it. */
+    cfw_status_t (*head_sink)(void *user, uint32_t status_code,
+                              const cfw_hpack_header_t *headers,
+                              size_t header_count);
+    void *head_sink_user;
+    /* Caller context passed to the done callback. */
+    void *user;
+    /* Completion callback; invoked exactly once per accepted
+     * request, on the loop thread. Requests abandoned by destroy
+     * never invoke it. Required. */
+    cfw_http2_client_done_fn done;
+} cfw_http2_client_request_t;
+
+/* Allocates a client. Returns CFW_ERROR_INVALID_ARGUMENT for NULL
+ * out-param or out-of-range options, CFW_ERROR_NOMEM on allocation
+ * failure, CFW_ERROR_UNAVAILABLE without a poll backend. */
+CFW_API cfw_status_t cfw_http2_client_create(
+    cfw_http2_client_t **client,
+    const cfw_http2_client_options_t *options);
+
+/* Releases the client and all connection/queue state. In-flight and
+ * pending requests are abandoned WITHOUT their done callbacks —
+ * call only when no callbacks are still needed. NULL-safe. */
+CFW_API void cfw_http2_client_destroy(cfw_http2_client_t *client);
+
+/* Enqueues a request. Nonblocking: the request starts on a later
+ * step/run iteration once a connection with stream capacity is
+ * available. Copies the request struct by value; every pointer
+ * field must stay valid until the done callback fires. Returns
+ * CFW_ERROR_INVALID_ARGUMENT for malformed requests (missing
+ * remote/target/done, forbidden header names, bad method, bad
+ * target, body/body_source misuse), CFW_ERROR_OVERFLOW when the
+ * pending queue is full, CFW_ERROR_UNAVAILABLE after stop. */
+CFW_API cfw_status_t cfw_http2_client_perform(
+    cfw_http2_client_t *client,
+    const cfw_http2_client_request_t *request);
+
+/* One event-loop iteration: waits for readiness up to wait_deadline
+ * (additionally capped at ~100 ms so cfw_http2_client_stop is
+ * observed promptly, and at the earliest pending deadline so
+ * expiries fire on time), services ready connections, fails expired
+ * requests, and assigns queued requests to free stream slots.
+ * Safe to call after stop — it keeps servicing in-flight work so
+ * callers can drain manually. */
+CFW_API cfw_status_t cfw_http2_client_step(
+    cfw_http2_client_t *client,
+    const cfw_timepoint_t *wait_deadline);
+
+/* Blocks in step() until cfw_http2_client_stop is called, then
+ * returns CFW_OK — in-flight requests are NOT drained. For graceful
+ * shutdown, stop new performs, keep stepping until the count
+ * queries reach zero, then destroy. */
+CFW_API cfw_status_t cfw_http2_client_run(cfw_http2_client_t *client);
+
+/* Resumes every stream whose body_sink paused delivery by returning
+ * CFW_ERROR_WOULDBLOCK. Each paused stream retries its held chunk
+ * once; sinks that still cannot accept remain paused, and any other
+ * sink error fails that request. Call whenever downstream capacity
+ * may have freed. Must be called on the loop thread. */
+CFW_API void cfw_http2_client_sink_resume(cfw_http2_client_t *client);
+
+/* Resumes every stream whose body_source paused by returning
+ * CFW_ERROR_WOULDBLOCK. Call whenever upstream body capacity or
+ * source data may have become available. Must be called on the loop
+ * thread. */
+CFW_API void cfw_http2_client_source_resume(cfw_http2_client_t *client);
+
+/* Requests shutdown: prevents new performs and wakes a blocked
+ * run()/step(). Idempotent; safe to call from a different thread
+ * than the loop. */
+CFW_API void cfw_http2_client_stop(cfw_http2_client_t *client);
+
+CFW_API int cfw_http2_client_is_stopping(
+    const cfw_http2_client_t *client);
+
+/* Number of requests with a live stream or waiting for one on a
+ * live connection (connecting through final response byte). */
+CFW_API size_t cfw_http2_client_active(const cfw_http2_client_t *client);
+
+/* Number of accepted requests still waiting for a stream slot. */
+CFW_API size_t cfw_http2_client_pending(const cfw_http2_client_t *client);
 
 #ifdef __cplusplus
 }

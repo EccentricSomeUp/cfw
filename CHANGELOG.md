@@ -42,12 +42,32 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   frames request DATA under connection+stream flow-control windows,
   and decodes response HEADERS/DATA into the same
   `cfw_http2_event_t` stream the server conn produces. Prior-knowledge
-  only (cleartext h2c or TLS with ALPN/prior-knowledge h2); the
-  high-level event-driven client and h2 proxy upstreams remain
-  deferred to later ADR 0111 phases.
+  only (cleartext h2c or TLS with ALPN/prior-knowledge h2); h2 proxy
+  upstreams remain deferred to a later ADR 0111 phase.
+- HTTP/2 multiplexed async client (ADR 0111 phase B): new
+  `cfw_http2_client_t` in `cfw/http2_client.h` — the event-driven
+  counterpart to `cfw_http_async_client_t` for HTTP/2. Requests are
+  queued with `cfw_http2_client_perform` (method, target, extra
+  headers, buffered or pull-style streaming request bodies,
+  optional response `head_sink`/`body_sink`, per-request deadline)
+  and driven by `cfw_http2_client_step`/`cfw_http2_client_run`,
+  completing through a `done` callback. Requests multiplex over
+  pooled `cfw_http2_client_conn_t` connections keyed by
+  (remote address, host, tls_ctx) — cleartext prior-knowledge h2c
+  or TLS via a client-role `cfw_tls_ctx_t`. Back-pressure is
+  explicit: `CFW_ERROR_WOULDBLOCK` from a body sink pauses the
+  connection until `cfw_http2_client_sink_resume`, and
+  `cfw_http2_client_source_resume` resumes paused request bodies;
+  `cfw_http2_client_stop` drains or fails pending work.
 
 ### Fixed
 
+- `cfw_http2_conn_t` stream-slot reuse no longer leaks `local_end`:
+  when a CLOSED stream slot was recycled for a new stream id, the
+  stale flag caused the peer's END_STREAM to mark the new stream
+  CLOSED immediately, so no response could ever be sent on a
+  connection after its first closed stream. The slot now resets
+  `local_end` on allocation.
 - `cfw_http2_conn_t` now advertises the enforced
   SETTINGS_MAX_CONCURRENT_STREAMS value in its initial SETTINGS
   frame. Previously an unset `local_settings.max_concurrent_streams`

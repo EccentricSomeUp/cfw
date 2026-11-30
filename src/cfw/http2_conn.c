@@ -115,6 +115,7 @@ static cfw_h2_stream_t *cfw_h2_stream_alloc(cfw_http2_conn_t *conn,
     victim->id = id;
     victim->state = CFW_H2_STREAM_HEADERS_PENDING;
     victim->end_stream = 0;
+    victim->local_end = 0;
     victim->in_window = (int64_t)conn->local.initial_window_size;
     victim->in_used = 0;
     victim->out_window = (int64_t)conn->peer.initial_window_size;
