@@ -23,6 +23,8 @@ const char *cfw_status_string(cfw_status_t status)
         return "overflow";
     case CFW_ERROR_WOULDBLOCK:
         return "wouldblock";
+    case CFW_ERROR_NOT_FOUND:
+        return "not_found";
     default:
         return "unknown";
     }

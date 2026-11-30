@@ -18,6 +18,8 @@ static int test_known_status_strings(void)
     CFW_TEST_ASSERT_STR_EQ(cfw_status_string(CFW_ERROR_OVERFLOW), "overflow");
     CFW_TEST_ASSERT_STR_EQ(cfw_status_string(CFW_ERROR_WOULDBLOCK),
                            "wouldblock");
+    CFW_TEST_ASSERT_STR_EQ(cfw_status_string(CFW_ERROR_NOT_FOUND),
+                           "not_found");
     return 0;
 }
 

@@ -4,6 +4,9 @@
 
 #include <cfw/config.h>
 
+#include <stdlib.h>
+#include <string.h>
+
 static int test_config_u64(void)
 {
     uint64_t v = 0;
@@ -140,9 +143,113 @@ static int test_config_bool(void)
     return 0;
 }
 
+static int test_config_argv_find(void)
+{
+    const char *argv[] = {"prog", "--port", "8080", "--name=inline",
+                          "--empty=", "--", "--port", "9999",
+                          "positional"};
+    const char *v = (const char *)0x1;
+
+    /* --name value form. */
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(9, argv, "port", &v), 1);
+    CFW_TEST_ASSERT_STR_EQ(v, "8080");
+    /* --name=value form. */
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(9, argv, "name", &v), 1);
+    CFW_TEST_ASSERT_STR_EQ(v, "inline");
+    /* Empty inline value is distinct from a flag. */
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(9, argv, "empty", &v), 1);
+    CFW_TEST_ASSERT_STR_EQ(v, "");
+    /* Trailing bare --flag is a flag (value NULL). */
+    {
+        const char *avf[] = {"p", "--verbose"};
+        CFW_TEST_ASSERT_EQ(cfw_config_argv_find(2, avf, "verbose",
+                                                &v),
+                           1);
+        CFW_TEST_ASSERT(v == NULL);
+    }
+    /* "--" terminates scanning: the second --port is positional. */
+    v = (const char *)0x1;
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(9, argv, "missing", &v),
+                       0);
+    CFW_TEST_ASSERT(v == NULL);
+    /* Exact matching: --portx and --name-y never match. */
+    {
+        const char *av2[] = {"p", "--portx", "1", "--name-y", "2"};
+        CFW_TEST_ASSERT_EQ(cfw_config_argv_find(5, av2, "port", &v), 0);
+        CFW_TEST_ASSERT_EQ(cfw_config_argv_find(5, av2, "name", &v), 0);
+    }
+    /* Value may itself start with '-'. */
+    {
+        const char *av3[] = {"p", "--level", "-1"};
+        CFW_TEST_ASSERT_EQ(cfw_config_argv_find(3, av3, "level", &v), 1);
+        CFW_TEST_ASSERT_STR_EQ(v, "-1");
+    }
+    /* Invalid inputs. */
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(0, argv, "port", &v), 0);
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(9, argv, "", &v), 0);
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(9, argv, "bad name", &v),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(9, argv, "port", NULL), 0);
+    return 0;
+}
+
+static int test_config_env_get(void)
+{
+    char buf[64];
+    size_t needed = 0;
+    cfw_status_t st;
+
+    setenv("CFW_TEST_CONFIG_ENV", "hello-env", 1);
+    st = cfw_config_env_get("CFW_TEST_CONFIG_ENV", buf, sizeof(buf),
+                            &needed);
+    CFW_TEST_ASSERT_EQ(st, CFW_OK);
+    CFW_TEST_ASSERT_STR_EQ(buf, "hello-env");
+    CFW_TEST_ASSERT_EQ(needed, strlen("hello-env") + 1u);
+
+    /* Exact-fit buffer succeeds; one byte short overflows with the
+     * required size reported. */
+    st = cfw_config_env_get("CFW_TEST_CONFIG_ENV", buf, needed, NULL);
+    CFW_TEST_ASSERT_EQ(st, CFW_OK);
+    st = cfw_config_env_get("CFW_TEST_CONFIG_ENV", buf, needed - 1,
+                            &needed);
+    CFW_TEST_ASSERT_EQ(st, CFW_ERROR_OVERFLOW);
+    CFW_TEST_ASSERT_EQ(needed, strlen("hello-env") + 1u);
+
+    /* Unset variable. */
+    unsetenv("CFW_TEST_CONFIG_ENV_MISSING");
+    st = cfw_config_env_get("CFW_TEST_CONFIG_ENV_MISSING", buf,
+                            sizeof(buf), NULL);
+    CFW_TEST_ASSERT_EQ(st, CFW_ERROR_NOT_FOUND);
+
+    /* Empty value is a successful empty string. */
+    setenv("CFW_TEST_CONFIG_ENV_EMPTY", "", 1);
+    st = cfw_config_env_get("CFW_TEST_CONFIG_ENV_EMPTY", buf,
+                            sizeof(buf), NULL);
+    CFW_TEST_ASSERT_EQ(st, CFW_OK);
+    CFW_TEST_ASSERT_STR_EQ(buf, "");
+
+    /* Invalid names rejected before lookup. */
+    CFW_TEST_ASSERT_EQ(cfw_config_env_get("", buf, sizeof(buf), NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_config_env_get("1BAD", buf, sizeof(buf),
+                                          NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_config_env_get("BAD NAME", buf,
+                                          sizeof(buf), NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_config_env_get(NULL, buf, sizeof(buf),
+                                          NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    unsetenv("CFW_TEST_CONFIG_ENV");
+    unsetenv("CFW_TEST_CONFIG_ENV_EMPTY");
+    return 0;
+}
+
 const cfw_test_case cfw_test_config_cases[] = {
     {"config_u64", test_config_u64},
     {"config_i64", test_config_i64},
     {"config_bool", test_config_bool},
+    {"config_argv_find", test_config_argv_find},
+    {"config_env_get", test_config_env_get},
     {NULL, NULL},
 };

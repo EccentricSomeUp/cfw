@@ -12,6 +12,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Bounds-checked argv/env configuration helpers (ADR 0103):
+  `cfw_config_argv_find` locates `--name value`, `--name=value`, and
+  bare-flag forms with exact matching and `--` termination;
+  `cfw_config_env_get` copies `getenv` results into caller buffers
+  with `CFW_ERROR_NOT_FOUND`/`CFW_ERROR_OVERFLOW` reporting (new
+  appended status value). Composes with the existing
+  `cfw_config_u64`/`_i64`/`_bool` scalar parsers.
 - Upgraded-connection passthrough (ADR 0102): WebSocket and other
   HTTP Upgrade protocols now proxy end-to-end. The async client
   gains `upgrade_protocol` on `cfw_http_async_request_t`; a 101

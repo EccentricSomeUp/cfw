@@ -2,6 +2,7 @@
 
 #include <cfw/config.h>
 
+#include <stdlib.h>
 #include <string.h>
 
 static int cfw_config_digit(char c)
@@ -139,4 +140,96 @@ cfw_status_t cfw_config_bool(const char *text, int *out)
         return CFW_OK;
     }
     return CFW_ERROR_INVALID_ARGUMENT;
+}
+
+/* Shared env-var name validation (ADR 0103): non-empty, starts with
+ * an ASCII letter or '_', then [A-Za-z0-9_-] only. */
+static int cfw_config_name_valid(const char *name)
+{
+    const unsigned char *p = (const unsigned char *)name;
+
+    if (name == NULL || *p == '\0' ||
+        !((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+          *p == '_')) {
+        return 0;
+    }
+    for (p++; *p != '\0'; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int cfw_config_argv_find(int argc, const char *const argv[],
+                         const char *name, const char **value)
+{
+    size_t nlen;
+    int i;
+
+    if (value == NULL) {
+        return 0;
+    }
+    *value = NULL;
+    if (argc <= 0 || argv == NULL ||
+        !cfw_config_name_valid(name)) {
+        return 0;
+    }
+    nlen = strlen(name);
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        size_t alen;
+        if (arg == NULL) {
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] == '-' && arg[2] == '\0') {
+            break; /* end of options */
+        }
+        if (arg[0] != '-' || arg[1] != '-') {
+            continue;
+        }
+        alen = strlen(arg + 2);
+        if (alen == nlen && memcmp(arg + 2, name, nlen) == 0) {
+            /* Bare "--name": next element is the value, or a flag
+             * when it is the last argument. */
+            if (i + 1 < argc && argv[i + 1] != NULL) {
+                *value = argv[i + 1];
+            }
+            return 1;
+        }
+        if (alen > nlen && memcmp(arg + 2, name, nlen) == 0 &&
+            arg[2 + nlen] == '=') {
+            *value = arg + 2 + nlen + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+cfw_status_t cfw_config_env_get(const char *name, char *buf, size_t size,
+                                size_t *needed)
+{
+    const char *env;
+    size_t len;
+
+    if (!cfw_config_name_valid(name)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    env = getenv(name);
+    if (env == NULL) {
+        return CFW_ERROR_NOT_FOUND;
+    }
+    len = strlen(env) + 1u;
+    if (needed != NULL) {
+        *needed = len;
+    }
+    if (size < len) {
+        return CFW_ERROR_OVERFLOW;
+    }
+    if (buf == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    memcpy(buf, env, len);
+    return CFW_OK;
 }
