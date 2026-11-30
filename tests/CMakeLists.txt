@@ -76,6 +76,7 @@ add_executable(cfw_unit_tests
     unit/test_platform.c
     unit/test_pollset.c
     unit/test_query.c
+    unit/test_ratelimit.c
     unit/test_random.c
     unit/test_route.c
     unit/test_security_headers.c

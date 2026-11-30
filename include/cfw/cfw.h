@@ -25,6 +25,7 @@
 #include <cfw/platform.h>
 #include <cfw/pollset.h>
 #include <cfw/query.h>
+#include <cfw/ratelimit.h>
 #include <cfw/random.h>
 #include <cfw/route.h>
 #include <cfw/security_headers.h>

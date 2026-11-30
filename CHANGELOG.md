@@ -26,6 +26,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   cookie/header tokens, valid, unexpired, context-matching);
   `cfw_csrf_cookie_set`/`_clear` render the readable Set-Cookie
   (SameSite recommended, HttpOnly off by default for JS delivery).
+- `cfw/ratelimit.h`: in-memory token-bucket rate limiting (ADR 0081) —
+  `cfw_ratelimit_create`/`_take` track per-key buckets in a fixed-size
+  table (bounded memory under key spraying, LRU eviction), refill on
+  the monotonic clock, and report `retry_after_ms` on denial.
+  Per-instance semantics are documented: SO_REUSEPORT workers keep
+  independent tables and no shared store is provided.
 - ADR 0081 scopes the Phase 9 application-facing security primitives
   (session tokens, CSRF helpers, in-memory rate limiting).
 

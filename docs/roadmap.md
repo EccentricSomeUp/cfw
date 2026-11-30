@@ -152,14 +152,20 @@ concern.
   apply indiscriminately to non-browser API responses — met (ADR 0079:
   `cfw/security_headers.h`, `cfw_sec_headers_middleware`)
 
-### Phase 9: Application-facing security primitives
+### Phase 9: Application-facing security primitives — met (ADR 0081)
 
 - Session/token issuance helpers built on `cfw_signed` + `cfw_cookie`
-  (rotation, expiry, fixation-resistant issuance) as an opt-in module
+  (rotation, expiry, fixation-resistant issuance) as an opt-in module —
+  met (`cfw/session.h`: canonical `{expires, subject}` signed payloads,
+  `cfw_session_id_generate`, Set-Cookie render/extract helpers)
 - CSRF helper pairing the signed-token primitive with documented cookie
-  policies for cookie-authenticated state changes
+  policies for cookie-authenticated state changes — met (`cfw/csrf.h`:
+  context-bound signed tokens with nonce+expiry, double-submit verify,
+  readable-cookie helpers)
 - Rate-limiting primitives with documented per-instance vs. shared-store
-  semantics; the framework must not label per-instance limits as global
+  semantics; the framework must not label per-instance limits as global —
+  met (`cfw/ratelimit.h`: fixed-size token-bucket table, LRU eviction,
+  documented per-instance/SO_REUSEPORT semantics)
 
 ### Phase 10: Observability and operations
 
