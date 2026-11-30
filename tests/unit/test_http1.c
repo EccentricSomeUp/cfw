@@ -336,6 +336,146 @@ static int test_http1_body_too_large_chunked(void)
     return 0;
 }
 
+/* Boundary-precision checks for the documented reader limits: a value
+ * exactly at the cap must be accepted and cap+1 rejected, for the head
+ * size, the body size (Content-Length and chunked), and the pending
+ * buffer. Regression cover for off-by-one drift in the limit checks. */
+static int test_http1_limit_boundaries(void)
+{
+    cfw_http1_server_t server;
+    cfw_http1_event_t event;
+    cfw_http1_event_t events[8];
+    int count;
+    int i;
+    int saw_done;
+
+    /* Head: "GET / HTTP/1.1\r\n\r\n" is exactly 18 bytes. */
+    {
+        cfw_http1_server_options_t exact = {18, 0, 256};
+        cfw_http1_server_options_t over = {17, 0, 256};
+
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &exact), CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_test_feed_str(&server,
+                                             "GET / HTTP/1.1\r\n\r\n"),
+                           CFW_OK);
+        count = cfw_test_drain(&server, events, 8);
+        CFW_TEST_ASSERT_EQ(count, 2);
+        CFW_TEST_ASSERT_EQ(events[0].kind, CFW_HTTP1_EV_HEAD);
+        cfw_http1_server_free(&server);
+
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &over), CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_test_feed_str(&server,
+                                             "GET / HTTP/1.1\r\n\r\n"),
+                           CFW_OK);
+        /* The first pass buffers up to the cap; the error surfaces once
+         * the reader sees input past it. */
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_next_event(&server, &event),
+                           CFW_ERROR_WOULDBLOCK);
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_next_event(&server, &event),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_ERROR);
+        CFW_TEST_ASSERT_EQ(event.error_kind, CFW_HTTP1_ERR_PROTOCOL);
+        cfw_http1_server_free(&server);
+    }
+
+    /* Content-Length: exactly max_body_size delivers the body; +1 is a
+     * 413-class error surfaced before HEAD. */
+    {
+        cfw_http1_server_options_t exact = {256, 5, 256};
+        cfw_http1_server_options_t over = {256, 4, 256};
+
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &exact), CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_test_feed_str(
+                               &server,
+                               "POST / HTTP/1.1\r\nContent-Length: 5\r\n"
+                               "\r\nhello"),
+                           CFW_OK);
+        count = cfw_test_drain(&server, events, 8);
+        CFW_TEST_ASSERT_EQ(count, 3);
+        CFW_TEST_ASSERT_EQ(events[0].kind, CFW_HTTP1_EV_HEAD);
+        CFW_TEST_ASSERT_EQ(events[1].kind, CFW_HTTP1_EV_BODY);
+        CFW_TEST_ASSERT_EQ(events[1].body.size, 5);
+        CFW_TEST_ASSERT_EQ(events[2].kind, CFW_HTTP1_EV_MESSAGE_DONE);
+        cfw_http1_server_free(&server);
+
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &over), CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_test_feed_str(
+                               &server,
+                               "POST / HTTP/1.1\r\nContent-Length: 5\r\n"
+                               "\r\nhello"),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_next_event(&server, &event),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_ERROR);
+        CFW_TEST_ASSERT_EQ(event.error_kind, CFW_HTTP1_ERR_BODY_TOO_LARGE);
+        cfw_http1_server_free(&server);
+    }
+
+    /* Chunked: a decoded body of exactly max_body_size completes;
+     * max_body_size+1 fails mid-stream. */
+    {
+        cfw_http1_server_options_t exact = {256, 4, 256};
+        cfw_http1_server_options_t over = {256, 3, 256};
+
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &exact), CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_test_feed_str(
+                               &server,
+                               "POST / HTTP/1.1\r\n"
+                               "Transfer-Encoding: chunked\r\n\r\n"
+                               "4\r\nWiki\r\n0\r\n\r\n"),
+                           CFW_OK);
+        count = cfw_test_drain(&server, events, 8);
+        CFW_TEST_ASSERT_EQ(count, 3);
+        CFW_TEST_ASSERT_EQ(events[2].kind, CFW_HTTP1_EV_MESSAGE_DONE);
+        cfw_http1_server_free(&server);
+
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &over), CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_test_feed_str(
+                               &server,
+                               "POST / HTTP/1.1\r\n"
+                               "Transfer-Encoding: chunked\r\n\r\n"
+                               "4\r\nWiki\r\n0\r\n\r\n"),
+                           CFW_OK);
+        saw_done = 0;
+        for (i = 0; i < 6; i++) {
+            CFW_TEST_ASSERT_EQ(cfw_http1_server_next_event(&server, &event),
+                               CFW_OK);
+            if (event.kind == CFW_HTTP1_EV_ERROR) {
+                CFW_TEST_ASSERT_EQ(event.error_kind,
+                                   CFW_HTTP1_ERR_BODY_TOO_LARGE);
+                break;
+            }
+            if (event.kind == CFW_HTTP1_EV_MESSAGE_DONE) {
+                saw_done = 1;
+            }
+        }
+        CFW_TEST_ASSERT_TRUE(!saw_done);
+        cfw_http1_server_free(&server);
+    }
+
+    /* Pending: a feed landing exactly on max_pending_size succeeds; one
+     * more byte is rejected and fails the connection. */
+    {
+        cfw_http1_server_options_t options = {256, 0, 18};
+        cfw_span_t span;
+
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+        cfw_span_init(&span, "GET / HTTP/1.1\r\n\r\n", 18);
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(&server, &span), CFW_OK);
+        cfw_span_init(&span, "X", 1);
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(&server, &span),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        /* Failed connections reject further input and events. */
+        cfw_span_init(&span, "GET / HTTP/1.1\r\n\r\n", 18);
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(&server, &span),
+                           CFW_ERROR_WOULDBLOCK);
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_next_event(&server, &event),
+                           CFW_ERROR_WOULDBLOCK);
+        cfw_http1_server_free(&server);
+    }
+    return 0;
+}
+
 const cfw_test_case cfw_test_http1_cases[] = {
     {"http1_simple_get_keepalive", test_http1_simple_get_keepalive},
     {"http1_content_length_body", test_http1_content_length_body},
@@ -345,5 +485,6 @@ const cfw_test_case cfw_test_http1_cases[] = {
     {"http1_protocol_errors", test_http1_protocol_errors},
     {"http1_resource_limits", test_http1_resource_limits},
     {"http1_body_too_large_chunked", test_http1_body_too_large_chunked},
+    {"http1_limit_boundaries", test_http1_limit_boundaries},
     {NULL, NULL},
 };

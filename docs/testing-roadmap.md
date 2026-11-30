@@ -60,9 +60,10 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   `chaos_fd_reclaim` asserts the fd count returns to baseline after
   an RST storm at `max_connections`; `chaos_chunked_flood` asserts
   peak-RSS growth stays bounded under a ~16 MB chunked flood. Both
-  are platform-guarded (Linux `/proc`, POSIX `getrusage`). Remaining:
-  documented-bound regression tests for the head/body/pending caps
-  themselves.
+  are platform-guarded (Linux `/proc`, POSIX `getrusage`). Documented-
+  bound regression tests for the head/body/pending caps landed as
+  `http1_limit_boundaries` (exact-limit accept, cap+1 reject for
+  Content-Length, chunked, and pending-buffer paths).
 - **TLS battery.** Expired/wrong-SNI/mismatched certs, TLS version matrix,
   session-resumption races, handshake floods, certificate rotation
   mid-connection, `openssl s_client` / `testssl.sh` interop in a TLS CI job.
