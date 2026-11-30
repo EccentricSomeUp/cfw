@@ -352,8 +352,9 @@ implement or formally descope with rationale:
 
 The "first" and "then" items from `docs/testing-roadmap.md`:
 
-- Fuzz CI job with corpus merge across sanitizer presets and coverage
-  reporting on wire parsers.
+- Fuzz CI job — met for the smoke tier (ADR 0077: per-target libFuzzer
+  jobs on Ubuntu plus a Windows corpus-replay leg under ASan). Corpus
+  merge across sanitizer presets and coverage reporting remain open.
 - Differential parser oracle comparing `cfw` HTTP/1.x/2 framing and
   chunked decoding against a reference implementation (h11/llhttp or
   equivalent).
