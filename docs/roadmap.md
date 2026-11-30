@@ -216,11 +216,12 @@ Candidates, each gated on its own ADR and audit pass:
   sharing the existing pipeline, and `cfw_server_options_t.http2`
   server wiring (ALPN "h2" for TLS, prior-knowledge preface sniff
   and RFC 7540 §3.2 `Upgrade: h2c` for cleartext — ADR 0109).
-  Remaining deferred items each need their own ADR: server push
-  and priority. HTTP/2 proxy upstreams are met under ADR 0112;
-  client response trailers are met under ADR 0113; the
-  connection-level `cfw_http2_client_conn_t` and multiplexed event
-  client `cfw_http2_client_t` landed under ADR 0111 phases A and B.
+  Remaining deferred items are closed: server push descoped
+  (ADR 0114) and stream priority descoped (ADR 0115). HTTP/2 proxy
+  upstreams are met under ADR 0112; client response trailers are
+  met under ADR 0113; the connection-level `cfw_http2_client_conn_t`
+  and multiplexed event client `cfw_http2_client_t` landed under
+  ADR 0111 phases A and B.
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a
@@ -286,8 +287,7 @@ Candidates, each gated on its own ADR and audit pass:
 - Zero-copy static-file paths (sendfile/splice on Linux, equivalent
   platform calls elsewhere) inside the existing stream-slot model —
   met for sendfile (ADR 0090 cleartext, ADR 0105 kTLS-offloaded TLS);
-  kernel splice remains unimplemented but sendfile covers the
-  zero-copy goal on supported platforms.
+  kernel splice descoped (ADR 0116) — sendfile covers the goal.
 - Multi-worker hardening: per-worker memory arenas, connection
   migration between workers, and SCM_RIGHTS/PIDfd listener handoff for
   zero-downtime reloads — listener handoff landed (ADR 0107 fd-pass
@@ -328,18 +328,20 @@ own ADR and audit pass before implementation.
 Resolve every open Phase 12/13 item with an explicit ADR each — either
 implement or formally descope with rationale:
 
-- HTTP/2 server push — ADR decision; implement or record a formal
-  descope (RFC 9113 deprecates push in favor of early hints/`103`).
-- HTTP/2 stream priority — ADR decision; implement or formally descope
-  (RFC 9218 extensible priorities may supersede RFC 7540 priorities).
+- HTTP/2 server push — descoped (ADR 0114: RFC 9113 deprecates push;
+  `103 Early Hints` is the supported replacement path if needed).
+- HTTP/2 stream priority — descoped (ADR 0115: RFC 9113 deprecates
+  RFC 7540 priorities; RFC 9218 scheduling hints may be revisited by
+  a future ADR if profiling demands them).
 - Dynamic response compression backend — ADR on dependency policy
   (approved zlib-equivalent) versus an in-tree deflate implementation;
   the precompressed path (ADR 0085) stays regardless.
 - Per-worker memory arenas and connection migration between workers —
   the listener FD handoff prerequisite already landed (ADR 0107/0108).
-- Kernel splice (`splice(2)`/`sendfile` family) — evaluate whether the
-  remaining gap over the ADR 0090/0105 sendfile path justifies
-  implementation; otherwise record the decision.
+- Kernel splice (`splice(2)`/`sendfile` family) — descoped (ADR 0116:
+  sendfile already provides file-to-socket zero-copy on all supported
+  platforms, including the kTLS path; splice adds a pipe and a second
+  flow-control domain for no measured gain).
 - Windows parity — IOCP pollset backend behind the existing platform
   seam, and the Windows listener-FD transfer path deferred from the
   ADR 0086 graceful-reload work; each needs its own ADR.
