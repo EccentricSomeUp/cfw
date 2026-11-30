@@ -64,6 +64,7 @@ add_executable(cfw_unit_tests
     unit/test_dispatch.c
     unit/test_error_response.c
     unit/test_fd.c
+    unit/test_fdpass.c
     unit/test_fs.c
     unit/test_http.c
     unit/test_http1.c

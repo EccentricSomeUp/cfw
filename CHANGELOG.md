@@ -12,6 +12,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- File-descriptor passing transport (ADR 0107): new
+  `cfw/fdpass.h` provides `cfw_fd_pass_send`/`cfw_fd_pass_recv`,
+  SCM_RIGHTS descriptor passing over connected sockets (POSIX;
+  `CFW_ERROR_UNAVAILABLE` on Windows). This is the groundwork for
+  multi-worker listener handoff and idle-connection migration.
+  Messages are framed as one payload byte plus one descriptor;
+  descriptor-less messages report the new appended
+  `CFW_ERROR_PROTOCOL` status.
 - Deterministic chaos/fault-injection integration suite (ADR 0106):
   ten loopback scenarios against a real `cfw_server_t` — RST
   mid-request, byte-at-a-time head dribble, half-close, pipelined

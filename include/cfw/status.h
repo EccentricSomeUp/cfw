@@ -28,7 +28,9 @@ typedef enum cfw_status {
     CFW_ERROR_OVERFLOW,
     CFW_ERROR_WOULDBLOCK,
     /* Appended for ADR 0103; earlier values never change meaning. */
-    CFW_ERROR_NOT_FOUND
+    CFW_ERROR_NOT_FOUND,
+    /* Appended for ADR 0107; earlier values never change meaning. */
+    CFW_ERROR_PROTOCOL
 } cfw_status_t;
 
 CFW_API const char *cfw_status_string(cfw_status_t status);

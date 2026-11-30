@@ -82,6 +82,7 @@ set(CFW_SOURCES
     src/cfw/csrf.c
     src/cfw/crypto.c
     src/cfw/fd.c
+    src/cfw/fdpass.c
     src/cfw/dispatch.c
     src/cfw/error_response.c
     src/cfw/fs.c

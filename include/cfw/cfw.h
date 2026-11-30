@@ -11,6 +11,7 @@
 #include <cfw/csrf.h>
 #include <cfw/crypto.h>
 #include <cfw/fd.h>
+#include <cfw/fdpass.h>
 #include <cfw/fs.h>
 #include <cfw/http.h>
 #include <cfw/http_async.h>

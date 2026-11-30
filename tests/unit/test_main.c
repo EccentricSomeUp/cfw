@@ -16,6 +16,7 @@ extern const cfw_test_case cfw_test_csrf_cases[];
 extern const cfw_test_case cfw_test_dispatch_cases[];
 extern const cfw_test_case cfw_test_error_response_cases[];
 extern const cfw_test_case cfw_test_fd_cases[];
+extern const cfw_test_case cfw_test_fdpass_cases[];
 extern const cfw_test_case cfw_test_fs_cases[];
 extern const cfw_test_case cfw_test_http_async_cases[];
 extern const cfw_test_case cfw_test_http_cases[];
@@ -74,6 +75,7 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"dispatch", cfw_test_dispatch_cases},
     {"error_response", cfw_test_error_response_cases},
     {"fd", cfw_test_fd_cases},
+    {"fdpass", cfw_test_fdpass_cases},
     {"fs", cfw_test_fs_cases},
     {"http", cfw_test_http_cases},
     {"http1", cfw_test_http1_cases},

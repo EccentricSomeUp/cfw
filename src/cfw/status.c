@@ -25,6 +25,8 @@ const char *cfw_status_string(cfw_status_t status)
         return "wouldblock";
     case CFW_ERROR_NOT_FOUND:
         return "not_found";
+    case CFW_ERROR_PROTOCOL:
+        return "protocol";
     default:
         return "unknown";
     }
