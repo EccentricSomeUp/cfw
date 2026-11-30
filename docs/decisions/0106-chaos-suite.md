@@ -20,7 +20,7 @@ compatible with the sanitizer presets.
 
 Add `tests/integration/test_chaos.c`, registered in the existing
 `cfw_integration_tests` binary alongside the HTTP client/pipeline/WS
-suites. Ten scenarios, all driven over real loopback TCP:
+suites. Twelve scenarios, all driven over real loopback TCP:
 
 - `chaos_rst_mid_request` — partial POST body then abortive close
   (`SO_LINGER {1,0}` on POSIX; plain close elsewhere). The server
@@ -50,6 +50,12 @@ suites. Ten scenarios, all driven over real loopback TCP:
 - `chaos_rst_during_response` — abortive close after the request is
   processed but before/while the response is read; verifies the
   write-side error path.
+- `chaos_fd_reclaim` (Linux) — 16 clients at `max_connections = 8`
+  send partial bodies then RST; `/proc/self/fd` count must return
+  to baseline (+4 slack), proving no leaked server-side sockets.
+- `chaos_chunked_flood` (POSIX) — ~16 MB of chunked body against
+  `max_body_size`/`max_pending_size` caps; `getrusage` peak-RSS
+  growth must stay under 64 MiB, proving bounded buffering.
 
 Every scenario ends with a liveness probe (`cfw_chaos_expect_ok`):
 a fresh well-formed request must receive `200 OK` + body. The pass

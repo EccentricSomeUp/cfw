@@ -17,7 +17,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   mid-request, byte-at-a-time head dribble, half-close, pipelined
   requests then abort, oversized heads, non-HTTP garbage,
   connection-ceiling pressure, chunked body dribble, slowloris past
-  the request deadline, and RST during response — each verified by
+  the request deadline, RST during response, fd-count reclaim after
+  an RST storm, and bounded-RSS chunked flood — each verified by
   a liveness probe.
   Event-loop stepping is scheduler-driven, so the suite is
   deterministic under sanitizer builds.

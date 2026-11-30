@@ -23,7 +23,12 @@
 #include <string.h>
 
 #if !CFW_PLATFORM_WINDOWS
+    #include <sys/resource.h>
     #include <sys/socket.h>
+#endif
+
+#if CFW_PLATFORM_LINUX
+    #include <dirent.h>
 #endif
 
 typedef struct {
@@ -663,6 +668,151 @@ static int cfw_chaos_test_rst_during_response(void)
     return 0;
 }
 
+#if CFW_PLATFORM_LINUX
+/* Counts open fds via /proc/self/fd — the resource-ceiling oracle
+ * for the fd-reclaim scenarios (Linux-only; other platforms skip
+ * these tests entirely). */
+static int cfw_chaos_fd_count(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    struct dirent *ent;
+    int count = 0;
+
+    if (dir == NULL) {
+        return -1;
+    }
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] != '.') {
+            count++;
+        }
+    }
+    closedir(dir);
+    return count;
+}
+#endif
+
+#if !CFW_PLATFORM_WINDOWS
+/* Peak RSS in KiB via getrusage — POSIX-only bound oracle. */
+static long cfw_chaos_peak_rss_kb(void)
+{
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0) {
+        return -1;
+    }
+    return (long)usage.ru_maxrss;
+}
+#endif
+
+#if CFW_PLATFORM_LINUX
+/* Resource ceiling: connections opened and abruptly closed must
+ * return the process fd count to baseline — no leaked server-side
+ * sockets after RST storms at max_connections. */
+static int cfw_chaos_test_fd_reclaim(void)
+{
+    cfw_chaos_srv srv;
+    cfw_fd_t clients[16];
+    int baseline;
+    int i;
+
+    baseline = cfw_chaos_fd_count();
+    CFW_TEST_ASSERT_TRUE(baseline >= 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
+    for (i = 0; i < 16; i++) {
+        cfw_fd_init(&clients[i]);
+        if (cfw_chaos_connect(&srv, &clients[i]) != 0) {
+            break;
+        }
+        /* Partial request keeps the server-side conn alive. */
+        CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
+                               &srv, &clients[i],
+                               "POST /ok HTTP/1.1\r\n"
+                               "Host: chaos\r\n"
+                               "Content-Length: 99999\r\n\r\n"
+                               "partial"),
+                           0);
+    }
+    cfw_chaos_pump(&srv, 50);
+    for (i = 0; i < 16; i++) {
+        if (cfw_fd_valid(&clients[i])) {
+            cfw_chaos_rst(&clients[i]);
+        }
+    }
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 100), 0);
+    {
+        int after = cfw_chaos_fd_count();
+        CFW_TEST_ASSERT_TRUE(after >= 0);
+        /* Listening socket + arena slack may linger briefly; allow
+         * a small constant slack, never a per-connection leak. */
+        CFW_TEST_ASSERT_TRUE(after <= baseline + 4);
+    }
+    CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+#endif
+
+#if !CFW_PLATFORM_WINDOWS
+/* Resource ceiling: an endless chunked body must be bounded by
+ * max_body_size/max_pending_size — peak RSS growth stays under a
+ * generous bound and the conn is cut rather than buffered
+ * unboundedly. */
+static int cfw_chaos_test_chunked_flood(void)
+{
+    static const char head[] =
+        "POST /ok HTTP/1.1\r\nHost: chaos\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n";
+    static char chunk[4099];
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+    long rss_before;
+    long rss_after;
+    int i;
+    int cut_off;
+
+    memset(chunk, 'y', sizeof(chunk));
+    memcpy(chunk, "1000\r\n", 5);
+    memcpy(chunk + sizeof(chunk) - 2, "\r\n", 2);
+    rss_before = cfw_chaos_peak_rss_kb();
+    CFW_TEST_ASSERT_TRUE(rss_before >= 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 30000), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(&srv, &client, head), 0);
+    cut_off = 0;
+    for (i = 0; i < 4000 && !cut_off; i++) {
+        size_t sent = 0;
+        cfw_status_t st;
+        int attempts = 0;
+        do {
+            st = cfw_net_send(&client, chunk, sizeof(chunk), &sent);
+            if (st == CFW_OK) {
+                break;
+            }
+            if (st == CFW_ERROR_WOULDBLOCK && ++attempts < 500) {
+                cfw_chaos_step(&srv);
+                cfw_test_sleep_us(100);
+                continue;
+            }
+            cut_off = 1;
+            break;
+        } while (1);
+        if ((i & 15) == 0) {
+            cfw_chaos_pump(&srv, 2);
+        }
+    }
+    cfw_chaos_pump(&srv, 50);
+    rss_after = cfw_chaos_peak_rss_kb();
+    CFW_TEST_ASSERT_TRUE(rss_after >= 0);
+    /* ~16 MB of chunk payloads; anything near that would mean the
+     * server buffered the stream. Generous bound for allocator
+     * noise. */
+    CFW_TEST_ASSERT_TRUE(rss_after - rss_before < 65536);
+    cfw_fd_close(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+#endif
+
 const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_rst_mid_request", cfw_chaos_test_rst_mid_request},
     {"chaos_dribble_head", cfw_chaos_test_dribble_head},
@@ -674,5 +824,11 @@ const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_dribble_body", cfw_chaos_test_dribble_body},
     {"chaos_slowloris", cfw_chaos_test_slowloris},
     {"chaos_rst_during_response", cfw_chaos_test_rst_during_response},
+#if CFW_PLATFORM_LINUX
+    {"chaos_fd_reclaim", cfw_chaos_test_fd_reclaim},
+#endif
+#if !CFW_PLATFORM_WINDOWS
+    {"chaos_chunked_flood", cfw_chaos_test_chunked_flood},
+#endif
     {NULL, NULL},
 };

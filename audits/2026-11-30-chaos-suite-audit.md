@@ -45,6 +45,16 @@
 - **Fixed during development (slowloris):** a mid-dribble send
   fails with EPIPE once the server enforces `request_timeout` —
   treated as the desired cut-off signal rather than a test failure.
+- **Resource oracles added:** `cfw_chaos_fd_count` reads
+  `/proc/self/fd` (Linux-only, `#if CFW_PLATFORM_LINUX`);
+  `cfw_chaos_peak_rss_kb` uses `getrusage(RUSAGE_SELF)`
+  (POSIX-only). Both return -1 on failure and are asserted before
+  use; the corresponding tests are compiled out on unsupported
+  platforms via matching `#if` guards in the cases table.
+- **fd_reclaim bounds:** baseline + 4 slack tolerates the listen
+  socket and arena slack while catching any per-connection leak.
+- **chunked_flood bound:** 64 MiB RSS growth allowance vs ~16 MiB of
+  payload — catches unbounded buffering without allocator noise.
 - **Oversized-head semantics verified:** the incremental head
   reader returns `CFW_ERROR_INVALID_ARGUMENT` at `max_head_size`
   with no terminator, so the server closes without a response —

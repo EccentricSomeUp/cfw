@@ -56,10 +56,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   each with a liveness probe. Remaining: drop packets (needs a
   fault-injecting transport or netem), EAGAIN storms, and TLS-leg
   variants.
-- **Resource-ceiling assertions as tests.** N concurrent connections,
-  oversized heads, infinite chunked streams: assert peak RSS and fd count
-  stay under documented bounds. The caps already exist; make the *bounds
-  themselves* regression-tested so a refactor cannot silently raise them.
+- **Resource-ceiling assertions as tests.** *Landed (ADR 0106):*
+  `chaos_fd_reclaim` asserts the fd count returns to baseline after
+  an RST storm at `max_connections`; `chaos_chunked_flood` asserts
+  peak-RSS growth stays bounded under a ~16 MB chunked flood. Both
+  are platform-guarded (Linux `/proc`, POSIX `getrusage`). Remaining:
+  documented-bound regression tests for the head/body/pending caps
+  themselves.
 - **TLS battery.** Expired/wrong-SNI/mismatched certs, TLS version matrix,
   session-resumption races, handshake floods, certificate rotation
   mid-connection, `openssl s_client` / `testssl.sh` interop in a TLS CI job.
