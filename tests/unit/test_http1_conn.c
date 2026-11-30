@@ -7,6 +7,7 @@
 #include "test_harness.h"
 #include "test_loopback.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Creates a connected loopback TCP pair; *server_out receives the accepted
@@ -390,6 +391,142 @@ static int test_http1_conn_wouldblock_storm(void)
     return 0;
 }
 
+/* API-misuse guards: NULL/invalid arguments must be rejected before
+ * any dereference. A `||` -> `&&` mutation in the guard clause would
+ * turn these into NULL dereferences. */
+static int test_http1_conn_queue_arg_validation(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    static const char blob[] = "x";
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(NULL, blob, 1),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, NULL, 4),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    /* Zero-size queues are legal no-ops even with NULL data. */
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, NULL, 0), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, blob, 0), CFW_OK);
+
+    cfw_http1_conn_free(&conn);
+    cfw_fd_close(&client_fd);
+    return 0;
+}
+
+/* Transport EOF semantics: an orderly peer close surfaces through
+ * transport->read as CFW_OK + done == 0 and must mark input_closed
+ * (subsequent reads yield WOULDBLOCK), not a fatal IO error. A
+ * `got == 0` -> `got != 0` mutation routes EOF into the
+ * "unreachable" fatal branch. */
+static int test_http1_conn_transport_eof(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    cfw_http1_transport_t transport;
+    cfw_test_storm_t storm;
+    cfw_http1_event_t event;
+    static const char response[] =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    int i;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+
+    memset(&storm, 0, sizeof(storm));
+    memset(&transport, 0, sizeof(transport));
+    transport.user = &storm;
+    transport.read = cfw_test_storm_read;
+    transport.write = cfw_test_storm_write;
+    transport.close = cfw_test_storm_close;
+    options.transport = &transport;
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+    storm.fd = &conn.fd;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_client_send(
+                           &client_fd, "GET / HTTP/1.1\r\n\r\n"),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_test_conn_next_event(&conn, &event), CFW_OK);
+    CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_HEAD);
+    CFW_TEST_ASSERT_EQ(cfw_test_conn_next_event(&conn, &event), CFW_OK);
+    CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_MESSAGE_DONE);
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, response,
+                                             sizeof(response) - 1),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_flush(&conn), CFW_OK);
+
+    /* Drain the response before closing: closing with unread data
+     * would RST the connection instead of delivering a clean FIN. */
+    {
+        char buffer[256];
+        intptr_t n = cfw_test_client_recv(&client_fd, buffer,
+                                          sizeof(buffer));
+        CFW_TEST_ASSERT_TRUE(n > 0);
+    }
+
+    /* Orderly peer close: the transport read reports CFW_OK + 0 once
+     * the FIN lands. Poll briefly — every call must stay WOULDBLOCK;
+     * the EOF mutant surfaces CFW_ERROR_IO as soon as FIN arrives. */
+    cfw_fd_close(&client_fd);
+    for (i = 0; i < 200; i++) {
+        CFW_TEST_ASSERT_EQ(cfw_http1_conn_next_event(&conn, &event),
+                           CFW_ERROR_WOULDBLOCK);
+        cfw_test_sleep_us(1000);
+    }
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_pending_out(&conn), 0);
+
+    cfw_http1_conn_free(&conn);
+    return 0;
+}
+
+/* Raw-socket send backpressure: when the peer stops reading and the
+ * kernel buffers fill, flush must report CFW_ERROR_WOULDBLOCK (retry
+ * later), not the fatal CFW_ERROR_IO. A `==` -> `!=` mutation on the
+ * WOULDBLOCK check turns transient backpressure into a dropped
+ * connection. The oversized queue guarantees the buffers fill on any
+ * platform. */
+static int test_http1_conn_flush_wouldblock_raw(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    unsigned char *blob;
+    size_t blob_size = 32u * 1024u * 1024u;
+    cfw_status_t st;
+
+    blob = malloc(blob_size);
+    CFW_TEST_ASSERT_TRUE(blob != NULL);
+    memset(blob, 'x', blob_size);
+
+    options.max_out_size = 64u * 1024u * 1024u;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+
+    /* The client never reads, so the 32 MiB queue cannot drain. */
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, blob, blob_size),
+                       CFW_OK);
+    st = cfw_http1_conn_flush(&conn);
+    CFW_TEST_ASSERT_EQ(st, CFW_ERROR_WOULDBLOCK);
+    CFW_TEST_ASSERT_TRUE(cfw_http1_conn_pending_out(&conn) > 0);
+
+    free(blob);
+    cfw_http1_conn_free(&conn);
+    cfw_fd_close(&client_fd);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http1_conn_cases[] = {
     {"http1_conn_request_response", test_http1_conn_request_response},
     {"http1_conn_close_after_response", test_http1_conn_close_after_response},
@@ -397,5 +534,10 @@ const cfw_test_case cfw_test_http1_conn_cases[] = {
     {"http1_conn_queue_limits", test_http1_conn_queue_limits},
     {"http1_conn_init_validation", test_http1_conn_init_validation},
     {"http1_conn_wouldblock_storm", test_http1_conn_wouldblock_storm},
+    {"http1_conn_queue_arg_validation",
+     test_http1_conn_queue_arg_validation},
+    {"http1_conn_transport_eof", test_http1_conn_transport_eof},
+    {"http1_conn_flush_wouldblock_raw",
+     test_http1_conn_flush_wouldblock_raw},
     {NULL, NULL},
 };
