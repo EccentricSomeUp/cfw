@@ -4,6 +4,8 @@
 
 #include <cfw/http2_app.h>
 
+#include <cfw/error_response.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +49,7 @@ typedef struct cfw_h2as_stream {
     char request_id[CFW_REQUEST_ID_MAX + 1];
     char cl_buf[24];   /* synthesized Content-Length value */
     char date_buf[30]; /* synthesized Date value */
+    cfw_timepoint_t start; /* first-HEADERS receipt time */
     cfw_strview_t route_pattern;
     uint64_t request_bytes;
     uint64_t response_bytes;
@@ -150,6 +153,7 @@ static void cfw_h2as_finish(cfw_http2_app_t *app, cfw_h2as_stream_t *s)
         r.completed = s->resp_done;
         r.request_bytes = s->request_bytes;
         r.response_bytes = s->response_bytes;
+        r.start = s->start;
         app->opts.done(app->opts.done_user, &r);
     }
 
@@ -609,6 +613,7 @@ static void cfw_h2as_on_headers(cfw_http2_app_t *app,
         return;
     }
     s->head_built = 1;
+    (void)cfw_time_now(&s->start);
 }
 
 static void cfw_h2as_on_data(cfw_http2_app_t *app, cfw_h2as_stream_t *s,

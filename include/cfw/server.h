@@ -7,6 +7,8 @@
 #include <cfw/dispatch.h>
 #include <cfw/fd.h>
 #include <cfw/http1_conn.h>
+#include <cfw/http2_app.h>
+#include <cfw/http2_conn.h>
 #include <cfw/log.h>
 #include <cfw/status.h>
 #include <cfw/time.h>
@@ -203,6 +205,11 @@ typedef struct cfw_request_record {
      * valid only during the callback. Appended per the
      * struct-extension convention. */
     cfw_strview_t route_pattern;
+    /* Wire protocol that carried the request: "http/1.1" for the
+     * HTTP/1.x connection path, "h2" for HTTP/2 (ADR 0089 Phase D).
+     * Points to a static string — always valid. Appended per the
+     * struct-extension convention. */
+    cfw_strview_t protocol;
 } cfw_request_record_t;
 
 typedef void (*cfw_request_done_fn)(const cfw_request_record_t *record,
@@ -288,6 +295,32 @@ typedef struct cfw_server_options {
      * CFW_ERROR_INVALID_ARGUMENT when tls_detect is set without
      * tls_ctx. */
     int tls_detect;
+    /* HTTP/2 server support (ADR 0089 Phase D); zero disables and
+     * preserves pure HTTP/1.x behavior. When nonzero, each accepted
+     * connection negotiates its protocol once: TLS connections use
+     * the ALPN result ("h2" selects HTTP/2, anything else HTTP/1.x —
+     * configure "h2" in cfw_tls_ctx_options_t.alpn_protos to enable
+     * it), and cleartext connections are sniffed for the HTTP/2
+     * client preface (prior-knowledge h2c only; the HTTP/1.1
+     * Upgrade mechanism is not supported). HTTP/2 requests run the
+     * same dispatch pipeline via cfw_http2_app; per-request audit
+     * records report protocol "h2". The upload_* hooks,
+     * upgrade hook, and expect/continue handling remain
+     * HTTP/1.x-only. */
+    int http2;
+    /* HTTP/2 connection limits (ADR 0089); consulted only when
+     * http2 is nonzero. transport is managed by the server (TLS
+     * sessions are attached automatically) — leave it NULL.
+     * max_out_size 0 selects options.max_out_size; other zero
+     * fields select the cfw_http2_conn defaults. */
+    cfw_http2_conn_options_t http2_conn;
+    /* HTTP/2 dispatch-adapter limits; consulted only when http2 is
+     * nonzero. dispatch, done, done_user, remote_addr, and tls_conn
+     * are managed by the server (dispatch comes from
+     * options.dispatch; audit uses options.request_done) — set only
+     * the capacity fields: max_headers, max_response_headers,
+     * max_params, max_body_size, max_response_stage. */
+    cfw_http2_app_options_t http2_app;
 } cfw_server_options_t;
 
 typedef struct cfw_server {

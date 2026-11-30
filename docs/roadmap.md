@@ -211,11 +211,13 @@ Candidates, each gated on its own ADR and audit pass:
   the dispatch error handler, `cfw_content_type_essence` shared with
   `CFW_VALIDATE_CONTENT_TYPE`)
 - HTTP/2 server support (h2c and TLS ALPN) as an opt-in module —
-  scoped by ADR 0089: phased delivery (HPACK/frame codec →
-  connection state machine → dispatch adapter sharing the existing
-  pipeline → server wiring), h2c prior-knowledge + ALPN "h2",
-  mandatory flood/bomb/rapid-reset defenses. Implementation of
-  Phase A (codec) is the next increment.
+  met (ADR 0089, all phases landed): HPACK + frame codec, connection
+  state machine with flow control, `cfw_http2_app` dispatch adapter
+  sharing the existing pipeline, and `cfw_server_options_t.http2`
+  server wiring (ALPN "h2" for TLS, prior-knowledge preface sniff
+  for cleartext). Remaining deferred items each need their own ADR:
+  h2c Upgrade mechanism, server push, priority, trailer semantics,
+  h2 client, TLS-without-ALPN prior knowledge.
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a

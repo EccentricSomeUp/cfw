@@ -163,6 +163,21 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `done`/`stream_begin`/`stream_end` callbacks expose lifecycle
   events plus an audit-shaped result record (status, bytes, method,
   target, route pattern, request id).
+- `cfw/server.h` HTTP/2 server support (ADR 0089 Phase D) —
+  `cfw_server_options_t.http2` enables per-connection protocol
+  negotiation: TLS connections select HTTP/2 when ALPN negotiates
+  "h2" (configure `alpn_protos` on the TLS context), and cleartext
+  connections are sniffed for the RFC 9113 client preface
+  (prior-knowledge h2c; the HTTP/1.1 Upgrade mechanism is not
+  supported). h2 requests run the same dispatch pipeline through
+  `cfw_http2_app`; `cfw_http2_conn_options_t http2_conn` and
+  `cfw_http2_app_options_t http2_app` carry the per-connection
+  limits. Per-request audit records gain a `protocol` field
+  ("http/1.1" or "h2"). The upload_*, upgrade, and Expect/100-continue
+  hooks remain HTTP/1.x-only; request timeouts apply per connection
+  for h2 (keep_alive_timeout is the idle deadline).
+- `cfw/h2_app_result_t` gained a trailing `start` timepoint so the
+  server audit hook can report per-stream request duration.
 - `cfw/http2_frame.h`: HTTP/2 frame codec (ADR 0089 Phase A) —
   `cfw_h2_frame_parse_header`/`_encode_header` round-trip the 9-octet
   frame header (24-bit length, type, flags, 31-bit stream id with

@@ -3,10 +3,17 @@
 #ifndef CFW_HTTP2_APP_H
 #define CFW_HTTP2_APP_H
 
-#include <cfw/cfw.h>
 #include <cfw/dispatch.h>
+#include <cfw/fd.h>
+#include <cfw/http.h>
 #include <cfw/http2_conn.h>
 #include <cfw/status.h>
+#include <cfw/strview.h>
+#include <cfw/time.h>
+#include <cfw/tls.h>
+
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +77,11 @@ typedef struct cfw_h2_app_result {
      * queued (header blocks excluded). */
     uint64_t request_bytes;
     uint64_t response_bytes;
+    /* Monotonic timepoint captured when the stream's first HEADERS
+     * block arrived; diff against cfw_time_now for request duration.
+     * Zero when the clock was unavailable. Appended per the
+     * struct-extension convention (docs/api-stability.md). */
+    cfw_timepoint_t start;
 } cfw_h2_app_result_t;
 
 typedef void (*cfw_http2_app_done_fn)(void *user,

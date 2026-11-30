@@ -182,7 +182,8 @@ static int cfw_test_server_setup_ex(cfw_test_server *ts,
                                     cfw_upload_write_fn upload_write,
                                     cfw_upload_end_fn upload_end,
                                     void *upload_user,
-                                    cfw_logger_t *logger)
+                                    cfw_logger_t *logger,
+                                    int http2)
 {
     cfw_server_options_t options;
     cfw_dispatch_options_t doptions;
@@ -229,6 +230,7 @@ static int cfw_test_server_setup_ex(cfw_test_server *ts,
     options.upload_end = upload_end;
     options.upload_user = upload_user;
     options.logger = logger;
+    options.http2 = http2;
     CFW_TEST_ASSERT_EQ(cfw_server_init(&ts->server, &options), CFW_OK);
     CFW_TEST_ASSERT_TRUE(cfw_server_port(&ts->server) != 0);
     return 0;
@@ -243,7 +245,7 @@ static int cfw_test_server_setup_host(cfw_test_server *ts,
     return cfw_test_server_setup_ex(ts, keep_alive, request_timeout,
                                     (cfw_duration_t){0},
                                     max_connections, host, NULL, NULL,
-                                    NULL, NULL, NULL);
+                                    NULL, NULL, NULL, 0);
 }
 
 static int cfw_test_server_setup(cfw_test_server *ts,
@@ -253,6 +255,17 @@ static int cfw_test_server_setup(cfw_test_server *ts,
 {
     return cfw_test_server_setup_host(ts, keep_alive, request_timeout,
                                       max_connections, "127.0.0.1");
+}
+
+static int cfw_test_server_setup_h2(cfw_test_server *ts,
+                                    cfw_duration_t keep_alive,
+                                    cfw_duration_t request_timeout,
+                                    size_t max_connections)
+{
+    return cfw_test_server_setup_ex(ts, keep_alive, request_timeout,
+                                    (cfw_duration_t){0},
+                                    max_connections, "127.0.0.1", NULL,
+                                    NULL, NULL, NULL, NULL, 1);
 }
 
 static void cfw_test_server_teardown(cfw_test_server *ts)
@@ -1974,7 +1987,7 @@ static int test_server_error_logging(void)
                            &ts, (cfw_duration_t){0},
                            (cfw_duration_t){0}, (cfw_duration_t){0}, 8,
                            "127.0.0.1", NULL,
-                           NULL, NULL, NULL, &logger),
+                           NULL, NULL, NULL, &logger, 0),
                        0);
     cfw_fd_init(&client);
     CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
@@ -2092,7 +2105,7 @@ static int cfw_test_setup_upload_to(cfw_test_server *ts,
                            (cfw_duration_t){0},
                            8, "127.0.0.1", cfw_test_upload_begin,
                            cfw_test_upload_write, cfw_test_upload_end, st,
-                           NULL),
+                           NULL, 0),
                        0);
     cfw_strview_from_cstr(&pattern, "/up");
     CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts->dispatch,
@@ -2401,7 +2414,7 @@ static int test_server_run_and_drain(void)
     CFW_TEST_ASSERT_EQ(cfw_test_server_setup_ex(
                            &ts, (cfw_duration_t){0}, (cfw_duration_t){0},
                            drain, 8, "127.0.0.1", NULL, NULL, NULL, NULL,
-                           NULL),
+                           NULL, 0),
                        0);
     cfw_fd_init(&client);
     CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
@@ -2863,6 +2876,8 @@ typedef struct {
     int64_t last_duration_nanos;
     char last_route_pattern[96];
     size_t last_route_pattern_len;
+    char last_protocol[16];
+    size_t last_protocol_len;
 } cfw_test_audit;
 
 typedef struct {
@@ -2897,6 +2912,15 @@ static void cfw_test_audit_done(const cfw_request_record_t *record,
     }
     a->last_remote_ok =
         record->remote_addr != NULL && record->remote_addr->size != 0;
+    a->last_protocol_len = 0;
+    if (record->protocol.size > 0 &&
+        record->protocol.size < sizeof(a->last_protocol) &&
+        record->protocol.data != NULL) {
+        memcpy(a->last_protocol, record->protocol.data,
+               record->protocol.size);
+        a->last_protocol[record->protocol.size] = '\0';
+        a->last_protocol_len = record->protocol.size;
+    }
     a->last_route_pattern_len = 0;
     if (record->route_pattern.size > 0 &&
         record->route_pattern.size < sizeof(a->last_route_pattern) &&
@@ -2910,9 +2934,10 @@ static void cfw_test_audit_done(const cfw_request_record_t *record,
                                 &a->last_duration_nanos);
 }
 
-static int cfw_test_audit_setup(cfw_test_audit_server *ts,
-                                cfw_upgrade_fn upgrade,
-                                cfw_duration_t request_timeout)
+static int cfw_test_audit_setup_ex(cfw_test_audit_server *ts,
+                                   cfw_upgrade_fn upgrade,
+                                   cfw_duration_t request_timeout,
+                                   int http2)
 {
     cfw_server_options_t options;
     cfw_dispatch_options_t doptions;
@@ -2984,9 +3009,17 @@ static int cfw_test_audit_setup(cfw_test_audit_server *ts,
     options.upgrade = upgrade;
     options.request_done = cfw_test_audit_done;
     options.request_done_user = ts;
+    options.http2 = http2;
     CFW_TEST_ASSERT_EQ(cfw_server_init(&ts->server, &options), CFW_OK);
     CFW_TEST_ASSERT_TRUE(cfw_server_port(&ts->server) != 0);
     return 0;
+}
+
+static int cfw_test_audit_setup(cfw_test_audit_server *ts,
+                                cfw_upgrade_fn upgrade,
+                                cfw_duration_t request_timeout)
+{
+    return cfw_test_audit_setup_ex(ts, upgrade, request_timeout, 0);
 }
 
 static void cfw_test_audit_teardown(cfw_test_audit_server *ts)
@@ -4539,6 +4572,357 @@ static int test_server_tls_detect_mixed(void)
 
 #endif /* CFW_HAVE_TLS */
 
+
+/* ---------------- HTTP/2 server (ADR 0089 Phase D) ---------------- */
+
+static int cfw_test_h2_send_all(cfw_fd_t *fd, const unsigned char *data,
+                                size_t len)
+{
+    size_t off = 0;
+    int attempts;
+
+    for (attempts = 0; attempts < 400 && off < len; attempts++) {
+        size_t chunk = 0;
+        cfw_status_t st =
+            cfw_net_send(fd, data + off, len - off, &chunk);
+        if (st == CFW_OK) {
+            off += chunk;
+            continue;
+        }
+        if (st != CFW_ERROR_WOULDBLOCK) {
+            return 1;
+        }
+        cfw_test_sleep_us(1000);
+    }
+    return off == len ? 0 : 1;
+}
+
+static size_t cfw_test_h2_frame(unsigned char *out, uint8_t type,
+                                uint8_t flags, uint32_t stream_id,
+                                const unsigned char *payload, size_t len)
+{
+    out[0] = (unsigned char)(len >> 16);
+    out[1] = (unsigned char)(len >> 8);
+    out[2] = (unsigned char)len;
+    out[3] = type;
+    out[4] = flags;
+    out[5] = (unsigned char)(stream_id >> 24);
+    out[6] = (unsigned char)(stream_id >> 16);
+    out[7] = (unsigned char)(stream_id >> 8);
+    out[8] = (unsigned char)stream_id;
+    if (len != 0) {
+        memcpy(out + 9, payload, len);
+    }
+    return 9 + len;
+}
+
+static cfw_strview_t cfw_test_h2_sv(const char *s)
+{
+    cfw_strview_t v;
+    cfw_strview_from_cstr(&v, s);
+    return v;
+}
+
+/* HPACK-encodes a request header block from parallel C strings. */
+static cfw_status_t cfw_test_h2_block(const char *const *names,
+                                      const char *const *values,
+                                      size_t count, unsigned char *out,
+                                      size_t cap, size_t *out_len)
+{
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_encoder_options_t opts;
+    size_t pos = 0;
+    size_t i;
+    cfw_status_t st;
+
+    memset(&opts, 0, sizeof(opts));
+    st = cfw_hpack_encoder_create(&enc, &opts);
+    if (st != CFW_OK) {
+        return st;
+    }
+    for (i = 0; i < count; i++) {
+        size_t w = 0;
+        cfw_strview_t n = cfw_test_h2_sv(names[i]);
+        cfw_strview_t v = cfw_test_h2_sv(values[i]);
+        st = cfw_hpack_encode_header(enc, n, v, out + pos, cap - pos, &w);
+        if (st != CFW_OK) {
+            cfw_hpack_encoder_destroy(enc);
+            return st;
+        }
+        pos += w;
+    }
+    cfw_hpack_encoder_destroy(enc);
+    *out_len = pos;
+    return CFW_OK;
+}
+
+/* Sends the client connection preface + an empty SETTINGS frame. */
+static int cfw_test_h2_open(cfw_fd_t *client)
+{
+    static const unsigned char preface[24] =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    unsigned char buf[64];
+    size_t n = 24;
+
+    memcpy(buf, preface, 24);
+    n += cfw_test_h2_frame(buf + n, CFW_H2_FRAME_SETTINGS, 0, 0, NULL, 0);
+    return cfw_test_h2_send_all(client, buf, n);
+}
+
+/* Sends one request HEADERS frame (END_HEADERS always; END_STREAM
+ * when end_stream). */
+static int cfw_test_h2_send_headers(cfw_fd_t *client,
+                                    const char *const *names,
+                                    const char *const *values,
+                                    size_t count, uint32_t sid,
+                                    int end_stream)
+{
+    unsigned char blk[8192];
+    unsigned char wire[8300];
+    size_t blen = 0, n;
+    uint8_t flags = CFW_H2_FLAG_END_HEADERS;
+    cfw_status_t st;
+
+    st = cfw_test_h2_block(names, values, count, blk, sizeof(blk),
+                           &blen);
+    CFW_TEST_ASSERT_EQ(st, CFW_OK);
+    if (end_stream) {
+        flags |= CFW_H2_FLAG_END_STREAM;
+    }
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS, flags, sid, blk,
+                          blen);
+    return cfw_test_h2_send_all(client, wire, n);
+}
+
+/* Steps the server and accumulates client bytes until `want` bytes
+ * arrive or the attempt budget expires. Returns total bytes. */
+static size_t cfw_test_h2_await(cfw_server_t *server, cfw_fd_t *client,
+                                unsigned char *buf, size_t cap,
+                                size_t want)
+{
+    size_t total = 0;
+    int attempts;
+
+    for (attempts = 0; attempts < 400 && total < want; attempts++) {
+        cfw_timepoint_t deadline;
+        cfw_duration_t slice;
+        cfw_duration_from_millis(20, &slice);
+        cfw_deadline_from_now(&deadline, slice);
+        if (cfw_server_step(server, &deadline) != CFW_OK) {
+            break;
+        }
+        {
+            size_t got = 0;
+            cfw_status_t st = cfw_net_recv(
+                client, buf + total, cap - total > 4096 ? 4096 : cap - total,
+                &got);
+            if (st == CFW_OK) {
+                total += got;
+            }
+        }
+    }
+    return total;
+}
+
+/* Collected view of one stream's response frames. */
+typedef struct {
+    int saw_headers;
+    unsigned char hdr[8192];
+    size_t hdr_len;
+    int saw_data_end;
+    unsigned char data[8192];
+    size_t data_len;
+} cfw_test_h2_resp;
+
+static void cfw_test_h2_collect(const unsigned char *buf, size_t total,
+                                uint32_t sid, cfw_test_h2_resp *r)
+{
+    size_t off = 0;
+
+    memset(r, 0, sizeof(*r));
+    while (off + 9 <= total) {
+        size_t len = ((size_t)buf[off] << 16) | ((size_t)buf[off + 1] << 8) |
+                     buf[off + 2];
+        uint8_t type = buf[off + 3];
+        uint8_t flags = buf[off + 4];
+        uint32_t fsid = ((uint32_t)buf[off + 5] << 24) |
+                        ((uint32_t)buf[off + 6] << 16) |
+                        ((uint32_t)buf[off + 7] << 8) | buf[off + 8];
+        fsid &= 0x7FFFFFFFu;
+        if (off + 9 + len > total) {
+            break;
+        }
+        if (fsid == sid) {
+            if (type == CFW_H2_FRAME_HEADERS ||
+                type == CFW_H2_FRAME_CONTINUATION) {
+                if (type == CFW_H2_FRAME_HEADERS) {
+                    r->saw_headers = 1;
+                }
+                if (r->hdr_len + len <= sizeof(r->hdr)) {
+                    memcpy(r->hdr + r->hdr_len, buf + off + 9, len);
+                    r->hdr_len += len;
+                }
+            } else if (type == CFW_H2_FRAME_DATA) {
+                if ((flags & CFW_H2_FLAG_END_STREAM) != 0) {
+                    r->saw_data_end = 1;
+                }
+                if (r->data_len + len <= sizeof(r->data)) {
+                    memcpy(r->data + r->data_len, buf + off + 9, len);
+                    r->data_len += len;
+                }
+            }
+        }
+        off += 9 + len;
+    }
+}
+
+/* Decodes a response header block and returns nonzero when :status
+ * matches the expected code text. */
+static int cfw_test_h2_status(const unsigned char *block, size_t len,
+                              const char *want)
+{
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    cfw_hpack_header_t hdrs[32];
+    size_t count = 0;
+    size_t i;
+    int found = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    if (cfw_hpack_decoder_create(&dec, &opts) != CFW_OK) {
+        return 0;
+    }
+    if (cfw_hpack_decode(dec, block, len, hdrs, 32, &count) != CFW_OK) {
+        cfw_hpack_decoder_destroy(dec);
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (hdrs[i].name.size == 7 &&
+            memcmp(hdrs[i].name.data, ":status", 7) == 0 &&
+            hdrs[i].value.size == strlen(want) &&
+            memcmp(hdrs[i].value.data, want, strlen(want)) == 0) {
+            found = 1;
+        }
+    }
+    cfw_hpack_decoder_destroy(dec);
+    return found;
+}
+
+static int test_server_http2_request_response(void)
+{
+    cfw_test_server ts;
+    cfw_fd_t client;
+    unsigned char buf[16384];
+    size_t n;
+    cfw_test_h2_resp resp;
+    static const char *names[] = {":method", ":scheme", ":path",
+                                  ":authority"};
+    static const char *values[] = {"GET", "https", "/hello",
+                                   "example.com"};
+
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup_h2(
+                           &ts, (cfw_duration_t){0},
+                           (cfw_duration_t){0}, 8),
+                       0);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_open(&client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_send_headers(&client, names, values, 4,
+                                              1, 1),
+                       0);
+    n = cfw_test_h2_await(&ts.server, &client, buf, sizeof(buf), 64);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    cfw_test_h2_collect(buf, n, 1, &resp);
+    CFW_TEST_ASSERT_TRUE(resp.saw_headers);
+    CFW_TEST_ASSERT_TRUE(cfw_test_h2_status(resp.hdr, resp.hdr_len,
+                                            "200"));
+    CFW_TEST_ASSERT_TRUE(resp.saw_data_end);
+    CFW_TEST_ASSERT_EQ(resp.data_len, 6u);
+    CFW_TEST_ASSERT_EQ(memcmp(resp.data, "srv-ok", 6), 0);
+    cfw_test_server_teardown(&ts);
+    cfw_fd_close(&client);
+    return 0;
+}
+
+static int test_server_http2_post_body(void)
+{
+    cfw_test_audit_server ts;
+    cfw_fd_t client;
+    unsigned char buf[16384];
+    unsigned char wire[256];
+    size_t n, m;
+    cfw_test_h2_resp resp;
+    static const char *names[] = {":method", ":scheme", ":path",
+                                  ":authority"};
+    static const char *values[] = {"POST", "https", "/submit", "x"};
+    const char *payload = "0123456789";
+
+    CFW_TEST_ASSERT_EQ(cfw_test_audit_setup_ex(
+                           &ts, NULL, (cfw_duration_t){0}, 1),
+                       0);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_open(&client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_send_headers(&client, names, values, 4,
+                                              1, 0),
+                       0);
+    m = cfw_test_h2_frame(wire, CFW_H2_FRAME_DATA, CFW_H2_FLAG_END_STREAM,
+                          1, (const unsigned char *)payload,
+                          strlen(payload));
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_send_all(&client, wire, m), 0);
+    n = cfw_test_h2_await(&ts.server, &client, buf, sizeof(buf), 64);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    cfw_test_h2_collect(buf, n, 1, &resp);
+    CFW_TEST_ASSERT_TRUE(resp.saw_data_end);
+    CFW_TEST_ASSERT_EQ(resp.data_len, 6u);
+    /* Audit: one record, h2 protocol, POST, 10 body bytes. */
+    CFW_TEST_ASSERT_EQ(ts.audit.calls, 1);
+    CFW_TEST_ASSERT_EQ(ts.audit.last_status, CFW_HTTP_STATUS_OK);
+    CFW_TEST_ASSERT_EQ(ts.audit.last_method, CFW_HTTP_METHOD_POST);
+    CFW_TEST_ASSERT_EQ(ts.audit.last_request_bytes, 10u);
+    CFW_TEST_ASSERT_EQ(ts.audit.last_protocol_len, 2u);
+    CFW_TEST_ASSERT_EQ(memcmp(ts.audit.last_protocol, "h2", 2), 0);
+    cfw_test_audit_teardown(&ts);
+    cfw_fd_close(&client);
+    return 0;
+}
+
+static int test_server_http2_http1_fallback(void)
+{
+    cfw_test_server ts;
+    cfw_fd_t client;
+    char response[4096];
+    intptr_t n;
+
+    /* http2 enabled, but the client speaks plain HTTP/1.1: the
+     * preface sniff must fall through to the h1 path. */
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup_h2(
+                           &ts, (cfw_duration_t){0},
+                           (cfw_duration_t){0}, 8),
+                       0);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /hello HTTP/1.1\r\n"
+                                     "Host: fb\r\n\r\n"),
+                       0);
+    n = cfw_test_serve_recv(&ts.server, &client, response,
+                            sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "srv-ok"));
+    cfw_test_server_teardown(&ts);
+    cfw_fd_close(&client);
+    return 0;
+}
+
 const cfw_test_case cfw_test_server_cases[] = {
     {"server_upload_content_length", test_server_upload_content_length},
     {"server_upload_chunked", test_server_upload_chunked},
@@ -4593,6 +4977,9 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_ipv6", test_server_ipv6},
     {"server_tls_detect_requires_ctx",
      test_server_tls_detect_requires_ctx},
+    {"server_http2_request_response", test_server_http2_request_response},
+    {"server_http2_post_body", test_server_http2_post_body},
+    {"server_http2_http1_fallback", test_server_http2_http1_fallback},
 #if CFW_HAVE_TLS
     {"server_tls_request_response", test_server_tls_request_response},
     {"server_tls_upgrade_echo", test_server_tls_upgrade_echo},

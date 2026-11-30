@@ -198,6 +198,16 @@ struct cfw_server_conn {
      * copied into the audit record. Empty when no route matched or
      * dispatch was never reached. */
     cfw_strview_t route_pattern;
+    /* HTTP/2 state (ADR 0089 Phase D): h2 is non-NULL once the
+     * protocol decision selects HTTP/2 — the app then owns the fd
+     * (released from conn->http at switch time). proto_unknown is
+     * set at accept while the decision is pending; h2c_sniff marks
+     * the cleartext preface-peek phase. server is a backpointer for
+     * the h2 done callback's audit emission. */
+    cfw_http2_app_t *h2;
+    int proto_unknown;
+    int h2c_sniff;
+    cfw_server_t *server;
     intptr_t handle;
     cfw_server_conn_t *next;
 };
@@ -255,6 +265,11 @@ static void cfw_server_emit_request_done(cfw_server_t *server,
     cfw_strview_init(&record.request_id, conn->request_id,
                      strlen(conn->request_id));
     record.route_pattern = conn->route_pattern;
+    {
+        cfw_strview_t proto;
+        cfw_strview_from_cstr(&proto, "http/1.1");
+        record.protocol = proto;
+    }
     server->options.request_done(&record, server->options.request_done_user);
 }
 
@@ -297,6 +312,15 @@ static void cfw_server_close_conn(cfw_server_t *server,
         (void)cfw_tls_shutdown(conn->tls);
         cfw_tls_conn_destroy(conn->tls);
         conn->tls = NULL;
+    }
+    /* HTTP/2 conns free their per-stream state here; abandoned
+     * streams fire the done callback (completed=0 audit records)
+     * while conn->server and remote_addr are still valid. Runs
+     * after pollset_remove, matching where the h1 fd closes. */
+    if (conn->h2 != NULL) {
+        cfw_http2_app_free(conn->h2);
+        free(conn->h2); /* app_free releases internals only */
+        conn->h2 = NULL;
     }
     cfw_http1_conn_free(&conn->http);
     cfw_buffer_free(&conn->body);
@@ -397,11 +421,232 @@ static cfw_status_t cfw_server_conn_attach_tls(cfw_server_t *server,
     return CFW_OK;
 }
 
+/* --- HTTP/2 protocol selection and service (ADR 0089 Phase D) --- */
+
+/* Per-stream completion hook installed on every h2 app: translates
+ * the adapter's result record into a cfw_request_record_t for the
+ * server's request_done audit hook. Runs synchronously inside the
+ * app's done callback, so all strview fields are still valid. */
+static void cfw_server_h2_done(void *user, const cfw_h2_app_result_t *r)
+{
+    cfw_server_conn_t *conn = user;
+    cfw_server_t *server = conn->server;
+    cfw_request_record_t record;
+    cfw_duration_t duration;
+    cfw_timepoint_t now;
+
+    if (server == NULL || server->options.request_done == NULL) {
+        return;
+    }
+    memset(&record, 0, sizeof(record));
+    record.method = r->method;
+    record.target = r->target;
+    record.version.major = 2;
+    record.version.minor = 0;
+    record.status = r->status;
+    record.request_bytes = r->request_bytes;
+    record.response_bytes = r->response_bytes;
+    record.duration = (cfw_duration_t){0};
+    if (cfw_time_now(&now) == CFW_OK) {
+        (void)cfw_timepoint_diff(&now, &r->start, &duration);
+        record.duration = duration;
+    }
+    record.remote_addr = &conn->remote_addr;
+    record.upgraded = 0;
+    record.request_id = r->request_id;
+    record.route_pattern = r->route_pattern;
+    {
+        cfw_strview_t proto;
+        cfw_strview_from_cstr(&proto, "h2");
+        record.protocol = proto;
+    }
+    server->options.request_done(&record, server->options.request_done_user);
+}
+
+/* Switches an accepted connection to HTTP/2: allocates the app,
+ * moves fd ownership out of the (still empty) http1 connection, and
+ * frees the http1 side. On success conn->h2 owns the descriptor and
+ * conn->proto_unknown/h2c_sniff are cleared. */
+static cfw_status_t cfw_server_conn_start_h2(cfw_server_t *server,
+                                             cfw_server_conn_t *conn)
+{
+    cfw_http2_conn_options_t copts;
+    cfw_http2_app_options_t aopts;
+    cfw_http2_app_options_t *ua = &server->options.http2_app;
+    cfw_fd_t fd;
+    cfw_status_t st;
+
+    memset(&copts, 0, sizeof(copts));
+    copts = server->options.http2_conn;
+    if (copts.max_out_size == 0) {
+        copts.max_out_size = server->options.max_out_size;
+    }
+    /* transport is server-managed: populated by attach_tls. */
+    copts.transport = conn->tls != NULL ? &conn->transport : NULL;
+
+    memset(&aopts, 0, sizeof(aopts));
+    aopts.dispatch = server->options.dispatch;
+    aopts.max_headers = ua->max_headers;
+    aopts.max_response_headers = ua->max_response_headers;
+    aopts.max_params = ua->max_params;
+    aopts.max_body_size = ua->max_body_size;
+    aopts.max_response_stage = ua->max_response_stage;
+    aopts.remote_addr = &conn->remote_addr;
+    aopts.tls_conn = conn->tls;
+    aopts.done = cfw_server_h2_done;
+    aopts.done_user = conn;
+
+    conn->h2 = calloc(1, sizeof(*conn->h2));
+    if (conn->h2 == NULL) {
+        return CFW_ERROR_NOMEM;
+    }
+    fd.handle = cfw_fd_release(&conn->http.fd);
+    st = cfw_http2_app_init(conn->h2, &fd, &copts, &aopts);
+    if (st != CFW_OK) {
+        /* cfw_http2_conn_init releases the fd only late in init; on
+         * earlier failure it is still ours (max_out_size stays set),
+         * on later failure conn_free already closed it (zeroed). */
+        if (conn->h2->conn.max_out_size != 0) {
+            cfw_fd_close(&fd);
+        }
+        free(conn->h2);
+        conn->h2 = NULL;
+        return st;
+    }
+    /* The http1 conn never read a byte (the protocol decision
+     * precedes the first next_event), so freeing it only releases
+     * its empty buffers; the fd was already released above. */
+    cfw_http1_conn_free(&conn->http);
+    conn->proto_unknown = 0;
+    conn->h2c_sniff = 0;
+    return CFW_OK;
+}
+
+/* Cleartext protocol decision: peeks up to the 24-byte client
+ * preface and prefix-matches. Returns 1 when the decision is final
+ * (h2 selected or ruled out), 0 when more bytes are needed. */
+static int cfw_server_h2c_decide(cfw_server_t *server,
+                                 cfw_server_conn_t *conn)
+{
+    static const unsigned char preface[24] =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    unsigned char buf[24];
+    int peek_flags = MSG_PEEK;
+    intptr_t n;
+    size_t k;
+
+#if CFW_HAVE_MSG_DONTWAIT
+    peek_flags |= MSG_DONTWAIT;
+#endif
+    n = cfw_server_sock_recv(conn->http.fd.handle, buf, sizeof(buf),
+                             peek_flags);
+    if (n == 0) {
+        conn->dead = 1; /* orderly shutdown during the sniff */
+        return 1;
+    }
+    if (n < 0) {
+        return 0; /* EAGAIN: keep waiting for the first bytes */
+    }
+    k = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf);
+    if (memcmp(buf, preface, k) != 0) {
+        conn->proto_unknown = 0; /* plain HTTP/1.x */
+        conn->h2c_sniff = 0;
+        return 1;
+    }
+    if (k < sizeof(buf)) {
+        return 0; /* valid prefix so far; wait for the rest */
+    }
+    if (cfw_server_conn_start_h2(server, conn) != CFW_OK) {
+        conn->dead = 1;
+    }
+    return 1;
+}
+
+/* Services an h2 connection: one app_step drains all currently
+ * available inbound events and pumps response bytes as far as
+ * windows and the output queue allow; flush pushes queued frames.
+ * The loop repeats only while flushing actually freed queue space —
+ * a blocked socket leaves work for the next POLL_OUT/POLL_IN. */
+static void cfw_server_service_h2(cfw_server_t *server,
+                                  cfw_server_conn_t *conn,
+                                  uint32_t events)
+{
+    int progress = 0;
+    int spins = 0;
+
+    (void)events;
+    for (;;) {
+        size_t mid, post;
+        cfw_status_t st = cfw_http2_app_step(conn->h2);
+
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            break;
+        }
+        if (st != CFW_OK) {
+            conn->dead = 1;
+            return;
+        }
+        progress = 1;
+        mid = cfw_http2_app_pending_out(conn->h2);
+        if (cfw_http2_app_flush(conn->h2) == CFW_ERROR_IO) {
+            conn->dead = 1;
+            return;
+        }
+        post = cfw_http2_app_pending_out(conn->h2);
+        if (post == mid || ++spins > 256) {
+            break; /* socket blocked or queue fully drained */
+        }
+    }
+    if (cfw_http2_app_is_closed(conn->h2)) {
+        conn->dead = 1;
+        return;
+    }
+    if (progress) {
+        /* h2 has no per-request idle concept here; the keep-alive
+         * timeout doubles as the connection idle deadline. */
+        cfw_server_conn_deadline(conn,
+                                 server->options.keep_alive_timeout);
+    }
+}
+
 static void cfw_server_update_conn_interest(cfw_server_t *server,
                                             cfw_server_conn_t *conn)
 {
     uint32_t events = 0;
     if (conn->dead) {
+        return;
+    }
+    if (conn->h2 != NULL) {
+        /* HTTP/2 conn: the app owns the fd now; mirror the h1
+         * interest rules against the h2 pending-out count. */
+        const cfw_http2_conn_t *h2c = cfw_http2_app_conn(conn->h2);
+        if (h2c == NULL || !cfw_fd_valid(&h2c->fd)) {
+            conn->dead = 1;
+            return;
+        }
+        if (!h2c->input_closed) {
+            events |= CFW_POLL_IN;
+        }
+        if (cfw_http2_app_pending_out(conn->h2) > 0) {
+            events |= CFW_POLL_OUT;
+        }
+        if (conn->tls != NULL && !cfw_tls_handshake_done(conn->tls)) {
+            events |= CFW_POLL_IN;
+            if (cfw_tls_conn_want_write(conn->tls)) {
+                events |= CFW_POLL_OUT;
+            }
+        }
+        if (events == 0) {
+            conn->dead = 1;
+            return;
+        }
+        if (events == conn->poll_events) {
+            return;
+        }
+        if (cfw_pollset_modify(server->pollset, conn->handle, events,
+                               conn) == CFW_OK) {
+            conn->poll_events = events;
+        }
         return;
     }
     /* The http1 layer may have closed the fd (close-after-write drain);
@@ -1360,6 +1605,14 @@ static void cfw_server_service_conn(cfw_server_t *server,
                     return;
                 }
                 conn->tls_detect = 0;
+                /* Cleartext on a mixed listener: with http2 enabled
+                 * the protocol is still undecided — sniff the h2
+                 * client preface next (ADR 0089 Phase D). */
+                if (server->options.http2) {
+                    conn->h2c_sniff = 1;
+                } else {
+                    conn->proto_unknown = 0;
+                }
             } else if (n == 0) {
                 conn->dead = 1;
                 return;
@@ -1390,6 +1643,42 @@ static void cfw_server_service_conn(cfw_server_t *server,
         if (conn->dead) {
             return;
         }
+    }
+    /* Protocol decision (ADR 0089 Phase D): with http2 enabled a
+     * conn stays proto_unknown until ALPN (TLS) or the cleartext
+     * preface sniff resolves it. While undecided no protocol sees
+     * the bytes — the peek above consumed nothing. */
+    if (conn->proto_unknown) {
+        if (conn->tls != NULL) {
+            /* Reaching here means the handshake completed (the gate
+             * above returns early otherwise): ALPN decides once. */
+            cfw_strview_t alpn;
+            memset(&alpn, 0, sizeof(alpn));
+            if (cfw_tls_conn_alpn(conn->tls, &alpn) == CFW_OK &&
+                alpn.size == 2 && alpn.data != NULL &&
+                alpn.data[0] == 'h' && alpn.data[1] == '2') {
+                if (cfw_server_conn_start_h2(server, conn) != CFW_OK) {
+                    conn->dead = 1;
+                }
+            } else {
+                conn->proto_unknown = 0;
+            }
+        } else if (conn->h2c_sniff) {
+            if (events & (CFW_POLL_IN | CFW_POLL_ERR | CFW_POLL_HUP)) {
+                (void)cfw_server_h2c_decide(server, conn);
+            }
+        } else {
+            conn->proto_unknown = 0; /* defensive: nothing to sniff */
+        }
+        if (conn->proto_unknown) {
+            cfw_server_update_conn_interest(server, conn);
+            return;
+        }
+    }
+    if (conn->h2 != NULL) {
+        cfw_server_service_h2(server, conn, events);
+        cfw_server_update_conn_interest(server, conn);
+        return;
     }
     if (!conn->rejecting && conn->stream_fn == NULL &&
         (events & (CFW_POLL_IN | CFW_POLL_ERR | CFW_POLL_HUP))) {
@@ -1504,6 +1793,18 @@ static void cfw_server_accept(cfw_server_t *server)
                 cfw_http1_conn_free(&conn->http);
                 free(conn);
                 continue;
+            }
+        }
+        /* HTTP/2 protocol selection (ADR 0089 Phase D): the decision
+         * stays pending until ALPN (TLS) or the cleartext preface
+         * sniff resolves it. Cleartext-only listeners sniff from the
+         * first readable event; tls_detect arms the sniff only when
+         * the first byte rules out TLS. */
+        conn->server = server;
+        if (server->options.http2) {
+            conn->proto_unknown = 1;
+            if (server->options.tls_ctx == NULL) {
+                conn->h2c_sniff = 1;
             }
         }
         conn->headers = malloc(server->options.max_headers *
