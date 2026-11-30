@@ -6,14 +6,17 @@
  * exits otherwise so the example still compiles in the default
  * dependency-free build.
  *
- * Usage: cfw_example_tls_server [cert.pem] [key.pem]
- * Defaults: server.crt server.key in the working directory.
+ * Usage: cfw_example_tls_server [cert.pem] [key.pem] [alpn-csv] [port]
+ * Defaults: server.crt server.key in the working directory, port 8443,
+ * no ALPN. alpn-csv is a comma-separated protocol list in server
+ * preference order (e.g. "h2,http/1.1").
  * Test with: curl -k https://127.0.0.1:8443/hello
  */
 
 #include <cfw/cfw.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if CFW_HAVE_TLS
@@ -44,12 +47,57 @@ int main(int argc, char **argv)
     cfw_strview_t pattern;
     const char *cert = argc > 1 ? argv[1] : "server.crt";
     const char *key = argc > 2 ? argv[2] : "server.key";
+    const char *alpn_csv = argc > 3 ? argv[3] : NULL;
+    char alpn_buf[256];
+    const char *alpn_list[8];
+    size_t alpn_count = 0;
+    unsigned long port = 8443;
 
     memset(&topt, 0, sizeof(topt));
     topt.role = CFW_TLS_SERVER;
     topt.cert_file = cert;
     topt.key_file = key;
     /* topt.ca_file + topt.verify_peer would enable mutual TLS. */
+
+    if (alpn_csv != NULL && *alpn_csv != '\0') {
+        /* Split the CSV in place; each token becomes one ALPN id. */
+        if (strlen(alpn_csv) >= sizeof(alpn_buf)) {
+            fprintf(stderr, "cfw_example_tls_server: ALPN list too long\n");
+            return 1;
+        }
+        memcpy(alpn_buf, alpn_csv, strlen(alpn_csv) + 1);
+        {
+            char *cursor = alpn_buf;
+            char *comma;
+            while (alpn_count < 7) {
+                comma = strchr(cursor, ',');
+                if (comma != NULL) {
+                    *comma = '\0';
+                }
+                if (*cursor == '\0') {
+                    break;
+                }
+                alpn_list[alpn_count++] = cursor;
+                if (comma == NULL) {
+                    break;
+                }
+                cursor = comma + 1;
+            }
+        }
+        alpn_list[alpn_count] = NULL;
+        topt.alpn_protos = (const char * const *)alpn_list;
+    }
+
+    if (argc > 4) {
+        char *end = NULL;
+        port = strtoul(argv[4], &end, 10);
+        if (end == argv[4] || *end != '\0' || port == 0 || port > 65535) {
+            fprintf(stderr, "cfw_example_tls_server: bad port '%s'\n",
+                    argv[4]);
+            return 1;
+        }
+    }
+
     if (cfw_tls_ctx_create(&topt, &tls_ctx) != CFW_OK) {
         fprintf(stderr, "cfw_example_tls_server: failed to load %s/%s\n",
                 cert, key);
@@ -81,7 +129,7 @@ int main(int argc, char **argv)
 
     memset(&sopt, 0, sizeof(sopt));
     sopt.host = "127.0.0.1";
-    sopt.port = 8443;
+    sopt.port = (uint16_t)port;
     sopt.dispatch = &dispatch;
     sopt.http.max_head_size = 8192;
     sopt.http.max_pending_size = 65536;

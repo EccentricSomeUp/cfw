@@ -48,6 +48,15 @@ typedef struct cfw_http1_transport {
      * with CFW_OK is treated as a fatal error. */
     cfw_status_t (*write)(void *user, const void *data, size_t size,
                           size_t *done);
+    /* Optional graceful-close notification, invoked once when the
+     * connection closes the underlying descriptor on a graceful path
+     * (response fully written, orderly peer EOF, or explicit close).
+     * Transports with a session layer — e.g. TLS — use it to emit
+     * close_notify before the socket goes away; the descriptor is
+     * closed by the connection regardless of the callback's result.
+     * NULL means no notification. Users of transports without a
+     * session layer (raw sockets) leave this NULL. */
+    void (*close)(void *user);
 } cfw_http1_transport_t;
 
 /* Options must be zero-initialized (memset) before use so that optional

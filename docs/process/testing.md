@@ -169,7 +169,10 @@ native `kqueue` backend that Linux's `epoll` selection never touches;
 the `poll()` fallback is covered on every POSIX host by
 `cfw_pollset_poll_tests`. A dedicated `abi` job diffs the shared
 library's exported symbols against the latest release tag via
-`scripts/cfw-abi-check.sh`.
+`scripts/cfw-abi-check.sh`, and `tls-interop` runs
+`scripts/cfw-tls-interop.sh` — an `openssl s_client` battery against a
+live TLS server covering version negotiation, ALPN, resumption, and
+certificate verification.
 
 Aspirational directions for deepening the suite — fuzzing maturity,
 chaos/fault-injection testing, property-based and metamorphic oracles,

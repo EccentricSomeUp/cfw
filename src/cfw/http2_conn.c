@@ -52,6 +52,9 @@ static const unsigned char cfw_h2_preface_magic[CFW_H2_PREFACE_SIZE] =
 
 static void cfw_h2_conn_do_close(cfw_http2_conn_t *conn)
 {
+    if (conn->transport != NULL && conn->transport->close != NULL) {
+        conn->transport->close(conn->transport->user);
+    }
     cfw_fd_close(&conn->fd);
     conn->out_pos = 0;
     conn->input_closed = 1;

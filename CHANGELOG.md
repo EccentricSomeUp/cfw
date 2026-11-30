@@ -16,6 +16,25 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `libcfw` as a shared library at HEAD and the newest release tag, then
   fails on any removed or retyped exported symbol, enforcing the
   additive-only ABI rule from `docs/api-stability.md`.
+- TLS interop battery (`scripts/cfw-tls-interop.sh` + `tls-interop` CI
+  job): drives the real `openssl s_client` against a live
+  `cfw_example_tls_server`, covering TLS 1.2/1.3 exchanges, ALPN
+  selection and no-match fallback, TLS 1.2 session resumption, and
+  CA + hostname verification in both directions.
+- `cfw_http1_transport_t` gains an optional `close` hook invoked
+  before the connection closes its descriptor, letting session-layer
+  transports (TLS) emit `close_notify` on graceful teardown. The TLS
+  example server accepts optional ALPN and port arguments.
+
+### Fixed
+
+- TLS connections now send `close_notify` on teardown: previously the
+  HTTP/1.x, HTTP/2, proxy, and client close paths destroyed the TLS
+  session after (or without) the socket was already closed, so peers
+  observed an abrupt TCP EOF instead of an orderly TLS shutdown
+  (`openssl s_client` reported "unexpected eof"). All `cfw_tls_conn_t`
+  teardown paths now attempt a best-effort `cfw_tls_shutdown` while
+  the borrowed descriptor is still open.
 
 ## [1.5.0] - 2026-11-30
 

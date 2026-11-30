@@ -197,6 +197,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+  # TLS interop battery: drives the real openssl s_client against a
+  # live cfw_example_tls_server — version negotiation, ALPN
+  # selection, session resumption, CA/hostname verification, and
+  # close_notify behavior that in-process tests cannot see.
+  tls-interop:
+    name: TLS interop battery
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure debug + TLS
+        run: cmake --preset debug-tls
+
+      - name: Build debug + TLS
+        run: cmake --build --preset debug-tls
+
+      - name: Run openssl s_client interop battery
+        run: scripts/cfw-tls-interop.sh
+
   # ABI drift check: builds libcfw as a shared library at HEAD and at
   # the newest release tag, then diffs exported dynamic symbols. The
   # frozen ABI is additive-only; any removed or retyped symbol fails.

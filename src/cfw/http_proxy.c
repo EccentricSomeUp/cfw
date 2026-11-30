@@ -529,6 +529,9 @@ static void cfw_hp_conn_release(cfw_hp_conn_t *conn)
         conn->poll_registered = 0;
     }
     if (conn->tls != NULL) {
+        /* Best-effort close_notify; the borrowed fd is still owned by
+         * conn->http and closes in cfw_http1_conn_free below. */
+        (void)cfw_tls_shutdown(conn->tls);
         cfw_tls_conn_destroy(conn->tls);
         conn->tls = NULL;
     }
@@ -574,6 +577,8 @@ static void cfw_hp_conn_release(cfw_hp_conn_t *conn)
         conn->up_registered = 0;
     }
     if (conn->up_tls != NULL) {
+        /* Best-effort close_notify while up_fd is still open. */
+        (void)cfw_tls_shutdown(conn->up_tls);
         cfw_tls_conn_destroy(conn->up_tls);
         conn->up_tls = NULL;
     }
@@ -619,6 +624,14 @@ static cfw_status_t cfw_hp_tls_write(void *user, const void *data,
                                      size_t size, size_t *done)
 {
     return cfw_tls_write((cfw_tls_conn_t *)user, data, size, done);
+}
+
+/* Graceful-close hook (cfw_http1_transport_t.close): best-effort
+ * close_notify while the borrowed fd is still open; transport.user is
+ * the cfw_tls_conn_t itself here. */
+static void cfw_hp_tls_close(void *user)
+{
+    (void)cfw_tls_shutdown((cfw_tls_conn_t *)user);
 }
 #endif
 
@@ -1919,6 +1932,8 @@ static void cfw_hp_tunnel_close_up(cfw_hp_conn_t *conn)
         conn->up_registered = 0;
     }
     if (conn->up_tls != NULL) {
+        /* Best-effort close_notify while up_fd is still open. */
+        (void)cfw_tls_shutdown(conn->up_tls);
         cfw_tls_conn_destroy(conn->up_tls);
         conn->up_tls = NULL;
     }
@@ -2619,6 +2634,7 @@ static void cfw_hp_accept(cfw_http_proxy_t *proxy)
             conn->transport.user = conn->tls;
             conn->transport.read = cfw_hp_tls_read;
             conn->transport.write = cfw_hp_tls_write;
+            conn->transport.close = cfw_hp_tls_close;
             copts.transport = &conn->transport;
         }
 #endif

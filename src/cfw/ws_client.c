@@ -1232,6 +1232,8 @@ fail:
         cfw_buffer_free(&request);
     }
     if (tls != NULL) {
+        /* Best-effort close_notify while the fd is still open. */
+        (void)cfw_tls_shutdown(tls);
         cfw_tls_conn_destroy(tls);
     }
     if (pollset != NULL) {
@@ -1252,6 +1254,8 @@ void cfw_ws_client_destroy(cfw_ws_client_t *ws)
     }
     cfw_buffer_free(&ws->assembly);
     if (ws->tls != NULL) {
+        /* Best-effort close_notify while the fd is still open. */
+        (void)cfw_tls_shutdown(ws->tls);
         cfw_tls_conn_destroy(ws->tls);
     }
     cfw_fd_close(&ws->fd);

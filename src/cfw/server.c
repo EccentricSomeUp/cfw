@@ -449,6 +449,20 @@ static cfw_status_t cfw_server_tls_write(void *user, const void *data,
     return cfw_tls_write(conn->tls, data, size, done);
 }
 
+/* Graceful-close hook (cfw_http1_transport_t.close): emits the TLS
+ * close_notify while the borrowed fd is still open — http1/http2 conn
+ * teardown closes the descriptor right after this returns, so the
+ * shutdown must happen here rather than in cfw_server_conn_close,
+ * which runs after the fd is already gone. Best-effort like the
+ * teardown path: WOULDBLOCK mid-shutdown still proceeds to close. */
+static void cfw_server_tls_close(void *user)
+{
+    cfw_server_conn_t *conn = user;
+    if (conn->tls != NULL) {
+        (void)cfw_tls_shutdown(conn->tls);
+    }
+}
+
 /* Attaches a TLS session to an initialized connection (ADR 0058):
  * the session borrows conn->http's fd, which remains the owner. The
  * transport bundle lives inside conn so the pointer stored in
@@ -464,6 +478,7 @@ static cfw_status_t cfw_server_conn_attach_tls(cfw_server_t *server,
     conn->transport.user = conn;
     conn->transport.read = cfw_server_tls_read;
     conn->transport.write = cfw_server_tls_write;
+    conn->transport.close = cfw_server_tls_close;
     conn->http.transport = &conn->transport;
     return CFW_OK;
 }

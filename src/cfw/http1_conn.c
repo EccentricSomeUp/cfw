@@ -12,6 +12,9 @@
 
 static void cfw_http1_conn_do_close(cfw_http1_conn_t *conn)
 {
+    if (conn->transport != NULL && conn->transport->close != NULL) {
+        conn->transport->close(conn->transport->user);
+    }
     cfw_fd_close(&conn->fd);
     conn->out_pos = 0;
     conn->input_closed = 1;

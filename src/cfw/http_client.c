@@ -346,6 +346,8 @@ static void cfw_hc_conn_close(cfw_hc_state_t *st)
         } else {
             cfw_buffer_clear(&st->tls_session);
         }
+        /* Best-effort close_notify while the fd is still open. */
+        (void)cfw_tls_shutdown(st->tls);
         cfw_tls_conn_destroy(st->tls);
         st->tls = NULL;
     }

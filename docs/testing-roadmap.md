@@ -64,9 +64,15 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   bound regression tests for the head/body/pending caps landed as
   `http1_limit_boundaries` (exact-limit accept, cap+1 reject for
   Content-Length, chunked, and pending-buffer paths).
-- **TLS battery.** Expired/wrong-SNI/mismatched certs, TLS version matrix,
-  session-resumption races, handshake floods, certificate rotation
-  mid-connection, `openssl s_client` / `testssl.sh` interop in a TLS CI job.
+- **TLS battery.** *Partially landed:* in-process coverage already
+  exercises ALPN negotiation/no-match/server-only, session resumption,
+  client-cert requirements, and verify_peer paths; the external
+  `openssl s_client` leg landed as `scripts/cfw-tls-interop.sh` (TLS
+  1.2/1.3 GET, ALPN select + no-match fallback, TLS 1.2 resumption,
+  CA + hostname verify positive/negative) wired as the `tls-interop`
+  CI job. It caught and now guards the close_notify teardown fix.
+  Remaining: kTLS engagement legs (kernel-dependent), `testssl.sh`
+  deep scans, and certificate-rotation-mid-connection scenarios.
 
 ### Test-strength measurement
 

@@ -234,6 +234,14 @@ static cfw_status_t cfw_h2cl_transport_write(void *user, const void *data,
     return cfw_tls_write(tu->tls, data, size, done);
 }
 
+/* Graceful-close hook (cfw_http1_transport_t.close): best-effort
+ * close_notify while the borrowed fd is still open. */
+static void cfw_h2cl_transport_close(void *user)
+{
+    cfw_h2cl_transport_user_t *tu = user;
+    (void)cfw_tls_shutdown(tu->tls);
+}
+
 static int cfw_h2cl_deadline_is_expired(const cfw_timepoint_t *deadline)
 {
     int expired = 0;
@@ -1113,6 +1121,9 @@ static void cfw_h2cl_conn_release(cfw_http2_client_t *client,
     }
     conn->interest = 0;
     if (conn->tls != NULL) {
+        /* Best-effort close_notify; the h2 conn below still owns the
+         * borrowed fd until cfw_http2_client_conn_free runs. */
+        (void)cfw_tls_shutdown(conn->tls);
         cfw_tls_conn_destroy(conn->tls);
         conn->tls = NULL;
     }
@@ -1319,6 +1330,7 @@ static cfw_status_t cfw_h2cl_conn_activate_h2(cfw_http2_client_t *client,
         conn->transport.user = &conn->transport_user;
         conn->transport.read = cfw_h2cl_transport_read;
         conn->transport.write = cfw_h2cl_transport_write;
+        conn->transport.close = cfw_h2cl_transport_close;
         h2opts.transport = &conn->transport;
     }
     /* The h2 conn takes ownership of conn->fd. */

@@ -292,6 +292,8 @@ static void cfw_ha_conn_release(cfw_http_async_client_t *client,
     }
     conn->interest = 0;
     if (conn->tls != NULL) {
+        /* Best-effort close_notify while the fd is still open. */
+        (void)cfw_tls_shutdown(conn->tls);
         cfw_tls_conn_destroy(conn->tls);
         conn->tls = NULL;
     }
@@ -1746,6 +1748,8 @@ static void cfw_ha_conn_reconnect(cfw_http_async_client_t *client,
     }
     conn->interest = 0;
     if (conn->tls != NULL) {
+        /* Best-effort close_notify while the fd is still open. */
+        (void)cfw_tls_shutdown(conn->tls);
         cfw_tls_conn_destroy(conn->tls);
         conn->tls = NULL;
     }
