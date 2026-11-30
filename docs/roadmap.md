@@ -287,7 +287,10 @@ Candidates, each gated on its own ADR and audit pass:
   zero-copy goal on supported platforms.
 - Multi-worker hardening: per-worker memory arenas, connection
   migration between workers, and SCM_RIGHTS/PIDfd listener handoff for
-  zero-downtime reloads.
+  zero-downtime reloads — listener handoff landed (ADR 0107 fd-pass
+  transport + ADR 0108 `cfw_server_init_fd` adoption, documented in
+  `docs/operations.md`); per-worker arenas and connection migration
+  remain open.
 - Structured tracing export compatible with OTLP/HTTP semantics —
   met by design (ADR 0092: `cfw/tracer.h` bounded span tracer with
   OTLP-aligned kinds/status/timestamps/attributes; the exporter

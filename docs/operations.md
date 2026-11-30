@@ -105,6 +105,31 @@ generous `drain_timeout`, start the new binary once old workers exit.
 Brief connection refusal is expected and should be absorbed by client
 retries and load-balancer health checks.
 
+### Single-socket listener handoff (ADR 0107/0108, POSIX)
+
+Where `SO_REUSEPORT` is unavailable — or a single-socket handoff is
+desired even where it exists — the listener itself can be passed to
+the new worker over an `AF_UNIX` socketpair:
+
+1. The parent (old worker or supervisor) creates the listening
+   socket as usual, then calls `cfw_fd_pass_send` on a connected
+   Unix-domain socket pair to duplicate the descriptor to the child.
+2. The child calls `cfw_fd_pass_recv` to obtain an owning
+   `cfw_fd_t`, then `cfw_server_init_fd(&server, &options,
+   &listener_fd)` — which adopts the socket, sets it nonblocking,
+   and serves it exactly like a self-created listener
+   (`options.host`/`port`/`reuse_port` are ignored in this mode).
+3. `cfw_server_port` reports the bound port via `getsockname`, so
+   port-0 ephemeral binds report correctly.
+4. The old worker then calls `cfw_server_stop` and drains as usual.
+
+The child inherits *no* connection state — only the listen socket.
+In-flight and idle connections stay with the old worker and drain
+through `drain_timeout`; new connections go exclusively to the new
+worker. `cfw_fd_pass_*` is POSIX-only (`CFW_ERROR_UNAVAILABLE` on
+Windows); on Windows the stop-then-start pattern above remains the
+supported path.
+
 ## Resumable uploads (ADR 0087)
 
 RFC 9110 `Content-Range` lets a client resume an interrupted upload:

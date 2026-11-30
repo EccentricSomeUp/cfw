@@ -19,6 +19,7 @@
         #define _CRT_SECURE_NO_WARNINGS
     #endif
 #else
+    #include <fcntl.h>
     #include <sys/stat.h>
     #include <unistd.h>
 #endif
@@ -5409,6 +5410,208 @@ static int test_server_sendfile_static(void)
     return 0;
 }
 
+/* cfw_server_init_fd (ADR 0107): adopts an already-bound/listening
+ * descriptor — the receiving half of an SCM_RIGHTS reload handoff.
+ * The server must serve requests on it and report the bound port. */
+static int test_server_init_fd(void)
+{
+    cfw_test_server ts;
+    cfw_server_options_t options;
+    cfw_dispatch_options_t doptions;
+    cfw_strview_t pattern;
+    cfw_fd_t listener;
+    cfw_addr_t bind_addr;
+    cfw_addr_t local_addr;
+    cfw_fd_t client;
+    char response[4096];
+    intptr_t n;
+    uint16_t bound_port;
+    uint16_t server_port;
+
+    memset(&ts, 0, sizeof(ts));
+    ts.arena = cfw_arena_create(32768);
+    CFW_TEST_ASSERT_TRUE(ts.arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&ts.router, ts.arena), CFW_OK);
+    memset(&doptions, 0, sizeof(doptions));
+    doptions.router = &ts.router;
+    doptions.handler = cfw_test_ok_handler;
+    doptions.max_middleware = 4;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&ts.dispatch, ts.arena,
+                                         &doptions),
+                       CFW_OK);
+    cfw_strview_from_cstr(&pattern, "/hello");
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts.dispatch,
+                                              CFW_HTTP_METHOD_GET,
+                                              &pattern, cfw_test_ok_handler,
+                                              NULL),
+                       CFW_OK);
+
+    /* Manually create the listener exactly as a reload parent would
+     * before handing it off. */
+    cfw_fd_init(&listener);
+    CFW_TEST_ASSERT_EQ(cfw_addr_any(0, 0, &bind_addr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_socket(AF_INET, SOCK_STREAM, 0, &listener),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_bind(&listener, &bind_addr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_listen(&listener, 16), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_local_addr(&listener, &local_addr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_addr_port(&local_addr, &bound_port), CFW_OK);
+
+    memset(&options, 0, sizeof(options));
+    options.host = "127.0.0.1";
+    options.port = 0; /* ignored in adopt mode */
+    options.dispatch = &ts.dispatch;
+    options.http.max_head_size = 8192;
+    options.http.max_body_size = 65536;
+    options.http.max_pending_size = 65536;
+    options.max_out_size = 65536;
+    options.max_connections = 8;
+    options.max_headers = 32;
+    options.max_params = 16;
+    CFW_TEST_ASSERT_EQ(cfw_server_init_fd(&ts.server, &options,
+                                          &listener),
+                       CFW_OK);
+    /* Ownership transferred: the caller's wrapper is invalidated. */
+    CFW_TEST_ASSERT_TRUE(!cfw_fd_valid(&listener));
+    server_port = cfw_server_port(&ts.server);
+    CFW_TEST_ASSERT_EQ(server_port, bound_port);
+
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client, server_port), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /hello HTTP/1.1\r\n"
+                                     "Host: test\r\n\r\n"),
+                       0);
+    n = cfw_test_serve_recv(&ts.server, &client, response,
+                            sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "200 OK"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "srv-ok"));
+
+    cfw_fd_close(&client);
+    cfw_server_free(&ts.server);
+    cfw_arena_destroy(ts.arena);
+    return 0;
+}
+
+/* End-to-end reload handoff (ADR 0107): a listener descriptor is
+ * passed over an AF_UNIX socketpair via cfw_fd_pass_*, received by
+ * the "new worker", and adopted with cfw_server_init_fd — no
+ * re-bind, requests served on the original port. POSIX-only:
+ * Winsock has no socketpair/AF_UNIX pair helper. */
+#if !CFW_PLATFORM_WINDOWS
+static int test_server_init_fd_handoff(void)
+{
+    cfw_test_server ts;
+    cfw_server_options_t options;
+    cfw_dispatch_options_t doptions;
+    cfw_strview_t pattern;
+    cfw_fd_t listener;
+    cfw_fd_t channel[2];
+    cfw_fd_t received;
+    cfw_addr_t bind_addr;
+    cfw_addr_t local_addr;
+    cfw_fd_t client;
+    char response[4096];
+    intptr_t n;
+    uint16_t bound_port;
+    uint16_t server_port;
+    int sv[2];
+    int i;
+
+    memset(&ts, 0, sizeof(ts));
+    ts.arena = cfw_arena_create(32768);
+    CFW_TEST_ASSERT_TRUE(ts.arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&ts.router, ts.arena), CFW_OK);
+    memset(&doptions, 0, sizeof(doptions));
+    doptions.router = &ts.router;
+    doptions.handler = cfw_test_ok_handler;
+    doptions.max_middleware = 4;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&ts.dispatch, ts.arena,
+                                         &doptions),
+                       CFW_OK);
+    cfw_strview_from_cstr(&pattern, "/hello");
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts.dispatch,
+                                              CFW_HTTP_METHOD_GET,
+                                              &pattern, cfw_test_ok_handler,
+                                              NULL),
+                       CFW_OK);
+
+    /* Parent side: bound+listening socket and an AF_UNIX control
+     * channel (the same primitives a supervisor uses across fork). */
+    cfw_fd_init(&listener);
+    CFW_TEST_ASSERT_EQ(cfw_addr_any(0, 0, &bind_addr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_socket(AF_INET, SOCK_STREAM, 0, &listener),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_bind(&listener, &bind_addr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_listen(&listener, 16), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_net_local_addr(&listener, &local_addr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_addr_port(&local_addr, &bound_port), CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    for (i = 0; i < 2; i++) {
+        int fl = fcntl(sv[i], F_GETFL, 0);
+        int fdfl = fcntl(sv[i], F_GETFD, 0);
+        CFW_TEST_ASSERT_TRUE(fl >= 0 && fdfl >= 0);
+        CFW_TEST_ASSERT_EQ(fcntl(sv[i], F_SETFL, fl | O_NONBLOCK), 0);
+        CFW_TEST_ASSERT_EQ(fcntl(sv[i], F_SETFD, fdfl | FD_CLOEXEC), 0);
+        channel[i].handle = (intptr_t)sv[i];
+    }
+
+    /* Handoff: send the listener, receive it as a fresh owner. */
+    CFW_TEST_ASSERT_EQ(cfw_fd_pass_send(&channel[0], &listener), CFW_OK);
+    /* Parent still owns its copy until it chooses to close it. */
+    CFW_TEST_ASSERT_TRUE(cfw_fd_valid(&listener));
+    cfw_fd_init(&received);
+    CFW_TEST_ASSERT_EQ(cfw_fd_pass_recv(&channel[1], &received), CFW_OK);
+    CFW_TEST_ASSERT_TRUE(cfw_fd_valid(&received));
+
+    memset(&options, 0, sizeof(options));
+    options.host = "127.0.0.1";
+    options.port = 0;
+    options.dispatch = &ts.dispatch;
+    options.http.max_head_size = 8192;
+    options.http.max_body_size = 65536;
+    options.http.max_pending_size = 65536;
+    options.max_out_size = 65536;
+    options.max_connections = 8;
+    options.max_headers = 32;
+    options.max_params = 16;
+    CFW_TEST_ASSERT_EQ(cfw_server_init_fd(&ts.server, &options,
+                                          &received),
+                       CFW_OK);
+    CFW_TEST_ASSERT_TRUE(!cfw_fd_valid(&received));
+    server_port = cfw_server_port(&ts.server);
+    CFW_TEST_ASSERT_EQ(server_port, bound_port);
+
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client, server_port), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /hello HTTP/1.1\r\n"
+                                     "Host: test\r\n\r\n"),
+                       0);
+    n = cfw_test_serve_recv(&ts.server, &client, response,
+                            sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "200 OK"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "srv-ok"));
+
+    cfw_fd_close(&client);
+    cfw_fd_close(&channel[0]);
+    cfw_fd_close(&channel[1]);
+    cfw_fd_close(&listener); /* parent's copy */
+    cfw_server_free(&ts.server);
+    cfw_arena_destroy(ts.arena);
+    return 0;
+}
+#endif /* !CFW_PLATFORM_WINDOWS */
+
 const cfw_test_case cfw_test_server_cases[] = {
     {"server_upload_content_length", test_server_upload_content_length},
     {"server_upload_chunked", test_server_upload_chunked},
@@ -5459,6 +5662,10 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_request_audit_upgrade", test_server_request_audit_upgrade},
     {"server_request_audit_abort", test_server_request_audit_abort},
     {"server_reuse_port", test_server_reuse_port},
+    {"server_init_fd", test_server_init_fd},
+#if !CFW_PLATFORM_WINDOWS
+    {"server_init_fd_handoff", test_server_init_fd_handoff},
+#endif
     {"server_reuse_port_cluster", test_server_reuse_port_cluster},
     {"server_ipv6", test_server_ipv6},
     {"server_tls_detect_requires_ctx",

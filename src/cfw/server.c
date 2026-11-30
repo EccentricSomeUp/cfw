@@ -2097,8 +2097,9 @@ cfw_status_t cfw_server_run(cfw_server_t *server)
     return CFW_OK;
 }
 
-cfw_status_t cfw_server_init(cfw_server_t *server,
-                             const cfw_server_options_t *options)
+static cfw_status_t cfw_server_init_impl(cfw_server_t *server,
+                                         const cfw_server_options_t *options,
+                                         cfw_fd_t *adopted_listener)
 {
     cfw_addr_t addr;
     cfw_status_t st;
@@ -2183,42 +2184,57 @@ cfw_status_t cfw_server_init(cfw_server_t *server,
     cfw_pollset_add(server->pollset, cfw_fd_get(&server->wakeup[0]),
                     CFW_POLL_IN, CFW_SERVER_WAKE_TOKEN);
 
-    /* Listener. */
-    st = cfw_net_socket(options->ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0,
-                        &server->listener);
-    if (st != CFW_OK) {
-        goto fail;
-    }
-    /* SO_REUSEPORT (ADR 0056) must be set before bind; every instance
-     * sharing the port must opt in or the bind fails. */
-    if (options->reuse_port) {
-#if CFW_HAVE_SO_REUSEPORT
-        int one = 1;
-        if (setsockopt((int)cfw_fd_get(&server->listener), SOL_SOCKET,
-                       SO_REUSEPORT, &one, sizeof(one)) != 0) {
+    /* Listener: either adopt an already-bound/listening descriptor
+     * (ADR 0107 reload/migration handoff) or create+bind+listen one
+     * from options.host/port. */
+    if (adopted_listener != NULL) {
+        if (!cfw_fd_valid(adopted_listener)) {
+            st = CFW_ERROR_INVALID_ARGUMENT;
+            goto fail;
+        }
+        server->listener.handle = cfw_fd_release(adopted_listener);
+        if (cfw_net_set_nonblocking(&server->listener, 1) != CFW_OK) {
             st = CFW_ERROR_IO;
             goto fail;
         }
-#else
-        st = CFW_ERROR_UNAVAILABLE;
-        goto fail;
-#endif
-    }
-    if (options->host != NULL) {
-        st = cfw_addr_resolve(&addr, options->host, options->port,
-                              options->ipv6 ? CFW_ADDR_FAMILY_IPV6
-                                            : CFW_ADDR_FAMILY_IPV4);
+        server->listening = 1;
     } else {
-        st = cfw_addr_any(options->port, options->ipv6, &addr);
+        st = cfw_net_socket(options->ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0,
+                            &server->listener);
+        if (st != CFW_OK) {
+            goto fail;
+        }
+        /* SO_REUSEPORT (ADR 0056) must be set before bind; every instance
+         * sharing the port must opt in or the bind fails. */
+        if (options->reuse_port) {
+    #if CFW_HAVE_SO_REUSEPORT
+            int one = 1;
+            if (setsockopt((int)cfw_fd_get(&server->listener), SOL_SOCKET,
+                           SO_REUSEPORT, &one, sizeof(one)) != 0) {
+                st = CFW_ERROR_IO;
+                goto fail;
+            }
+    #else
+            st = CFW_ERROR_UNAVAILABLE;
+            goto fail;
+    #endif
+        }
+        if (options->host != NULL) {
+            st = cfw_addr_resolve(&addr, options->host, options->port,
+                                  options->ipv6 ? CFW_ADDR_FAMILY_IPV6
+                                                : CFW_ADDR_FAMILY_IPV4);
+        } else {
+            st = cfw_addr_any(options->port, options->ipv6, &addr);
+        }
+        if (st != CFW_OK || cfw_net_bind(&server->listener, &addr) != CFW_OK ||
+            cfw_net_listen(&server->listener,
+                           options->backlog > 0 ? options->backlog : 128) !=
+                CFW_OK) {
+            st = CFW_ERROR_IO;
+            goto fail;
+        }
+        server->listening = 1;
     }
-    if (st != CFW_OK || cfw_net_bind(&server->listener, &addr) != CFW_OK ||
-        cfw_net_listen(&server->listener,
-                       options->backlog > 0 ? options->backlog : 128) !=
-            CFW_OK) {
-        st = CFW_ERROR_IO;
-        goto fail;
-    }
-    server->listening = 1;
 
     cfw_server_update_listener(server);
     return CFW_OK;
@@ -2230,6 +2246,19 @@ fail:
     cfw_pollset_destroy(server->pollset);
     server->pollset = NULL;
     return st;
+}
+
+cfw_status_t cfw_server_init(cfw_server_t *server,
+                             const cfw_server_options_t *options)
+{
+    return cfw_server_init_impl(server, options, NULL);
+}
+
+cfw_status_t cfw_server_init_fd(cfw_server_t *server,
+                                const cfw_server_options_t *options,
+                                cfw_fd_t *listener)
+{
+    return cfw_server_init_impl(server, options, listener);
 }
 
 void cfw_server_stop(cfw_server_t *server)

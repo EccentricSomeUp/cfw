@@ -346,6 +346,25 @@ typedef struct cfw_server {
  * actual port when options.port was 0. */
 CFW_API cfw_status_t cfw_server_init(cfw_server_t *server,
                                      const cfw_server_options_t *options);
+
+/* Adopts an already-bound, already-listening socket as the server
+ * listener (ADR 0107 phase B). This is the receiving half of a
+ * zero-downtime reload or multi-worker handoff: the peer passes its
+ * listener descriptor (cfw/fdpass.h) and this call wraps it without
+ * re-binding — essential where SO_REUSEPORT is unavailable.
+ *
+ * Ownership: on success the server takes ownership of the
+ * descriptor; `listener` is released (invalidated) and closed by
+ * cfw_server_free like a normally-created listener.
+ *
+ * The descriptor must be a listening TCP socket; the server sets it
+ * nonblocking and registers it with the pollset. options.host,
+ * options.port, options.ipv6, options.backlog, and options.reuse_port
+ * are ignored in this mode — all other options apply unchanged.
+ * cfw_server_port reports the bound port via getsockname. */
+CFW_API cfw_status_t cfw_server_init_fd(cfw_server_t *server,
+                                        const cfw_server_options_t *options,
+                                        cfw_fd_t *listener);
 CFW_API void cfw_server_free(cfw_server_t *server);
 
 /* Blocks in the event loop until cfw_server_stop is called or a fatal

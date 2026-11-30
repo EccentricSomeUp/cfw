@@ -12,6 +12,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Listener-fd adoption for zero-downtime reload (ADR 0108):
+  `cfw_server_init_fd` serves an already-bound/listening socket
+  received over `cfw_fd_pass_*`, enabling single-socket listener
+  handoff on platforms without `SO_REUSEPORT` and precise
+  drain-then-switch reloads everywhere else.
 - File-descriptor passing transport (ADR 0107): new
   `cfw/fdpass.h` provides `cfw_fd_pass_send`/`cfw_fd_pass_recv`,
   SCM_RIGHTS descriptor passing over connected sockets (POSIX;
