@@ -293,7 +293,7 @@ Candidates, each gated on its own ADR and audit pass:
   zero-downtime reloads — listener handoff landed (ADR 0107 fd-pass
   transport + ADR 0108 `cfw_server_init_fd` adoption, documented in
   `docs/operations.md`); per-worker arenas and connection migration
-  remain open.
+  descoped (ADR 0118).
 - Structured tracing export compatible with OTLP/HTTP semantics —
   met by design (ADR 0092: `cfw/tracer.h` bounded span tracer with
   OTLP-aligned kinds/status/timestamps/attributes; the exporter
@@ -337,7 +337,9 @@ implement or formally descope with rationale:
   (approved zlib-equivalent) versus an in-tree deflate implementation;
   the precompressed path (ADR 0085) stays regardless.
 - Per-worker memory arenas and connection migration between workers —
-  the listener FD handoff prerequisite already landed (ADR 0107/0108).
+  descoped (ADR 0118: per-request allocations already use the dispatch
+  arena and per-connection allocations are accept-time amortized;
+  migration has no consumer now that listener FD handoff landed).
 - Kernel splice (`splice(2)`/`sendfile` family) — descoped (ADR 0116:
   sendfile already provides file-to-socket zero-copy on all supported
   platforms, including the kTLS path; splice adds a pipe and a second
