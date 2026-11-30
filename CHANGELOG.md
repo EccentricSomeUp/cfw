@@ -83,6 +83,18 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   canonical-decimal u64 with overflow rejection, case-insensitive
   unit. Syntax only; resume semantics remain application logic,
   documented in `docs/operations.md`.
+- `cfw/proxy.h`: L4 TCP reverse proxy (ADR 0088) —
+  `cfw_proxy_create`/`_step`/`_run`/`_stop`/`_destroy` accept client
+  connections and splice each to a round-robin upstream without
+  parsing payload bytes (protocol-agnostic: HTTP, WebSocket, TLS
+  passthrough). Bounded memory (`max_connections` conn state + two
+  `buffer_size` pending buffers carved from the caller's arena),
+  connect-failure failover across the upstream table, optional
+  `connect_timeout`/`idle_timeout`, and cross-thread
+  `cfw_proxy_stop` mirroring `cfw_server`'s shutdown contract. An
+  HTTP-aware (L7) proxy is deferred pending an asynchronous HTTP
+  client — `cfw_http_client` is synchronous and cannot run inside
+  the event loop.
 - ADR 0086 / Phase 12 graceful reload: documented the
   SO_REUSEPORT-based zero-downtime reload pattern in
   `docs/operations.md` (new-workers-first orchestration over

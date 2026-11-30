@@ -91,6 +91,7 @@ set(CFW_SOURCES
     src/cfw/net.c
     src/cfw/platform.c
     src/cfw/pollset.c
+    src/cfw/proxy.c
     src/cfw/query.c
     src/cfw/ratelimit.c
     src/cfw/random.c

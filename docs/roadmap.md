@@ -238,9 +238,14 @@ Candidates, each gated on its own ADR and audit pass:
   `cfw_server_stop`/`drain_timeout`/`connection_count`). Listener FD
   transfer for non-REUSEPORT platforms (Windows) is explicitly
   deferred to its own ADR.
-- Reverse proxy / upstream module built on `cfw_http_client`: load
-  balancing, health checks, and least-connection scheduling as opt-in
-  middleware rather than core.
+- Reverse proxy / upstream module — met at L4 (ADR 0088:
+  `cfw/proxy.h`, protocol-agnostic TCP splice with round-robin
+  upstreams, connect-failover, bounded arena memory, and
+  `connect_timeout`/`idle_timeout`). The roadmap's "built on
+  `cfw_http_client`" phrasing assumed an L7 proxy, but that client
+  is synchronous and cannot run inside the event loop; L7
+  load balancing, health checks, and least-connection scheduling
+  remain open pending an asynchronous HTTP client (own ADR).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 
