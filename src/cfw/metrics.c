@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -426,4 +427,106 @@ cfw_status_t cfw_metrics_http_observe(cfw_metrics_t *metrics,
         result = rc;
     }
     return result;
+}
+
+/* --- Prometheus text exposition (Phase 13) --- */
+
+static cfw_status_t cfw_metrics_renderf(cfw_buffer_t *out,
+                                        const char *fmt, ...)
+{
+    char line[384];
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        /* Names are capped at 128 chars and values at int64 width, so
+         * a truncated line means a caller bug; refuse rather than
+         * emit malformed exposition. */
+        return CFW_ERROR_NOMEM;
+    }
+    return cfw_buffer_append(out, line, (size_t)n);
+}
+
+typedef struct {
+    cfw_buffer_t *out;
+} cfw_metrics_render_ctx_t;
+
+static cfw_status_t cfw_metrics_render_visit(
+    const cfw_metric_snapshot_t *snap, void *user)
+{
+    cfw_metrics_render_ctx_t *ctx =
+        (cfw_metrics_render_ctx_t *)user;
+    cfw_buffer_t *out = ctx->out;
+    const char *type;
+    cfw_status_t st;
+
+    switch (snap->kind) {
+    case CFW_METRIC_COUNTER:
+        type = "counter";
+        break;
+    case CFW_METRIC_GAUGE:
+        type = "gauge";
+        break;
+    default:
+        type = "histogram";
+        break;
+    }
+    st = cfw_metrics_renderf(out, "# TYPE %s %s\n", snap->name, type);
+    if (st != CFW_OK) {
+        return st;
+    }
+
+    if (snap->kind != CFW_METRIC_HISTOGRAM) {
+        return cfw_metrics_renderf(out, "%s %lld\n", snap->name,
+                                   (long long)snap->value);
+    }
+
+    /* Cumulative le buckets: snapshot counts are per-bucket, so
+     * accumulate while walking the ascending bounds. */
+    {
+        uint64_t cumulative = 0;
+        uint64_t total = 0;
+        size_t i;
+
+        for (i = 0; i <= snap->bound_count; ++i) {
+            total += snap->bucket_counts[i];
+        }
+        for (i = 0; i < snap->bound_count; ++i) {
+            cumulative += snap->bucket_counts[i];
+            st = cfw_metrics_renderf(
+                out, "%s_bucket{le=\"%lld\"} %llu\n", snap->name,
+                (long long)snap->bounds[i],
+                (unsigned long long)cumulative);
+            if (st != CFW_OK) {
+                return st;
+            }
+        }
+        st = cfw_metrics_renderf(out, "%s_bucket{le=\"+Inf\"} %llu\n",
+                                 snap->name, (unsigned long long)total);
+        if (st != CFW_OK) {
+            return st;
+        }
+        st = cfw_metrics_renderf(out, "%s_sum %lld\n", snap->name,
+                                 (long long)snap->sum);
+        if (st != CFW_OK) {
+            return st;
+        }
+        return cfw_metrics_renderf(out, "%s_count %llu\n", snap->name,
+                                   (unsigned long long)total);
+    }
+}
+
+cfw_status_t cfw_metrics_prometheus_render(cfw_metrics_t *metrics,
+                                           cfw_buffer_t *out)
+{
+    cfw_metrics_render_ctx_t ctx;
+
+    if (metrics == NULL || out == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    ctx.out = out;
+    return cfw_metrics_visit(metrics, cfw_metrics_render_visit, &ctx);
 }

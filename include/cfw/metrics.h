@@ -3,6 +3,7 @@
 #ifndef CFW_METRICS_H
 #define CFW_METRICS_H
 
+#include <cfw/buffer.h>
 #include <cfw/http.h>
 #include <cfw/status.h>
 
@@ -154,6 +155,22 @@ CFW_API cfw_status_t cfw_metrics_http_observe(cfw_metrics_t *metrics,
                                              int64_t duration_ns,
                                              uint64_t request_bytes,
                                              uint64_t response_bytes);
+
+/* --- Prometheus text exposition (Phase 13) --- */
+
+/* Appends the Prometheus text exposition format (0.0.4) for every
+ * registered instrument to `out`. Counter/gauge instruments emit one
+ * sample each; histograms emit cumulative `le` buckets (the implicit
+ * +Inf bucket equals the total observation count), `_sum`, and
+ * `_count`. Instrument names are already validated to the Prometheus
+ * metric-name grammar, so no escaping is needed; there are no labels
+ * by design — cardinality cannot grow at render time.
+ *
+ * `out` must be initialized (cfw_buffer_init) and is appended to,
+ * never cleared. Returns CFW_OK, or CFW_ERROR_NOMEM when the buffer
+ * cannot grow. */
+CFW_API cfw_status_t cfw_metrics_prometheus_render(
+    cfw_metrics_t *metrics, cfw_buffer_t *out);
 
 #ifdef __cplusplus
 }

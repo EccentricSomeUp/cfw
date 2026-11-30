@@ -4,6 +4,7 @@
 
 #include "test_harness.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct cfw_test_collect {
@@ -323,10 +324,85 @@ static int test_metrics_http_observe(void)
     return 0;
 }
 
+/* Prometheus text exposition: TYPE lines, scalar samples, and
+ * cumulative histogram buckets including +Inf/_sum/_count. */
+static int test_metrics_prometheus_render(void)
+{
+    cfw_metrics_t *m = NULL;
+    cfw_metric_id_t counter = CFW_METRIC_ID_INVALID;
+    cfw_metric_id_t gauge = CFW_METRIC_ID_INVALID;
+    cfw_metric_id_t hist = CFW_METRIC_ID_INVALID;
+    static const int64_t bounds[] = {10, 100};
+    cfw_buffer_t out;
+
+    CFW_TEST_ASSERT_EQ(cfw_metrics_create(NULL, &m), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_register(m, CFW_METRIC_COUNTER,
+                                            "req_total", NULL, 0,
+                                            &counter),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_register(m, CFW_METRIC_GAUGE,
+                                            "in_flight", NULL, 0, &gauge),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_register(m, CFW_METRIC_HISTOGRAM,
+                                            "lat_ms", bounds, 2, &hist),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_counter_add(m, counter, 42), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_gauge_set(m, gauge, 7), CFW_OK);
+    /* Observations: 5 (<=10), 50 (<=100), 500 (>100). */
+    CFW_TEST_ASSERT_EQ(cfw_metrics_histogram_observe(m, hist, 5),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_histogram_observe(m, hist, 50),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_histogram_observe(m, hist, 500),
+                       CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(cfw_buffer_init(&out), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_prometheus_render(m, &out), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_prometheus_render(NULL, &out),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_prometheus_render(m, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* buffer is not NUL-terminated; copy for strstr checks. */
+    {
+        char *text = (char *)malloc(out.size + 1);
+        CFW_TEST_ASSERT_TRUE(text != NULL);
+        memcpy(text, out.data, out.size);
+        text[out.size] = '\0';
+
+        CFW_TEST_ASSERT_TRUE(strstr(text, "# TYPE req_total counter\n") !=
+                             NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text, "req_total 42\n") != NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text, "# TYPE in_flight gauge\n") !=
+                             NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text, "in_flight 7\n") != NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text, "# TYPE lat_ms histogram\n") !=
+                             NULL);
+        /* Cumulative buckets: <=10 -> 1, <=100 -> 2, +Inf -> 3. */
+        CFW_TEST_ASSERT_TRUE(strstr(text,
+                                    "lat_ms_bucket{le=\"10\"} 1\n") !=
+                             NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text,
+                                    "lat_ms_bucket{le=\"100\"} 2\n") !=
+                             NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text,
+                                    "lat_ms_bucket{le=\"+Inf\"} 3\n") !=
+                             NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text, "lat_ms_sum 555\n") != NULL);
+        CFW_TEST_ASSERT_TRUE(strstr(text, "lat_ms_count 3\n") != NULL);
+        free(text);
+    }
+
+    cfw_buffer_free(&out);
+    cfw_metrics_destroy(m);
+    return 0;
+}
+
 const cfw_test_case cfw_test_metrics_cases[] = {
     {"metrics_counter_gauge", test_metrics_counter_gauge},
     {"metrics_histogram", test_metrics_histogram},
     {"metrics_names_and_capacity", test_metrics_names_and_capacity},
     {"metrics_http_observe", test_metrics_http_observe},
+    {"metrics_prometheus_render", test_metrics_prometheus_render},
     {NULL, NULL},
 };

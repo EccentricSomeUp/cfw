@@ -12,6 +12,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `cfw_metrics_prometheus_render` (Phase 13): renders every registered
+  instrument in the Prometheus text exposition format — TYPE lines,
+  scalar samples, and cumulative histogram `le` buckets with
+  `+Inf`/`_sum`/`_count` — appended into a caller `cfw_buffer_t`.
+  Cardinality stays bounded by construction: no labels, names
+  validated at registration.
 - Zero-copy static-file bodies via `sendfile(2)` (ADR 0090):
   `cfw_net_sendfile` in `cfw/net.h` moves file pages directly to the
   socket on Linux (other platforms return `CFW_ERROR_UNAVAILABLE`);
