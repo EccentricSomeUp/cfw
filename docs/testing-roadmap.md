@@ -26,8 +26,9 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   re-discovering `\r\n`, chunked framing, and WebSocket opcodes. ~~Provide
   libFuzzer dictionaries per target~~ **Done:** `tests/fuzz/dicts/` ships
   per-family dictionaries (http, ws, uri, multipart, static) and
-  `tests/fuzz/run.sh` wires them into `-dict=` runs under libFuzzer,
-  with standalone-driver corpus replay on non-Clang toolchains.
+  `tests/fuzz/run.sh` and the `fuzz` CI matrix job wire them into
+  `-dict=` runs under libFuzzer, with standalone-driver corpus replay
+  on non-Clang toolchains.
   ~~Remaining: custom mutators that splice valid grammar fragments —
   valid prefixes with mutated tails reach deeper parser states faster.~~
   **Done (ADR 0104):** `tests/fuzz/fuzz_mutate.c` ships

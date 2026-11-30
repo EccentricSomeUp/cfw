@@ -160,12 +160,19 @@ jobs:
         run: cmake --build --preset fuzz --target cfw_fuzz_${{ matrix.target }}
 
       - name: Fuzz ${{ matrix.target }}
-        run: >
-          mkdir -p build/fuzz/artifacts &&
-          ./build/fuzz/tests/cfw_fuzz_${{ matrix.target }}
-          -max_total_time=120 -max_len=4096 -rss_limit_mb=2048
-          -artifact_prefix=build/fuzz/artifacts/
-          tests/fuzz/corpus
+        run: |
+          mkdir -p build/fuzz/artifacts
+          dict=""
+          case "${{ matrix.target }}" in
+            http|http1_conn|http_client|head_reader) dict=tests/fuzz/dicts/http.dict ;;
+            ws_proto|ws_client|ws_server) dict=tests/fuzz/dicts/ws.dict ;;
+            uri|query) dict=tests/fuzz/dicts/uri.dict ;;
+            multipart) dict=tests/fuzz/dicts/multipart.dict ;;
+            static) dict=tests/fuzz/dicts/static.dict ;;
+          esac
+          args="-max_total_time=120 -max_len=4096 -rss_limit_mb=2048 -print_final_stats=1 -artifact_prefix=build/fuzz/artifacts/"
+          if [ -n "$dict" ]; then args="$args -dict=$dict"; fi
+          ./build/fuzz/tests/cfw_fuzz_${{ matrix.target }} $args tests/fuzz/corpus
 
   # Windows corpus replay (ADR 0077): no libFuzzer on MSVC, so the fuzz
   # preset builds the standalone driver binaries; this job replays the
