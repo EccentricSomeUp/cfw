@@ -363,9 +363,10 @@ The "first" and "then" items from `docs/testing-roadmap.md`:
   TLS handshake/read/write failure legs.
 - TLS interop battery covering ALPN, resumption, kTLS engagement, and
   error-path behavior across supported OpenSSL versions.
-- Mutation testing, branch-coverage gates, and the
-  audit-catalog→test matrix mapping every `docs/security/audit-catalog.md`
-  entry to covering tests.
+- Mutation testing and branch-coverage gates.
+- Audit-catalog→test matrix mapping every
+  `docs/security/audit-catalog.md` entry to covering tests — met
+  (`docs/security/audit-test-matrix.md`).
 - Targeted test selection: `quick`/`full` preset tiers and
   change→test mapping so local runs scale with the diff.
 
