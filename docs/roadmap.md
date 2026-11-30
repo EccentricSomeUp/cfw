@@ -412,6 +412,18 @@ ADR-gated picks from `docs/long-term-vision.md`. Likely candidates:
 - Embedded profile (`CFW_PROFILE=embedded`: no threads, static arena,
   polling-only) and pluggable persistence contracts — evaluate against
   the "secure core" boundary before committing.
+- Protocol breadth spikes from the extended vision doc: Server-Sent
+  Events, a gRPC feasibility study on the existing HTTP/2 stack, and
+  non-HTTP protocol modules (MQTT/RESP-class) on the pollset core.
+- Developer-experience candidates: `cfw` CLI (`init`/`dev`/`bench`/
+  `doctor`), `cfw-gen` codegen, and single-file amalgamation — evaluate
+  maintenance cost against adoption benefit.
+- Modularity candidates: feature-composed CMake object libraries,
+  pluggable TLS/crypto/session-store backends, a composition-root mount
+  API, and a versioned plugin ABI — each gated on its own ADR.
+- Security-surface candidates: declarative WAF-style request filtering,
+  authN primitives (JWT/mTLS identity), request signing/cert pinning,
+  and the "paranoid mode" preset — primitives only, no policy engines.
 - QUIC/HTTP3, WASM middleware hosting, and eBPF hooks remain research
   spikes unless an ADR commits them; each carries dependency and
   sandboxing review obligations.

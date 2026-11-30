@@ -63,6 +63,35 @@ its core.
   artifacts, published SBOMs, and a public audit ledger linking every
   `audits/` entry to release tags — extending phase 11 from documentation
   into verifiable artifacts.
+- **Declarative request-filtering policies.** WAF-style rules — method
+  allowlists, header policies, payload-size caps, pattern blocks,
+  per-IP/subnet connection budgets, and configurable slowloris defenses —
+  expressed as data and enforced in the dispatch pipeline rather than as
+  application code. Composes with, but does not replace, the existing
+  rate-limit and security-headers modules.
+- **Authentication primitives, not policy.** JWT validation, bearer-token
+  backends, and mTLS-identity-to-role mapping as opt-in modules built on
+  `cfw_signed`/`cfw_crypto`. The authorization-*engine* non-goal stands;
+  these are validation primitives applications compose into their own
+  policy.
+- **Request signing and certificate pinning.** mTLS client-cert pinning,
+  request-signing helpers, and a bundled "paranoid mode" preset composing
+  security headers, CSRF, size limits, timeouts, and rate limits into one
+  opt-in profile.
+- **Constant-time toolkit.** Extend `cfw_crypto`/`cfw_codec` into an
+  audited constant-time surface (compare, select, decode) and evaluate
+  AES-NI/AVX-accelerated paths behind runtime dispatch where the added
+  complexity is reviewable.
+- **Spec conformance suite.** Auto-generated RFC 9110/9112/7540/6455/9113
+  test vectors plus a published conformance badge per release — evidence
+  for the assurance claims rather than claims themselves. Overlaps the
+  HTTP/1.1 conformance battery in `docs/testing-roadmap.md`; scope it to
+  cover HTTP/2, WebSocket, and HPACK too.
+- **Capability sandboxing.** An optional seccomp/pledge-style restriction
+  profile for handler processes or plugins (Linux-first), extending the
+  "secure core" story to deployments running untrusted code.
+- **Crash reporting.** Opt-in minimal backtrace on fatal signals with
+  symbolization hints; disabled by default and zero-cost on the hot path.
 
 ## Performance and operations
 
@@ -84,6 +113,26 @@ its core.
 - **Pluggable persistence contracts.** Not an ORM or job queue (out of
   scope), but minimal key-value/session-store interfaces so opt-in modules
   (sessions, rate-limit stores, cache) can share one contract.
+- **SIMD parsing paths.** SSE4.2/AVX2 with runtime dispatch and a pure-C
+  fallback for header parsing, URL decoding, and other measured hot loops.
+  Gated on benchmarks proving the win; never required for correctness.
+- **Prefork / multi-process workers.** Extend the SO_REUSEPORT +
+  fd-passing groundwork (ADRs 0056, 0107, 0108) to true prefork with
+  shared-nothing workers for vertical scaling without threads. Per-worker
+  arenas and connection migration remain the open tail from phase 13.
+- **Per-request arena discipline.** Formalize arena-reset-per-request
+  semantics so handlers never free individually — Go-style lifetimes
+  without a GC, auditable by construction.
+- **Adaptive tuning.** Auto-tune worker count, buffer sizes, and timeouts
+  from observed load, with every knob remaining explicitly overridable.
+- **Kernel-bypass research.** AF_XDP/DPDK-style raw paths as a bounded
+  `cfw_net_raw` moonshot spike only — likely never a supported backend,
+  but cheap to evaluate behind the existing net seam.
+- **TLS hardening track.** TLS 1.3-only profiles, post-quantum key
+  exchange (ML-KEM hybrids), OCSP stapling, certificate-transparency
+  integration, and mTLS workload identity (SPIFFE/SPIRE-style ID parsing,
+  certificate rotation without listener restart). "Post-quantum-ready by
+  default" is a headline claim if it lands.
 
 ## Ecosystem and reach
 
@@ -107,6 +156,88 @@ its core.
   canonical example of composing client, router, middleware, and TLS —
   documentation value beyond the feature itself.
 
+## Protocol and application breadth
+
+- **gRPC server and client.** The HTTP/2 stack already provides framing,
+  HPACK, trailers, and bidirectional streams; the open work is proto-file
+  loading plus codegen or reflection-based service descriptors. No C
+  framework does this well today.
+- **Non-HTTP protocol modules.** MQTT, NATS, AMQP, and Redis RESP on the
+  same pollset/event-loop core — proof that the framework is not
+  HTTP-only. Each is its own ADR with its own audit surface.
+- **Server-Sent Events.** Nearly free given pull-style bodies and
+  streaming responses; large payoff for dashboards and streaming
+  endpoints that few C frameworks bother to support.
+- **WebTransport.** A natural pair with QUIC; revisit only after a QUIC
+  ADR commits to a transport.
+- **FastCGI / uwsgi / SCGI client mode.** Lets `cfw` sit in front of
+  PHP/Python applications as a fast reverse-proxy backend without owning
+  their runtimes.
+- **Router parity.** Path-pattern matching beyond the current route
+  table, host-based virtual hosting, and method+version negotiation —
+  decide whether `cfw_route_t` extends or a layer sits above it.
+- **Route DSL / configuration-as-code.** A declarative route schema
+  compiled at startup into the existing route table; the runtime API
+  stays canonical and the DSL is a convenience, never a second router.
+- **Reverse-proxy depth.** The ADR 0088–0112 stack already covers pools,
+  health checks, retries, load balancing, and HTTP/2 upstreams; remaining
+  candidates are consistent-hashing and circuit-breaker policies as
+  opt-in schedulers.
+- **Long-polling and resumable-upload helpers.** Complements the ADR 0087
+  range parsing; protocol state (for example tus) stays application-side
+  unless demonstrated demand justifies a module.
+- **GraphQL / typed-RPC adapters.** Surfaced by the brainstorm but
+  currently explicit non-goals; adopting either requires an intentional
+  boundary revision, not a quiet addition.
+
+## Modularity, distribution, and developer experience
+
+- **Feature-composed builds.** CMake object libraries per subsystem
+  (`cfw_http2`, `cfw_tls`, `cfw_ws`, `cfw_proxy`) so consumers link only
+  what they need; separately versioned satellite components must be
+  weighed against the single-ABI policy before any commitment.
+- **Pluggable backend contracts.** TLS providers beyond OpenSSL
+  (mbedTLS, wolfSSL, BearSSL), a crypto-provider vtable, and
+  session-store backends (cookie/file/SQLite/Redis) behind stable
+  internal contracts — one approved backend first, interchangeability as
+  the growth path, per the existing policy.
+- **Composition root API.** A `cfw_app_t`-style mount surface
+  (`cfw_mount_http2(app)`, `cfw_mount_static(app, ".")`) expressing
+  opt-in features declaratively, with dead-code elimination for unused
+  modules.
+- **Single-file distribution.** A `tools/` amalgamation script producing
+  `cfw.c`/`cfw.h` for non-CMake embedders, with generated output verified
+  against the real build in CI.
+- **Plugin/module ABI.** A versioned third-party module interface for
+  handlers, middleware, log sinks, and stores. Must respect the frozen
+  ABI rules; needs its own ADR before any commitment.
+- **Developer CLI.** A `cfw` tool with `init`, `new`, `dev`
+  (watch+rebuild+reload), `bench`, `tls cert`, and `doctor` (compiler,
+  TLS, and kernel capability checks). Ergonomics is the top adoption
+  barrier for C frameworks.
+- **Code generation.** A `cfw-gen` tool turning route annotations or an
+  IDL into dispatch boilerplate — optional, never required.
+- **Language bindings.** Extend the Rust/Go/Python candidate set with
+  C++ and possibly Python-via-CFFI or Node-via-N-API; bindings must
+  preserve ownership and lifetime contracts exactly and stay generated,
+  never hand-maintained forks.
+- **Packaging and developer experience.** pkg-config, vcpkg/conan
+  recipes, distro packaging, a compile_commands-friendly layout, and an
+  examples gallery that CI builds and smoke-tests end to end.
+- **Operational surface.** Structured logging sinks (JSON/syslog/file
+  rotation), a Prometheus exposition endpoint (histograms and labels
+  must respect the no-cardinality-bomb rule), built-in
+  health/readiness/liveness middleware, TOML configuration with env
+  overrides validated by `cfw doctor`, and opt-in crash backtraces.
+- **Interop proof.** The Autobahn test suite for WebSocket plus
+  h2load/wrk/vegeta legs in the benchmark harness, run in CI.
+- **Platform expansion.** *BSD, illumos, and macOS kqueue paths behind
+  `platform.h`, evaluated per the platform-matrix process.
+- **Moonshots.** Capability-secured multi-tenant hosting (per-app
+  resource budgets, filesystem jails, syscall filtering), a CDN-style
+  cache with surrogate keys (distinct from the RFC 9111 module), and
+  rr-compatible time-travel debugging build modes.
+
 ## Explicit non-goals
 
 The boundary in `docs/roadmap.md` still applies: no authentication/
@@ -114,7 +245,10 @@ authorization policy engines, ORM or persistence policy, templating,
 GraphQL/RPC adapters, admin UIs, durable job queues, internationalization,
 or CMS/payment/search integrations. Wild ideas that fit are the ones that
 extend primitives, transports, assurance, and operability; ideas that embed
-application policy do not.
+application policy do not. Brainstorm items that collide with this list —
+templating, GraphQL, typed-RPC, authorization engines — are recorded above
+for completeness but require an explicit boundary-revision ADR before any
+work begins.
 
 ## Evaluation criteria
 
