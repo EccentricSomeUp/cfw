@@ -3,6 +3,7 @@
 #ifndef CFW_HTTP_ASYNC_H
 #define CFW_HTTP_ASYNC_H
 
+#include <cfw/buffer.h>
 #include <cfw/http.h>
 #include <cfw/net.h>
 #include <cfw/pollset.h>
@@ -102,6 +103,21 @@ typedef struct cfw_http_async_options {
  * views (head fields, body) point into client-owned storage and are
  * valid ONLY for the duration of the callback — copy anything that
  * must outlive it. */
+/* Detached upgraded connection (ADR 0102): populated in
+ * cfw_http_async_result_t.upgrade when a request with
+ * upgrade_protocol receives a 101 response. Ownership of all three
+ * members transfers to the caller at the done callback: close fd
+ * with cfw_fd_close, destroy tls with cfw_tls_conn_destroy when
+ * non-NULL, and cfw_buffer_free pending. pending holds bytes already
+ * read past the 101 head (early protocol frames) — drain it before
+ * reading the socket. For TLS upstreams perform record I/O through
+ * cfw_tls_read/cfw_tls_write on tls, never raw fd I/O. */
+typedef struct {
+    cfw_fd_t fd;
+    cfw_tls_conn_t *tls;
+    cfw_buffer_t pending;
+} cfw_http_async_upgrade_t;
+
 typedef struct cfw_http_async_result {
     /* CFW_OK when a complete response was received (check
      * head.status_code for the HTTP status — any code is "success"
@@ -117,6 +133,12 @@ typedef struct cfw_http_async_result {
     cfw_strview_t body;
     /* Total decoded body bytes delivered (to sink or buffer). */
     uint64_t body_bytes;
+    /* Detached transport when the request set upgrade_protocol and
+     * the response was 101 Switching Protocols (ADR 0102); invalid
+     * otherwise — check head.status_code == 101 and the request's
+     * upgrade_protocol. Ownership transfers at the callback; see
+     * cfw_http_async_upgrade_t. */
+    cfw_http_async_upgrade_t upgrade;
 } cfw_http_async_result_t;
 
 typedef void (*cfw_http_async_done_fn)(void *user,
@@ -220,6 +242,14 @@ typedef struct cfw_http_async_request {
     cfw_http_async_body_source_fn body_source;
     void *body_source_user;
     cfw_http_async_body_mode_t body_mode;
+    /* Upgrade passthrough (ADR 0102), appended for ABI
+     * compatibility. When non-NULL it must be an HTTP token (e.g.
+     * "websocket", <= 64 bytes) sent as the generated
+     * `Upgrade: <value>` header together with `Connection: Upgrade`;
+     * a 101 response then detaches the transport into
+     * result.upgrade instead of delivering a body. NULL disables —
+     * 101 responses are then treated as ordinary responses. */
+    const char *upgrade_protocol;
 } cfw_http_async_request_t;
 
 /* Allocates a client. Returns CFW_ERROR_INVALID_ARGUMENT for NULL

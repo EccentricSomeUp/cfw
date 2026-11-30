@@ -62,6 +62,12 @@ typedef struct {
     size_t body_len;
     uint64_t body_bytes;
     int calls;
+    /* Upgrade handoff (ADR 0102): ownership moves here from
+     * result.upgrade; the test must cfw_fd_close / cfw_buffer_free. */
+    int upg_valid;
+    cfw_fd_t upg_fd;
+    cfw_tls_conn_t *upg_tls;
+    cfw_buffer_t upg_pending;
 } cfw_test_result_t;
 
 static void cfw_test_done(void *user, const cfw_http_async_result_t *result)
@@ -80,6 +86,12 @@ static void cfw_test_done(void *user, const cfw_http_async_result_t *result)
             memcpy(r->body, result->body.data, keep);
             r->body[keep] = '\0';
             r->body_len = keep;
+        }
+        if (cfw_fd_valid(&result->upgrade.fd)) {
+            r->upg_fd = result->upgrade.fd;
+            r->upg_tls = result->upgrade.tls;
+            r->upg_pending = result->upgrade.pending;
+            r->upg_valid = 1;
         }
     }
     atomic_store_explicit(&r->done, 1, memory_order_release);
@@ -1323,6 +1335,89 @@ cleanup:
     return rc;
 }
 
+static int cfw_test_http_async_upgrade(void)
+{
+    cfw_test_httpd_t httpd;
+    cfw_thread_t thread;
+    cfw_http_async_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http_async_request_t req;
+    cfw_test_result_t result;
+    int rc = 1;
+
+    memset(&httpd, 0, sizeof(httpd));
+    /* 101 head followed by early protocol bytes in the same write;
+     * the scripted server closes after responding, so the detached
+     * fd sees EOF — fine for a handoff test. */
+    httpd.responses[0] =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: echo\r\n"
+        "Connection: Upgrade\r\n"
+        "\r\n"
+        "EARLY-FRAME";
+    httpd.response_count = 1;
+    CFW_HA_ASSERT(cfw_test_httpd_start(&httpd) == CFW_OK);
+    CFW_HA_ASSERT(cfw_thread_create(&thread, cfw_test_httpd_run,
+                                      &httpd) == CFW_OK);
+
+    CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_make_client(&client, 4, 16) == CFW_OK);
+
+    memset(&result, 0, sizeof(result));
+    atomic_init(&result.done, 0);
+    memset(&req, 0, sizeof(req));
+    req.remote = &addr;
+    req.host = "example.test";
+    req.method = CFW_HTTP_METHOD_GET;
+    req.target = "/ws";
+    req.upgrade_protocol = "websocket";
+    req.done = cfw_test_done;
+    req.user = &result;
+
+    /* upgrade_protocol must be a token. */
+    {
+        cfw_http_async_request_t bad = req;
+        bad.upgrade_protocol = "not a token";
+        CFW_HA_ASSERT_EQ(cfw_http_async_perform(client, &bad),
+                         CFW_ERROR_INVALID_ARGUMENT);
+        bad.upgrade_protocol = "";
+        CFW_HA_ASSERT_EQ(cfw_http_async_perform(client, &bad),
+                         CFW_ERROR_INVALID_ARGUMENT);
+    }
+
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &result.done) == 0);
+
+    CFW_HA_ASSERT(result.calls == 1);
+    CFW_HA_ASSERT(result.status == CFW_OK);
+    CFW_HA_ASSERT_EQ(result.status_code, 101);
+    /* The detached transport is owned by the test now. */
+    CFW_HA_ASSERT(result.upg_valid == 1);
+    CFW_HA_ASSERT(cfw_fd_valid(&result.upg_fd));
+    CFW_HA_ASSERT(result.upg_tls == NULL);
+    /* Bytes past the 101 head were captured as pending. */
+    CFW_HA_ASSERT(result.upg_pending.size >= 11);
+    CFW_HA_ASSERT(memcmp(result.upg_pending.data, "EARLY-FRAME", 11) ==
+                  0);
+    /* Generated upgrade headers reached the server. */
+    CFW_HA_ASSERT(strstr(httpd.capture, "upgrade: websocket") != NULL);
+    CFW_HA_ASSERT(strstr(httpd.capture, "connection: Upgrade") !=
+                  NULL);
+    rc = 0;
+
+cleanup:
+    if (result.upg_valid) {
+        if (result.upg_tls != NULL) {
+            cfw_tls_conn_destroy(result.upg_tls);
+        }
+        cfw_buffer_free(&result.upg_pending);
+        cfw_fd_close(&result.upg_fd);
+    }
+    cfw_http_async_client_destroy(client);
+    cfw_test_httpd_stop(&httpd, &thread);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_async_tls_get(void);
 #endif
@@ -1357,6 +1452,7 @@ const cfw_test_case cfw_test_http_async_cases[] = {
      cfw_test_http_async_body_source_timeout},
     {"http_async_body_source_validation",
      cfw_test_http_async_body_source_validation},
+    {"http_async_upgrade", cfw_test_http_async_upgrade},
 #if CFW_HAVE_TLS
     {"http_async_tls_get", cfw_test_http_async_tls_get},
 #endif

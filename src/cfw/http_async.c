@@ -130,6 +130,15 @@ typedef struct cfw_ha_conn {
     int body_source_done;
     int body_source_paused;
 
+    /* Upgrade detach staging (ADR 0102): populated when a 101 head
+     * arrives on an upgrade_protocol request; cfw_ha_conn_finish
+     * moves it into result.upgrade and clears it here so release
+     * never double-frees. */
+    cfw_fd_t upg_fd;
+    cfw_tls_conn_t *upg_tls;
+    cfw_buffer_t upg_pending;
+    int upg_valid;
+
     /* Keep-alive pooling (ADR 0095). While IDLE the request snapshot
      * pointers may dangle, so the pool key is copied: remote address
      * value, owned host string, and the tls_ctx pointer identity. */
@@ -293,6 +302,7 @@ static void cfw_ha_conn_release(cfw_http_async_client_t *client,
     cfw_buffer_free(&conn->sink_hold);
     cfw_buffer_free(&conn->body_src);
     cfw_buffer_free(&conn->body_pending);
+    cfw_buffer_free(&conn->upg_pending);
     free(conn->idle_host);
     conn->idle_host = NULL;
     if (conn->reader_ready) {
@@ -427,6 +437,7 @@ static void cfw_ha_conn_reset_io(cfw_ha_conn_t *conn)
     conn->body_produced = 0;
     conn->body_source_done = 0;
     conn->body_source_paused = 0;
+    conn->upg_valid = 0;
     if (conn->reader_ready) {
         cfw_http_head_reader_reset(&conn->reader);
     }
@@ -497,8 +508,21 @@ static void cfw_ha_conn_finish(cfw_http_async_client_t *client,
         return;
     }
     memset(&result, 0, sizeof(result));
+    cfw_fd_init(&result.upgrade.fd);
     result.status = status;
     result.body_bytes = conn->body_bytes;
+    if (conn->upg_valid) {
+        /* Hand the detached transport to the caller and clear the
+         * staging copies so release cannot close/free them. */
+        result.upgrade.fd = conn->upg_fd;
+        result.upgrade.tls = conn->upg_tls;
+        result.upgrade.pending = conn->upg_pending;
+        conn->upg_tls = NULL;
+        memset(&conn->upg_pending, 0, sizeof(conn->upg_pending));
+        cfw_buffer_init(&conn->upg_pending);
+        cfw_fd_init(&conn->upg_fd);
+        conn->upg_valid = 0;
+    }
     if (status == CFW_OK) {
         result.head = conn->resp_head;
         if (conn->req.body_sink == NULL && conn->body_acc.size != 0) {
@@ -667,10 +691,12 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
 {
     cfw_buffer_t authority;
     cfw_http_header_t *headers_all = NULL;
-    size_t total_headers = conn->req.header_count + 4;
+    size_t total_headers = conn->req.header_count +
+                           (conn->req.upgrade_protocol != NULL ? 5 : 4);
     cfw_strview_t host_value;
     cfw_strview_t ua_value;
     cfw_strview_t cl_value;
+    cfw_strview_t upg_value;
     cfw_strview_t framing_name;
     cfw_strview_t framing_value;
     cfw_strview_t conn_value;
@@ -710,13 +736,20 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
         cl_value.size = (size_t)cl_len;
     }
     {
-        cfw_strview_t hn, un, xn;
+        cfw_strview_t hn, un, xn, upn;
         cfw_strview_from_cstr(&hn, "host");
         cfw_strview_from_cstr(&un, "user-agent");
         cfw_strview_from_cstr(&xn, "connection");
-        cfw_strview_from_cstr(&conn_value,
-                              conn->send_keep_alive ? "keep-alive"
-                                                    : "close");
+        cfw_strview_from_cstr(&upn, "upgrade");
+        if (conn->req.upgrade_protocol != NULL) {
+            upg_value.data = conn->req.upgrade_protocol;
+            upg_value.size = strlen(conn->req.upgrade_protocol);
+            cfw_strview_from_cstr(&conn_value, "Upgrade");
+        } else {
+            cfw_strview_from_cstr(&conn_value,
+                                  conn->send_keep_alive ? "keep-alive"
+                                                        : "close");
+        }
         if (conn->req.body_source != NULL &&
             conn->req.body_mode == CFW_HTTP_ASYNC_BODY_CHUNKED) {
             cfw_strview_from_cstr(&framing_name, "transfer-encoding");
@@ -736,8 +769,15 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
         }
         headers_all[2 + conn->req.header_count].name = framing_name;
         headers_all[2 + conn->req.header_count].value = framing_value;
-        headers_all[3 + conn->req.header_count].name = xn;
-        headers_all[3 + conn->req.header_count].value = conn_value;
+        if (conn->req.upgrade_protocol != NULL) {
+            headers_all[3 + conn->req.header_count].name = upn;
+            headers_all[3 + conn->req.header_count].value = upg_value;
+            headers_all[4 + conn->req.header_count].name = xn;
+            headers_all[4 + conn->req.header_count].value = conn_value;
+        } else {
+            headers_all[3 + conn->req.header_count].name = xn;
+            headers_all[3 + conn->req.header_count].value = conn_value;
+        }
     }
 
     {
@@ -902,6 +942,31 @@ static cfw_status_t cfw_ha_deliver(cfw_ha_conn_t *conn, const void *data,
 /* Protocol state machine                                              */
 /* ------------------------------------------------------------------ */
 
+/* Moves the live transport out of the conn slot for an upgraded
+ * connection (ADR 0102): unconsumed input bytes become
+ * conn->upg_pending, fd and tls are detached so cfw_ha_conn_release
+ * cannot close them, and conn->upg_valid marks the handoff for
+ * cfw_ha_conn_finish. */
+static void cfw_ha_conn_detach_upgrade(cfw_ha_conn_t *conn)
+{
+    size_t leftover = conn->in.size - conn->in_pos;
+
+    if (conn->in_pos > 0 && leftover > 0) {
+        memmove(conn->in.data, conn->in.data + conn->in_pos, leftover);
+    }
+    conn->in.size = leftover;
+    conn->in_pos = 0;
+    conn->upg_pending = conn->in;
+    memset(&conn->in, 0, sizeof(conn->in));
+    cfw_buffer_init(&conn->in);
+
+    conn->upg_tls = conn->tls;
+    conn->tls = NULL;
+    conn->upg_fd = conn->fd;
+    cfw_fd_init(&conn->fd);
+    conn->upg_valid = 1;
+}
+
 /* Advances the response-head state. Returns CFW_OK when the head was
  * consumed (state moved to BODY or the request finished via
  * cfw_ha_conn_finish), CFW_ERROR_WOULDBLOCK when more socket data is
@@ -975,6 +1040,20 @@ static cfw_status_t cfw_ha_head_step(cfw_http_async_client_t *client,
             continue;
         }
 
+        if (conn->resp_head.status_code == 101 &&
+            conn->req.upgrade_protocol != NULL) {
+            /* Upgraded connection (ADR 0102): detach the transport;
+             * body_step finishes the request immediately via the
+             * upg_valid short-circuit. head_sink is skipped — done
+             * receives the full response head. */
+            cfw_ha_conn_detach_upgrade(conn);
+            /* input_closed keeps cfw_ha_response_poolable from
+             * parking the slot; finish releases it instead. */
+            conn->input_closed = 1;
+            conn->state = CFW_HA_READING_BODY;
+            return CFW_OK;
+        }
+
         st = cfw_http_response_framing(&conn->resp_head,
                                        conn->req.method,
                                        &conn->framing);
@@ -1006,6 +1085,12 @@ static cfw_status_t cfw_ha_body_step(cfw_http_async_client_t *client,
     cfw_status_t st;
 
     *finished = 0;
+    if (conn->upg_valid) {
+        /* Detached upgrade transport (ADR 0102): no body to read;
+         * finish hands result.upgrade to the caller. */
+        *finished = 1;
+        return CFW_OK;
+    }
     if (conn->sink_paused) {
         /* Held chunk not yet accepted; only sink_resume clears this. */
         return CFW_ERROR_WOULDBLOCK;
@@ -2004,6 +2089,27 @@ cfw_status_t cfw_http_async_perform(
         if (request->headers[i].name.data == NULL ||
             cfw_ha_name_is_forbidden(&request->headers[i].name)) {
             return CFW_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    if (request->upgrade_protocol != NULL) {
+        /* RFC 9110 token: 1-64 chars of ALPHA / DIGIT /
+         * "!#$%&'*+-.^_`|~". */
+        size_t ulen = strlen(request->upgrade_protocol);
+        size_t u;
+        if (ulen == 0 || ulen > 64) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        for (u = 0; u < ulen; u++) {
+            unsigned char c = (unsigned char)request->upgrade_protocol[u];
+            int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') ||
+                     c == '!' || c == '#' || c == '$' || c == '%' ||
+                     c == '&' || c == '\'' || c == '*' || c == '+' ||
+                     c == '-' || c == '.' || c == '^' || c == '_' ||
+                     c == '`' || c == '|' || c == '~';
+            if (!ok) {
+                return CFW_ERROR_INVALID_ARGUMENT;
+            }
         }
     }
     if (client->pending_count >= client->max_pending) {

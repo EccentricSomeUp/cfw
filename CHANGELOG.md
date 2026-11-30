@@ -12,6 +12,15 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Upgraded-connection passthrough primitive (ADR 0102, phase A):
+  `cfw_http_async_request_t` gains `upgrade_protocol`; when set, the
+  client generates `Connection: Upgrade` + `Upgrade: <token>` and a
+  `101 Switching Protocols` response detaches the transport into
+  `cfw_http_async_result_t.upgrade` (`fd`, optional `tls`, and
+  `pending` bytes read past the head) instead of entering body
+  delivery. Ownership transfers to the done callback; the conn slot
+  is released without pooling. Proxy-side tunnel integration lands
+  separately.
 - Active upstream health probes for `cfw_http_proxy_t` (ADR 0101):
   opt-in `health_check_path`/`health_check_interval`/
   `health_check_timeout` options send periodic `GET` probes through
