@@ -14,16 +14,17 @@
  * This is a manual measurement tool, not a pass/fail test; numbers are
  * only meaningful when comparing builds on the same machine.
  *
- * Usage: cfw_bench [requests] [warmup] [workers] [tls]
+ * Usage: cfw_bench [requests] [warmup] [workers] [mode]
  *   requests  measured exchanges per client (default 20000)
  *   warmup    unmeasured exchanges per client first (default 1000)
  *   workers   server threads / client threads (default 1; >1 requires
  *             SO_REUSEPORT)
- *   tls       "tls" runs the same measurement over HTTPS; requires a
+ *   mode      "tls" runs the same measurement over HTTPS (requires a
  *             CFW_ENABLE_TLS build and CFW_BENCH_TLS_CERT /
- *             CFW_BENCH_TLS_KEY (default server.crt/server.key).
- *             Handshakes happen once per client before warmup, so the
- *             numbers reflect steady-state TLS throughput.
+ *             CFW_BENCH_TLS_KEY, default server.crt/server.key);
+ *             "static" serves a generated 256 KiB file through
+ *             cfw_static with sendfile enabled (ADR 0090) instead of
+ *             the dynamic /bench handler.
  *
  * POSIX only (uses the private socket layer like the unit tests).
  */
@@ -70,7 +71,16 @@ typedef struct {
     int failed;
 } cfw_bench_client;
 
+#define CFW_BENCH_STATIC_REQUEST                                             \
+    "GET /static/blob.bin HTTP/1.1\r\n"                                      \
+    "Host: bench\r\n"                                                        \
+    "\r\n"
+#define CFW_BENCH_STATIC_SIZE (256u * 1024u)
+
 static char cfw_bench_body[CFW_BENCH_BODY_SIZE];
+static const char *cfw_bench_request = CFW_BENCH_REQUEST;
+static size_t cfw_bench_request_len = sizeof(CFW_BENCH_REQUEST) - 1;
+static int cfw_bench_use_static = 0;
 #if CFW_HAVE_TLS
 static int cfw_bench_use_tls = 0;
 static const char *cfw_bench_tls_cert = "server.crt";
@@ -100,8 +110,8 @@ static int cfw_bench_server_main(void *arg)
  * blocking, so writes complete without polling). */
 static int cfw_bench_tls_send(cfw_tls_conn_t *conn)
 {
-    const char *p = CFW_BENCH_REQUEST;
-    size_t left = sizeof(CFW_BENCH_REQUEST) - 1;
+    const char *p = cfw_bench_request;
+    size_t left = cfw_bench_request_len;
 
     while (left > 0) {
         size_t done = 0;
@@ -120,84 +130,107 @@ static int cfw_bench_tls_send(cfw_tls_conn_t *conn)
 }
 #endif
 
+/* Reads up to `cap` bytes from the client. Returns CFW_OK with `out`
+ * set on success, CFW_ERROR_WOULDBLOCK for TLS retry, or another
+ * error on failure/EOF. */
+static cfw_status_t cfw_bench_read(cfw_fd_t *client, cfw_tls_conn_t *tls,
+                                   void *buf, size_t cap, size_t *out)
+{
+    ssize_t n;
+
+#if CFW_HAVE_TLS
+    if (tls != NULL) {
+        return cfw_tls_read(tls, buf, cap, out);
+    }
+#else
+    (void)tls;
+#endif
+    n = recv((int)cfw_fd_get(client), buf, cap, 0);
+    if (n <= 0) {
+        return CFW_ERROR_IO;
+    }
+    *out = (size_t)n;
+    return CFW_OK;
+}
+
 /* Sends one request and reads exactly one full response (head +
- * declared body). `tls` is NULL for cleartext. Returns response
- * bytes on success, -1 on error. */
+ * declared body). `tls` is NULL for cleartext. Returns total response
+ * bytes on success, -1 on error. The head is accumulated separately
+ * from the counted body so arbitrarily large bodies fit in fixed
+ * stack buffers. */
 static long cfw_bench_exchange(cfw_fd_t *client, cfw_tls_conn_t *tls,
                                size_t *response_bytes)
 {
-    char buffer[8192];
-    size_t used = 0;
-    size_t head_end = 0;
+    char head[8192];
+    char scratch[8192];
+    size_t hused = 0;
+    size_t head_len = 0;
     size_t content_length = 0;
-    int have_cl = 0;
+    uint64_t body = 0;
     struct timeval tv;
 
-#if !CFW_HAVE_TLS
-    (void)tls;
-#endif
     tv.tv_sec = 10;
     tv.tv_usec = 0;
     (void)setsockopt((int)cfw_fd_get(client), SOL_SOCKET, SO_RCVTIMEO,
                      &tv, sizeof(tv));
 
+    /* Phase 1: accumulate the response head. */
     for (;;) {
-        ssize_t n;
-        size_t i;
-
-        if (used + 1 >= sizeof(buffer)) {
+        size_t got = 0;
+        cfw_status_t st = cfw_bench_read(client, tls, head + hused,
+                                       sizeof(head) - 1 - hused, &got);
+        char *cl;
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            continue;
+        }
+        if (st != CFW_OK || got == 0) {
             return -1;
         }
-#if CFW_HAVE_TLS
-        if (tls != NULL) {
-            size_t done = 0;
-            cfw_status_t st = cfw_tls_read(tls, buffer + used,
-                                           sizeof(buffer) - used - 1,
-                                           &done);
-            if (st == CFW_OK) {
-                if (done == 0) {
-                    return -1;
-                }
-                n = (ssize_t)done;
-            } else if (st == CFW_ERROR_WOULDBLOCK) {
-                continue;
-            } else {
+        hused += got;
+        head[hused] = '\0';
+        cl = strstr(head, "\r\n\r\n");
+        if (cl != NULL) {
+            char *len = strstr(head, "Content-Length:");
+            head_len = (size_t)(cl - head) + 4;
+            if (len == NULL || len >= cl) {
                 return -1;
             }
-        } else
-#endif
-        {
-            n = recv((int)cfw_fd_get(client), buffer + used,
-                     sizeof(buffer) - used - 1, 0);
-            if (n <= 0) {
+            content_length = (size_t)strtoul(len + 15, NULL, 10);
+            /* Bytes past the head terminator are already body. */
+            body = hused - head_len;
+            if (body > content_length) {
                 return -1;
             }
-        }
-        used += (size_t)n;
-        buffer[used] = '\0';
-
-        if (head_end == 0) {
-            for (i = 0; i + 3 < used && i < (int)sizeof(buffer) - 3;
-                 i++) {
-                if (buffer[i] == '\r' && buffer[i + 1] == '\n' &&
-                    buffer[i + 2] == '\r' && buffer[i + 3] == '\n') {
-                    char *cl = strstr(buffer, "Content-Length:");
-                    head_end = i + 4;
-                    if (cl != NULL) {
-                        content_length =
-                            (size_t)strtoul(cl + 15, NULL, 10);
-                        have_cl = 1;
-                    }
-                    break;
-                }
+            if (content_length == 0) {
+                *response_bytes = head_len;
+                return (long)head_len;
             }
+            break;
         }
-        if (head_end != 0 && have_cl &&
-            used - head_end >= content_length) {
-            *response_bytes = used;
-            return (long)used;
+        if (hused + 1 >= sizeof(head)) {
+            return -1;
         }
     }
+
+    /* Phase 2: count exactly Content-Length body bytes. */
+    while (body < content_length) {
+        size_t want = content_length - (size_t)body;
+        size_t got = 0;
+        cfw_status_t st;
+        if (want > sizeof(scratch)) {
+            want = sizeof(scratch);
+        }
+        st = cfw_bench_read(client, tls, scratch, want, &got);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            continue;
+        }
+        if (st != CFW_OK || got == 0) {
+            return -1;
+        }
+        body += got;
+    }
+    *response_bytes = head_len + (size_t)body;
+    return (long)(head_len + body);
 }
 
 static int cfw_bench_client_connect(cfw_bench_client *c, cfw_fd_t *out)
@@ -271,9 +304,9 @@ static int cfw_bench_client_main(void *arg)
             }
         } else
 #endif
-        if (send((int)cfw_fd_get(&client), CFW_BENCH_REQUEST,
-                 sizeof(CFW_BENCH_REQUEST) - 1, 0) !=
-                (ssize_t)(sizeof(CFW_BENCH_REQUEST) - 1) ||
+        if (send((int)cfw_fd_get(&client), cfw_bench_request,
+                 cfw_bench_request_len, 0) !=
+                (ssize_t)cfw_bench_request_len ||
             cfw_bench_exchange(&client, NULL, &rb) < 0) {
             c->failed = 1;
             goto out_close;
@@ -309,9 +342,9 @@ static int cfw_bench_client_main(void *arg)
             }
         } else
 #endif
-        if (send((int)cfw_fd_get(&client), CFW_BENCH_REQUEST,
-                 sizeof(CFW_BENCH_REQUEST) - 1, 0) !=
-                (ssize_t)(sizeof(CFW_BENCH_REQUEST) - 1) ||
+        if (send((int)cfw_fd_get(&client), cfw_bench_request,
+                 cfw_bench_request_len, 0) !=
+                (ssize_t)cfw_bench_request_len ||
             cfw_bench_exchange(&client, NULL, &rb) < 0) {
             c->failed = 1;
             break;
@@ -347,6 +380,19 @@ out:
     return c->failed ? 1 : 0;
 }
 
+/* Removes the generated static-file tree (file + dir). No-op when
+ * static mode was not used. */
+static void cfw_bench_static_cleanup(char *dir)
+{
+    char path[600];
+    if (dir[0] == '\0') {
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/blob.bin", dir);
+    (void)unlink(path);
+    (void)rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     long requests = argc > 1 ? atol(argv[1]) : 20000;
@@ -356,6 +402,9 @@ int main(int argc, char **argv)
     cfw_tls_ctx_t *tls_ctx = NULL;
 #endif
     cfw_arena_t *arena;
+    cfw_arena_t *static_arena = NULL;
+    cfw_static_mount_t static_mount;
+    char static_dir[128] = "";
     cfw_router_t router;
     cfw_dispatch_t dispatch;
     cfw_dispatch_options_t dopt;
@@ -401,14 +450,19 @@ int main(int argc, char **argv)
                     cfw_bench_tls_cert, cfw_bench_tls_key);
             return 1;
         }
+    } else if (argc > 4 && strcmp(argv[4], "static") == 0) {
+        cfw_bench_use_static = 1;
     } else if (argc > 4) {
         fprintf(stderr, "cfw_bench: unknown mode '%s'\n", argv[4]);
         return 1;
     }
 #else
-    if (argc > 4) {
-        fprintf(stderr, "cfw_bench: TLS mode requires a "
-                        "CFW_ENABLE_TLS build\n");
+    if (argc > 4 && strcmp(argv[4], "static") == 0) {
+        cfw_bench_use_static = 1;
+    } else if (argc > 4) {
+        fprintf(stderr, "cfw_bench: unknown mode '%s' "
+                        "(TLS requires a CFW_ENABLE_TLS build)\n",
+                argv[4]);
         return 1;
     }
 #endif
@@ -434,6 +488,55 @@ int main(int argc, char **argv)
         cfw_dispatch_add_route(&dispatch, CFW_HTTP_METHOD_GET, &pattern,
                                cfw_bench_handler, NULL) != CFW_OK) {
         goto fail_arena;
+    }
+
+    if (cfw_bench_use_static) {
+        /* Generate a 256 KiB file and serve it via cfw_static with
+         * sendfile enabled, exercising the zero-copy path (ADR 0090).
+         * static_dir must stay in scope: the mount retains `root`. */
+        char path[600];
+        FILE *f;
+        size_t chunk;
+
+        cfw_bench_request = CFW_BENCH_STATIC_REQUEST;
+        cfw_bench_request_len = sizeof(CFW_BENCH_STATIC_REQUEST) - 1;
+
+        static_arena = cfw_arena_create(16u << 20);
+        strcpy(static_dir, "/tmp/cfw-bench-static-XXXXXX");
+        if (static_arena == NULL || mkdtemp(static_dir) == NULL) {
+            goto fail_arena;
+        }
+        snprintf(path, sizeof(path), "%s/blob.bin", static_dir);
+        f = fopen(path, "wb");
+        if (f == NULL) {
+            goto fail_arena;
+        }
+        for (chunk = 0;
+             chunk < CFW_BENCH_STATIC_SIZE / sizeof(cfw_bench_body);
+             chunk++) {
+            if (fwrite(cfw_bench_body, 1, sizeof(cfw_bench_body), f) !=
+                sizeof(cfw_bench_body)) {
+                fclose(f);
+                goto fail_arena;
+            }
+        }
+        fclose(f);
+
+        {
+            cfw_static_options_t mopts;
+            memset(&mopts, 0, sizeof(mopts));
+            mopts.root = static_dir;
+            mopts.url_prefix = "/static";
+            mopts.max_concurrent = 256;
+            mopts.buffer_size = 16384;
+            mopts.arena = static_arena;
+            mopts.sendfile = 1;
+            if (cfw_static_mount_init(&static_mount, &mopts) != CFW_OK ||
+                cfw_dispatch_use(&dispatch, cfw_static_serve,
+                                 &static_mount) != CFW_OK) {
+                goto fail_arena;
+            }
+        }
     }
 
     /* Servers: worker 0 binds an ephemeral port first so the rest can
@@ -526,6 +629,7 @@ int main(int argc, char **argv)
     }
 
     printf("workers:       %d\n", workers);
+    printf("mode:          %s\n", cfw_bench_use_static ? "static" : "dynamic");
 #if CFW_HAVE_TLS
     printf("tls:           %s\n", cfw_bench_use_tls ? "on" : "off");
 #endif
@@ -550,6 +654,10 @@ int main(int argc, char **argv)
     cfw_mutex_destroy(&gate.mutex);
     cfw_cond_destroy(&gate.cond);
     cfw_arena_destroy(arena);
+    cfw_bench_static_cleanup(static_dir);
+    if (static_arena != NULL) {
+        cfw_arena_destroy(static_arena);
+    }
 #if CFW_HAVE_TLS
     if (tls_ctx != NULL) {
         cfw_tls_ctx_destroy(tls_ctx);
@@ -580,6 +688,10 @@ fail_servers:
     }
 fail_arena:
     cfw_arena_destroy(arena);
+    cfw_bench_static_cleanup(static_dir);
+    if (static_arena != NULL) {
+        cfw_arena_destroy(static_arena);
+    }
 fail_gate:
     cfw_cond_destroy(&gate.cond);
     cfw_mutex_destroy(&gate.mutex);

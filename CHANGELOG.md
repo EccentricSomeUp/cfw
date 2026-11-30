@@ -26,6 +26,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   TLS, HTTP/2, and unsupported platforms transparently keep the
   buffered stream path; `cfw_static_options_t.sendfile` opts mounts
   in (default off).
+- `cfw_bench` gains a `static` mode (Phase 13): generates a 256 KiB
+  file under `/tmp`, serves it through `cfw_static` with sendfile
+  enabled, and measures steady-state throughput of the zero-copy
+  path; the client exchange was rewritten as head-then-counted-body
+  so responses of any size fit fixed buffers. `mode:` is reported
+  alongside `tls:` in the output.
 
 ## [1.3.0] - 2026-11-30
 
