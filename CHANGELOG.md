@@ -12,6 +12,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Opt-in kTLS offload for `cfw_tls` (ADR 0093): the new
+  `cfw_tls_ctx_options_t.ktls` flag asks OpenSSL to offload TLS
+  record protection to the kernel where the platform supports it
+  (Linux, FreeBSD). Offload is best-effort — unsupported kernels,
+  OpenSSL builds, or cipher suites silently keep userspace crypto —
+  and `cfw_tls_conn_ktls_offload` reports which directions the
+  kernel actually offloads (`CFW_TLS_KTLS_TX`/`_RX`). Handshake,
+  verification, and the nonblocking I/O contract are unchanged.
 - `cfw/tracer.h`: bounded span tracer with an OTLP-compatible data
   model (ADR 0092) — `cfw_span_start`/`cfw_span_end` lifecycle,
   W3C `cfw_traceparent_t` contexts for propagation, attributes

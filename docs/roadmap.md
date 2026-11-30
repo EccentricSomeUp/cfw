@@ -256,7 +256,11 @@ Candidates, each gated on its own ADR and audit pass:
 - `io_uring` pollset backend (Linux-only, opt-in build) behind the
   existing platform seam, following the epoll/kqueue/WSAPoll precedent.
 - kTLS offload behind the `cfw_tls` boundary where the kernel supports
-  it, reducing per-byte TLS cost for high-throughput deployments.
+  it, reducing per-byte TLS cost for high-throughput deployments —
+  met for the record-crypto path (ADR 0093: opt-in
+  `cfw_tls_ctx_options_t.ktls`, best-effort engagement reported via
+  `cfw_tls_conn_ktls_offload`; `SSL_sendfile` zero-copy under TLS
+  remains open).
 - Zero-copy static-file paths (sendfile/splice on Linux, equivalent
   platform calls elsewhere) inside the existing stream-slot model.
 - Multi-worker hardening: per-worker memory arenas, connection

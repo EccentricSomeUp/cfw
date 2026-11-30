@@ -122,3 +122,22 @@ client-supplied upload ID, reject overlaps with 409, and answer 308
 with a `Location` when the client's `first` does not match the stored
 offset. The framework deliberately ships no upload-state store —
 durability and retention are deployment concerns.
+
+## TLS record offload (kTLS, ADR 0093)
+
+Setting `ktls` on `cfw_tls_ctx_options_t` asks OpenSSL to move TLS
+record encryption/decryption into the kernel after the handshake —
+less per-byte CPU on supported Linux/FreeBSD kernels. Offload is
+best-effort: when the kernel TLS module is absent, the cipher suite
+is unsupported, or the platform lacks kTLS, the connection silently
+keeps userspace crypto and behaves identically.
+
+- Verify engagement per connection with
+  `cfw_tls_conn_ktls_offload()` (`CFW_TLS_KTLS_TX`/`_RX` bits);
+  `NONE` means userspace — check that the kernel `tls` module is
+  loaded (`CONFIG_TLS`) before assuming a deployment problem.
+- Once a direction reports offloaded, the socket must only be used
+  through `cfw_tls_*` — raw `send`/`recv`/`sendfile` on the
+  descriptor would bypass or corrupt the kernel crypto state. This
+  is already the framework's contract; do not hand the TLS
+  connection's fd to other subsystems.

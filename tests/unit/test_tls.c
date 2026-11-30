@@ -21,9 +21,9 @@ static void tls_path(char *out, size_t size, const char *name)
     snprintf(out, size, "%s/%s", TLS_DIR, name);
 }
 
-static int make_ctx(cfw_tls_ctx_options_t *o, const char *cert,
-                    const char *key, const char *ca, int verify,
-                    cfw_tls_ctx_t **ctx)
+static int make_ctx_impl(cfw_tls_ctx_options_t *o, const char *cert,
+                         const char *key, const char *ca, int verify,
+                         int ktls, cfw_tls_ctx_t **ctx)
 {
     char path[512];
     cfw_status_t st;
@@ -45,12 +45,41 @@ static int make_ctx(cfw_tls_ctx_options_t *o, const char *cert,
         CFW_TEST_ASSERT(o->ca_file != NULL);
     }
     o->verify_peer = verify;
+    o->ktls = ktls;
 
     st = cfw_tls_ctx_create(o, ctx);
     free((void *)o->cert_file);
     free((void *)o->key_file);
     free((void *)o->ca_file);
     return st == CFW_OK ? 0 : 1;
+}
+
+static int make_ctx(cfw_tls_ctx_options_t *o, const char *cert,
+                    const char *key, const char *ca, int verify,
+                    cfw_tls_ctx_t **ctx)
+{
+    return make_ctx_impl(o, cert, key, ca, verify, 0, ctx);
+}
+
+static int tls_ctx_server_ktls(cfw_tls_ctx_t **ctx)
+{
+    cfw_tls_ctx_options_t o;
+    return make_ctx_impl(&o, "server.crt", "server.key", NULL, 0, 1,
+                         ctx);
+}
+
+static int tls_ctx_client_ktls(cfw_tls_ctx_t **ctx)
+{
+    cfw_tls_ctx_options_t o;
+    char ca[512];
+
+    tls_path(ca, sizeof(ca), "ca.crt");
+    memset(&o, 0, sizeof(o));
+    o.role = CFW_TLS_CLIENT;
+    o.ca_file = ca;
+    o.verify_peer = 1;
+    o.ktls = 1;
+    return cfw_tls_ctx_create(&o, ctx) == CFW_OK ? 0 : 1;
 }
 
 static int tls_ctx_server(cfw_tls_ctx_t **ctx)
@@ -1193,6 +1222,84 @@ static int test_tls_server_name_get_absent(void)
     return rc;
 }
 
+/* kTLS (ADR 0093): requesting offload must never change handshake or
+ * data-path semantics. Whether the kernel actually engages depends on
+ * the host (kernel TLS module, cipher suite); this host may report
+ * CFW_TLS_KTLS_NONE legitimately, so the test asserts the mask is a
+ * valid value and the echo round-trips either way. When offload does
+ * engage OpenSSL turns on both directions together. */
+static int test_tls_ktls_request_echo(void)
+{
+    cfw_tls_ctx_t *sctx = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+    cfw_tls_conn_t *server = NULL;
+    cfw_tls_conn_t *client = NULL;
+    int smask;
+    int cmask;
+    int rc = 1;
+
+    CFW_TEST_ASSERT(tls_ctx_server_ktls(&sctx) == 0);
+    CFW_TEST_ASSERT(tls_ctx_client_ktls(&cctx) == 0);
+    CFW_TEST_ASSERT(tls_pair(sctx, cctx, &server, &client) == 0);
+    CFW_TEST_ASSERT(tls_drive(server, client) == 0);
+
+    smask = cfw_tls_conn_ktls_offload(server);
+    cmask = cfw_tls_conn_ktls_offload(client);
+    CFW_TEST_ASSERT(smask == CFW_TLS_KTLS_NONE ||
+                    smask == (CFW_TLS_KTLS_TX | CFW_TLS_KTLS_RX));
+    CFW_TEST_ASSERT(cmask == CFW_TLS_KTLS_NONE ||
+                    cmask == (CFW_TLS_KTLS_TX | CFW_TLS_KTLS_RX));
+
+    if (tls_echo_check(server, client,
+                       "ktls offload request keeps semantics")) {
+        goto done;
+    }
+    /* Engagement can be reported lazily; re-check after I/O. */
+    smask = cfw_tls_conn_ktls_offload(server);
+    cmask = cfw_tls_conn_ktls_offload(client);
+    CFW_TEST_ASSERT(smask == CFW_TLS_KTLS_NONE ||
+                    smask == (CFW_TLS_KTLS_TX | CFW_TLS_KTLS_RX));
+    CFW_TEST_ASSERT(cmask == CFW_TLS_KTLS_NONE ||
+                    cmask == (CFW_TLS_KTLS_TX | CFW_TLS_KTLS_RX));
+    rc = 0;
+done:
+    tls_teardown(server, client);
+    cfw_tls_ctx_destroy(sctx);
+    cfw_tls_ctx_destroy(cctx);
+    return rc;
+}
+
+/* Without the ktls option the offload query must always report
+ * userspace (NONE) — the request path is opt-in only. */
+static int test_tls_ktls_disabled_reports_none(void)
+{
+    cfw_tls_ctx_t *sctx = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+    cfw_tls_ctx_options_t copt;
+    cfw_tls_conn_t *server = NULL;
+    cfw_tls_conn_t *client = NULL;
+    int rc = 1;
+
+    CFW_TEST_ASSERT(tls_ctx_server(&sctx) == 0);
+    memset(&copt, 0, sizeof(copt));
+    copt.role = CFW_TLS_CLIENT;
+    CFW_TEST_ASSERT(cfw_tls_ctx_create(&copt, &cctx) == CFW_OK);
+    CFW_TEST_ASSERT(tls_pair(sctx, cctx, &server, &client) == 0);
+    CFW_TEST_ASSERT(tls_drive(server, client) == 0);
+
+    CFW_TEST_ASSERT(cfw_tls_conn_ktls_offload(NULL) ==
+                    CFW_TLS_KTLS_NONE);
+    CFW_TEST_ASSERT(cfw_tls_conn_ktls_offload(server) ==
+                    CFW_TLS_KTLS_NONE);
+    CFW_TEST_ASSERT(cfw_tls_conn_ktls_offload(client) ==
+                    CFW_TLS_KTLS_NONE);
+    rc = 0;
+    tls_teardown(server, client);
+    cfw_tls_ctx_destroy(sctx);
+    cfw_tls_ctx_destroy(cctx);
+    return rc;
+}
+
 #endif /* CFW_HAVE_TLS */
 
 const cfw_test_case cfw_test_tls_cases[] = {
@@ -1219,6 +1326,8 @@ const cfw_test_case cfw_test_tls_cases[] = {
     {"tls_server_name_invalid_args", test_tls_server_name_invalid_args},
     {"tls_server_name_get", test_tls_server_name_get},
     {"tls_server_name_get_absent", test_tls_server_name_get_absent},
+    {"tls_ktls_request_echo", test_tls_ktls_request_echo},
+    {"tls_ktls_disabled_reports_none", test_tls_ktls_disabled_reports_none},
 #endif
     {NULL, NULL},
 };

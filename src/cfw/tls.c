@@ -10,6 +10,7 @@
      * SSL_set1_host); keep its deprecation diagnostics out of our
      * -Werror build. */
     #define OPENSSL_SUPPRESS_DEPRECATED
+    #include <openssl/bio.h>
     #include <openssl/err.h>
     #include <openssl/ssl.h>
     #include <openssl/tls1.h>
@@ -219,6 +220,16 @@ cfw_status_t cfw_tls_ctx_create(const cfw_tls_ctx_options_t *options,
     /* TLS 1.2 floor: the framework's security posture does not accept
      * protocol versions with known plaintext-recovery weaknesses. */
     SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
+
+#ifdef SSL_OP_ENABLE_KTLS
+    /* kTLS offload request (ADR 0093): OpenSSL engages kernel record
+     * protection after the handshake where the kernel, this OpenSSL
+     * build, and the negotiated cipher suite support it; every other
+     * case silently keeps userspace crypto. */
+    if (options->ktls) {
+        SSL_CTX_set_options(ssl_ctx, SSL_OP_ENABLE_KTLS);
+    }
+#endif
 
     have_cert = options->cert_file != NULL;
     if (have_cert) {
@@ -617,6 +628,30 @@ int cfw_tls_conn_session_reused(const cfw_tls_conn_t *conn)
     return SSL_session_reused(conn->ssl);
 }
 
+int cfw_tls_conn_ktls_offload(const cfw_tls_conn_t *conn)
+{
+    BIO *wbio;
+    BIO *rbio;
+    int mask = CFW_TLS_KTLS_NONE;
+
+    if (conn == NULL || conn->ssl == NULL) {
+        return CFW_TLS_KTLS_NONE;
+    }
+    /* With SSL_set_fd both BIOs are the same socket BIO; the send and
+     * receive controls report the two offload directions
+     * independently. BIO_get_ktls_* compile to 0 under
+     * OPENSSL_NO_KTLS, so no platform ifdefs are needed here. */
+    wbio = SSL_get_wbio(conn->ssl);
+    if (wbio != NULL && BIO_get_ktls_send(wbio) > 0) {
+        mask |= CFW_TLS_KTLS_TX;
+    }
+    rbio = SSL_get_rbio(conn->ssl);
+    if (rbio != NULL && BIO_get_ktls_recv(rbio) > 0) {
+        mask |= CFW_TLS_KTLS_RX;
+    }
+    return mask;
+}
+
 cfw_status_t cfw_tls_conn_set_server_name(cfw_tls_conn_t *conn,
                                           const char *name)
 {
@@ -810,6 +845,12 @@ int cfw_tls_conn_session_reused(const cfw_tls_conn_t *conn)
 {
     (void)conn;
     return 0;
+}
+
+int cfw_tls_conn_ktls_offload(const cfw_tls_conn_t *conn)
+{
+    (void)conn;
+    return CFW_TLS_KTLS_NONE;
 }
 
 cfw_status_t cfw_tls_conn_set_server_name(cfw_tls_conn_t *conn,

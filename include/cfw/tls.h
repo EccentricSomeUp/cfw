@@ -45,6 +45,14 @@ extern "C" {
  * - No application data is ever logged by this module; TLS errors are
  *   mapped to cfw_status_t without detail strings that could leak
  *   key material or handshake internals.
+ * - Kernel TLS (kTLS, ADR 0093): setting ktls in the context options
+ *   asks OpenSSL to offload record protection to the kernel where the
+ *   platform supports it (Linux, FreeBSD). Offload is best-effort —
+ *   unsupported kernels, OpenSSL builds, or cipher suites silently
+ *   keep userspace crypto. Once a direction is offloaded, the
+ *   borrowed descriptor must only be touched through this API: raw
+ *   send/recv/sendfile on the fd would bypass or corrupt the kernel
+ *   crypto context. cfw_tls_conn_ktls_offload reports engagement.
  */
 
 typedef enum cfw_tls_role {
@@ -94,6 +102,16 @@ typedef struct cfw_tls_ctx_options {
      * ClientHello. The strings are only read during
      * cfw_tls_ctx_create; NULL disables ALPN. */
     const char * const *alpn_protos;
+    /* Nonzero requests kernel TLS (kTLS) offload of record
+     * encryption/decryption (ADR 0093): after the handshake the
+     * kernel takes over record protection where the platform, the
+     * OpenSSL build, and the negotiated cipher suite support it
+     * (Linux and FreeBSD; a no-op elsewhere). Offload is
+     * best-effort and never affects handshake success, peer
+     * verification, or the nonblocking I/O contract — unsupported
+     * configurations simply keep userspace crypto. Default 0 keeps
+     * record processing in userspace. */
+    int ktls;
 } cfw_tls_ctx_options_t;
 
 typedef struct cfw_tls_ctx cfw_tls_ctx_t;
@@ -223,6 +241,24 @@ CFW_API cfw_status_t cfw_tls_conn_set_session(cfw_tls_conn_t *conn,
  * handshake. Returns 0 before the handshake completes or without
  * TLS support. */
 CFW_API int cfw_tls_conn_session_reused(const cfw_tls_conn_t *conn);
+
+/* kTLS offload state (ADR 0093). Bitmask returned by
+ * cfw_tls_conn_ktls_offload: CFW_TLS_KTLS_TX when the kernel
+ * encrypts outbound records, CFW_TLS_KTLS_RX when it decrypts
+ * inbound records, both bits for full offload, and 0 when record
+ * protection runs in userspace — including before the handshake
+ * completes, when offload was not requested, or when the platform,
+ * OpenSSL build, kernel, or cipher suite does not support it. */
+typedef enum cfw_tls_ktls_offload {
+    CFW_TLS_KTLS_NONE = 0,
+    CFW_TLS_KTLS_TX = 1,
+    CFW_TLS_KTLS_RX = 2
+} cfw_tls_ktls_offload_t;
+
+/* Returns the kTLS offload bitmask for this connection. Pure query:
+ * no I/O, no error path; returns CFW_TLS_KTLS_NONE for NULL conns
+ * and builds without TLS support. */
+CFW_API int cfw_tls_conn_ktls_offload(const cfw_tls_conn_t *conn);
 
 /* Sets the expected peer hostname on a CLIENT connection: the name
  * is sent as the TLS SNI extension in the ClientHello and, when the
