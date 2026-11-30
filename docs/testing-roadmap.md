@@ -54,8 +54,11 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   garbage bytes, connection-ceiling, dribble body, slowloris, and
   RST-during-response scenarios in `tests/integration/test_chaos.c`,
   each with a liveness probe. Remaining: drop packets (needs a
-  fault-injecting transport or netem), EAGAIN storms, and TLS-leg
-  variants.
+  fault-injecting transport or netem) and TLS-leg variants. EAGAIN
+  storms landed at the transport seam: `http1_conn_wouldblock_storm`
+  injects scripted WOULDBLOCK reads/writes through
+  `cfw_http1_transport_t` and also verifies the `close` hook fires
+  exactly once; kernel-level EAGAIN timing remains uncovered.
 - **Resource-ceiling assertions as tests.** *Landed (ADR 0106):*
   `chaos_fd_reclaim` asserts the fd count returns to baseline after
   an RST storm at `max_connections`; `chaos_chunked_flood` asserts
