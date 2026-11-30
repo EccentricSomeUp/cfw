@@ -37,6 +37,8 @@
   upstream keep-alive reuse (1 conn / 2 requests), 502 on refused
   upstream, 413 on oversized request body, round-robin distribution.
 - Presets: `debug`, `debug-tls`, `sanitizers`, `tsan` — all green.
+TLS downstream covered by `http_proxy_tls_downstream` (client-role
+async client -> TLS proxy -> cleartext upstream).
 
 ## Findings
 
@@ -68,3 +70,5 @@ cmake --preset tsan && ctest --preset tsan --output-on-failure             # 5/5
 - TLS on the downstream leg via the `cfw_http1_transport_t` seam.
 - L7 health checks and least-connection scheduling (roadmap Phase 12
   remainder).
+- ALPN/SNI-aware downstream TLS (currently a single server-role ctx
+  for all conns; per-vhost ctx selection is a follow-up).

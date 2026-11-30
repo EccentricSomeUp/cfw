@@ -77,6 +77,11 @@ typedef struct cfw_http_proxy_options {
     size_t upstream_count;
     /* Maximum simultaneous downstream connections. 0 selects 128. */
     size_t max_connections;
+    /* Optional server-role cfw_tls_ctx_t terminating TLS on the
+     * downstream leg (ADR 0058 transport seam). NULL selects
+     * cleartext HTTP. Must outlive the proxy; requires a TLS-enabled
+     * build (CFW_HAVE_TLS). */
+    cfw_tls_ctx_t *tls_ctx;
     /* Options for the shared upstream async client (timeouts,
      * pooling, upstream connection budget). memset to zero first;
      * zero-valued fields select the async client defaults. */

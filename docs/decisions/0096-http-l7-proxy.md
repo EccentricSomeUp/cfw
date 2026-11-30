@@ -39,6 +39,12 @@ Upstreams are `{host, port, tls_ctx}` triples resolved once at create
 authority and TLS SNI. Selection is round-robin over the table.
 `tls_ctx == NULL` selects cleartext.
 
+The downstream leg is cleartext HTTP/1.1 by default; setting
+`options.tls_ctx` (server-role) terminates TLS on every accepted
+connection through the `cfw_http1_transport_t` seam (ADR 0058), with
+the handshake gated before any HTTP bytes are parsed — the same
+pattern `cfw_server` uses.
+
 ### Header handling
 
 Request direction: hop-by-hop headers (`connection`, `keep-alive`,
@@ -84,9 +90,10 @@ contract as the async client).
 
 ## Consequences
 
-- HTTP/1.1 only on both legs; h2 downstream or upstream is out of
-  scope (h2 server exists; an h1→h2 or h2→h1 translation layer is a
-  separate ADR).
+- HTTP/1.1 only on both legs (cleartext or TLS downstream via
+  `tls_ctx`, cleartext or TLS upstream per entry); h2 on either leg
+  is out of scope (h2 server exists; an h1→h2 or h2→h1 translation
+  layer is a separate ADR).
 - No WebSocket/`Upgrade` passthrough in v1 (the `upgrade` header is
   stripped); CONNECT and absolute-form targets pass through to the
   upstream unchanged.
@@ -97,8 +104,9 @@ contract as the async client).
 
 ## Verification
 
-Unit tests with the scripted `cfw_test_httpd_t` upstream (cleartext
-and TLS variants) and real downstream TCP clients: header forwarding
+Unit tests with the scripted `cfw_test_httpd_t` upstream and real
+downstream clients (cleartext TCP and TLS via `cfw_http_async_client_t`
+with a client-role ctx): header forwarding
 and stripping, XFF injection, body relay, keep-alive reuse on both
 legs, 502 on upstream failure, 413 on oversized request bodies,
 round-robin upstream selection, idle reaping, and graceful stop.

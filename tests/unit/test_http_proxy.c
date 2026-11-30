@@ -541,6 +541,10 @@ cleanup:
     return rc;
 }
 
+#if CFW_HAVE_TLS
+static int cfw_test_http_proxy_tls_downstream(void);
+#endif
+
 const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_get_200", cfw_test_http_proxy_get_200},
     {"http_proxy_post_body", cfw_test_http_proxy_post_body},
@@ -550,5 +554,150 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_upstream_down", cfw_test_http_proxy_upstream_down},
     {"http_proxy_body_too_large", cfw_test_http_proxy_body_too_large},
     {"http_proxy_round_robin", cfw_test_http_proxy_round_robin},
+#if CFW_HAVE_TLS
+    {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
+#endif
     {NULL, NULL},
 };
+
+#if CFW_HAVE_TLS
+
+struct cfw_hp_tls_result {
+    cfw_atomic_int done;
+    cfw_status_t status;
+    uint32_t status_code;
+    char body[256];
+    size_t body_len;
+};
+
+static void cfw_hp_tls_done(void *user,
+                            const cfw_http_async_result_t *result)
+{
+    struct cfw_hp_tls_result *r = (struct cfw_hp_tls_result *)user;
+    r->status = result->status;
+    if (result->status == CFW_OK) {
+        r->status_code = result->head.status_code;
+        if (result->body.size > 0 &&
+            result->body.size < sizeof(r->body)) {
+            memcpy(r->body, result->body.data, result->body.size);
+            r->body_len = result->body.size;
+        }
+    }
+    atomic_store_explicit(&r->done, 1, memory_order_release);
+}
+
+static void cfw_hp_tls_path(char *out, size_t size, const char *name)
+{
+    snprintf(out, size, "%s/%s", CFW_TEST_TLS_DIR, name);
+}
+
+/* End-to-end: TLS downstream client -> cfw_http_proxy (TLS server
+ * ctx) -> cleartext scripted upstream -> response back through TLS. */
+static int cfw_test_http_proxy_tls_downstream(void)
+{
+    cfw_hp_upstream_t up;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_tls_ctx_t *server_ctx = NULL;
+    cfw_tls_ctx_t *client_ctx = NULL;
+    cfw_http_async_client_t *client = NULL;
+    cfw_http_async_request_t req;
+    cfw_addr_t addr;
+    cfw_tls_ctx_options_t o;
+    char certpath[512];
+    char keypath[512];
+    char capath[512];
+    int rc = 1;
+    int spins;
+    struct cfw_hp_tls_result result;
+
+    memset(&up, 0, sizeof(up));
+    up.httpd.responses[0] =
+        "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n"
+        "tls-origin!";
+    up.httpd.response_count = 1;
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up, 0) == 0);
+
+    memset(&o, 0, sizeof(o));
+    o.role = CFW_TLS_SERVER;
+    cfw_hp_tls_path(certpath, sizeof(certpath), "server.crt");
+    cfw_hp_tls_path(keypath, sizeof(keypath), "server.key");
+    o.cert_file = certpath;
+    o.key_file = keypath;
+    CFW_HP_ASSERT(cfw_tls_ctx_create(&o, &server_ctx) == CFW_OK);
+
+    memset(&o, 0, sizeof(o));
+    o.role = CFW_TLS_CLIENT;
+    cfw_hp_tls_path(capath, sizeof(capath), "ca.crt");
+    o.ca_file = capath;
+    o.verify_peer = 1;
+    CFW_HP_ASSERT(cfw_tls_ctx_create(&o, &client_ctx) == CFW_OK);
+
+    {
+        cfw_http_proxy_options_t opts;
+        cfw_http_proxy_upstream_t table[1];
+        memset(&opts, 0, sizeof(opts));
+        memset(table, 0, sizeof(table));
+        table[0].host = "127.0.0.1";
+        table[0].port = up.httpd.port;
+        opts.upstreams = table;
+        opts.upstream_count = 1;
+        opts.tls_ctx = server_ctx;
+        CFW_HP_ASSERT(cfw_http_proxy_create(&proxy, &opts) == CFW_OK);
+    }
+
+    {
+        cfw_http_async_options_t copts;
+        memset(&copts, 0, sizeof(copts));
+        CFW_HP_ASSERT(cfw_http_async_client_create(&client, &copts) ==
+                      CFW_OK);
+    }
+    CFW_HP_ASSERT(cfw_addr_from_str(&addr, "127.0.0.1",
+                                    cfw_http_proxy_port(proxy)) ==
+                  CFW_OK);
+
+    memset(&result, 0, sizeof(result));
+    atomic_init(&result.done, 0);
+    memset(&req, 0, sizeof(req));
+    req.remote = &addr;
+    req.host = "localhost";
+    req.tls_ctx = client_ctx;
+    req.method = CFW_HTTP_METHOD_GET;
+    req.target = "/tls";
+    req.done = cfw_hp_tls_done;
+    req.user = &result;
+    CFW_HP_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+
+    for (spins = 0; spins < 2000; spins++) {
+        if (atomic_load_explicit(&result.done,
+                                 memory_order_acquire) != 0) {
+            break;
+        }
+        (void)cfw_http_proxy_step(proxy, NULL);
+        (void)cfw_http_async_step(client, NULL);
+        cfw_test_sleep_us(1000);
+    }
+    CFW_HP_ASSERT(atomic_load_explicit(&result.done,
+                                       memory_order_acquire) != 0);
+    CFW_HP_ASSERT(result.status == CFW_OK);
+    CFW_HP_ASSERT(result.status_code == 200);
+    CFW_HP_ASSERT(result.body_len == 11);
+    CFW_HP_ASSERT(memcmp(result.body, "tls-origin!", 11) == 0);
+    rc = 0;
+cleanup:
+    if (client != NULL) {
+        cfw_http_async_client_destroy(client);
+    }
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    if (client_ctx != NULL) {
+        cfw_tls_ctx_destroy(client_ctx);
+    }
+    if (server_ctx != NULL) {
+        cfw_tls_ctx_destroy(server_ctx);
+    }
+    cfw_hp_upstream_stop(&up);
+    return rc;
+}
+
+#endif /* CFW_HAVE_TLS */

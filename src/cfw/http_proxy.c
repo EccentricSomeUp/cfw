@@ -66,6 +66,11 @@ typedef struct cfw_hp_conn {
     int used;
     intptr_t poll_handle;
     int poll_registered;
+    /* Downstream TLS (ADR 0058): tls borrows http.fd; transport
+     * routes http1_conn I/O through cfw_tls_read/write. Both live
+     * for the conn's life so http.transport stays valid. */
+    cfw_tls_conn_t *tls;
+    cfw_http1_transport_t transport;
     cfw_addr_t peer;
     char peer_text[48];
     int have_peer_text;
@@ -104,6 +109,7 @@ struct cfw_http_proxy {
     struct cfw_hp_upstream *upstreams;
     size_t upstream_count;
     size_t next_upstream;
+    cfw_tls_ctx_t *tls_ctx;
     cfw_http_async_client_t *client;
     cfw_http_async_options_t client_options;
     uint64_t max_request_body_size;
@@ -291,6 +297,10 @@ static void cfw_hp_conn_release(cfw_hp_conn_t *conn)
                                  conn->poll_handle);
         conn->poll_registered = 0;
     }
+    if (conn->tls != NULL) {
+        cfw_tls_conn_destroy(conn->tls);
+        conn->tls = NULL;
+    }
     cfw_http1_conn_free(&conn->http);
     free(conn->target);
     conn->target = NULL;
@@ -327,6 +337,42 @@ static cfw_hp_conn_t *cfw_hp_conn_alloc(cfw_http_proxy_t *proxy)
         }
     }
     return NULL;
+}
+
+/* TLS transport callbacks (ADR 0058): cfw_tls_read/cfw_tls_write
+ * match the cfw_http1_transport_t signature modulo the leading conn
+ * pointer — thin adapters, same as cfw_server's. */
+#if CFW_HAVE_TLS
+static cfw_status_t cfw_hp_tls_read(void *user, void *buf, size_t size,
+                                    size_t *done)
+{
+    return cfw_tls_read((cfw_tls_conn_t *)user, buf, size, done);
+}
+
+static cfw_status_t cfw_hp_tls_write(void *user, const void *data,
+                                     size_t size, size_t *done)
+{
+    return cfw_tls_write((cfw_tls_conn_t *)user, data, size, done);
+}
+#endif
+
+/* Drives the downstream TLS handshake once per service call. Returns
+ * CFW_OK when the handshake is done (or absent), CFW_ERROR_WOULDBLOCK
+ * while more socket I/O is needed, CFW_ERROR_IO on failure. */
+static cfw_status_t cfw_hp_tls_gate(cfw_hp_conn_t *conn)
+{
+    cfw_status_t st;
+    if (conn->tls == NULL || cfw_tls_handshake_done(conn->tls)) {
+        return CFW_OK;
+    }
+    st = cfw_tls_handshake(conn->tls);
+    if (st == CFW_OK) {
+        return CFW_OK;
+    }
+    if (st == CFW_ERROR_WOULDBLOCK) {
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    return CFW_ERROR_IO;
 }
 
 /* ------------------------------------------------------------------ */
@@ -696,6 +742,16 @@ static void cfw_hp_service_read(cfw_http_proxy_t *proxy,
      * what max_pending_size can produce. */
     int guard = 0;
 
+    {
+        cfw_status_t gate = cfw_hp_tls_gate(conn);
+        if (gate == CFW_ERROR_IO) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        if (gate == CFW_ERROR_WOULDBLOCK) {
+            return;
+        }
+    }
     while (conn->state == CFW_HP_READING && guard++ < 65536) {
         st = cfw_http1_conn_next_event(&conn->http, &event);
         if (st == CFW_ERROR_WOULDBLOCK) {
@@ -825,8 +881,17 @@ static void cfw_hp_update_interest(cfw_http_proxy_t *proxy,
     if (!conn->used || conn->proxy == NULL) {
         return;
     }
-    if (conn->state == CFW_HP_READING &&
+    if (conn->tls != NULL && !cfw_tls_handshake_done(conn->tls) &&
         cfw_fd_valid(&conn->http.fd)) {
+        /* Handshake gate: reads always possible, writes only when
+         * the session asked — arming POLLOUT unconditionally would
+         * spin on a writable socket while the peer stalls. */
+        events = CFW_POLL_IN;
+        if (cfw_tls_conn_want_write(conn->tls)) {
+            events |= CFW_POLL_OUT;
+        }
+    } else if (conn->state == CFW_HP_READING &&
+               cfw_fd_valid(&conn->http.fd)) {
         events = CFW_POLL_IN;
     } else if ((conn->state == CFW_HP_WRITING ||
                 conn->state == CFW_HP_DONE_CLOSE) &&
@@ -889,8 +954,28 @@ static void cfw_hp_accept(cfw_http_proxy_t *proxy)
         copts.http = proxy->http_opts;
         copts.http.max_body_size = proxy->max_request_body_size;
         copts.max_out_size = proxy->out_buffer_size;
+#if CFW_HAVE_TLS
+        if (proxy->tls_ctx != NULL) {
+            cfw_status_t tst = cfw_tls_conn_create(
+                proxy->tls_ctx, cfw_fd_get(&client_fd), &conn->tls);
+            if (tst != CFW_OK) {
+                cfw_fd_close(&client_fd);
+                continue;
+            }
+            conn->transport.user = conn->tls;
+            conn->transport.read = cfw_hp_tls_read;
+            conn->transport.write = cfw_hp_tls_write;
+            copts.transport = &conn->transport;
+        }
+#endif
         st = cfw_http1_conn_init(&conn->http, &client_fd, &copts);
         if (st != CFW_OK) {
+#if CFW_HAVE_TLS
+            if (conn->tls != NULL) {
+                cfw_tls_conn_destroy(conn->tls);
+                conn->tls = NULL;
+            }
+#endif
             /* Ownership of client_fd stays with the caller on
              * failure — close it. */
             cfw_fd_close(&client_fd);
@@ -1009,6 +1094,11 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
         return CFW_ERROR_INVALID_ARGUMENT;
     }
     proxy->client_options = options->client_options;
+    if (options->tls_ctx != NULL && !CFW_HAVE_TLS) {
+        free(proxy);
+        return CFW_ERROR_UNAVAILABLE;
+    }
+    proxy->tls_ctx = options->tls_ctx;
 
     st = cfw_pollset_create(&proxy->pollset);
     if (st != CFW_OK) {
