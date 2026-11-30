@@ -142,7 +142,7 @@ keeps userspace crypto and behaves identically.
   is already the framework's contract; do not hand the TLS
   connection's fd to other subsystems.
 
-## L7 reverse proxy (ADRs 0096–0101)
+## L7 reverse proxy (ADRs 0096–0102)
 
 `cfw_http_proxy_t` terminates downstream HTTP/1.1 and relays to a
 configured upstream table through a shared `cfw_http_async_client_t`.
@@ -180,3 +180,15 @@ Deploy it with `examples/http_proxy.c` as the reference.
   role) and engages kTLS where available (ADR 0093).
 - **X-Forwarded-For** is injected/extended automatically; upstreams
   see the downstream client address, not the proxy's.
+- **Upgrade/WebSocket (ADR 0102).** Downstream requests carrying both
+  a `Connection: upgrade` token and an `Upgrade` header are tunneled:
+  the handshake is proxied verbatim and, on `101 Switching
+  Protocols`, raw bytes splice bidirectionally until either side
+  closes — including bytes the client sent before the 101 arrived.
+  Each leg may independently be cleartext or TLS. Tunnel conns are
+  exempt from `idle_timeout` (long-lived by design) but still count
+  against `max_connections`; each direction stages at most
+  `out_buffer_size` of unread bytes, so a stalled peer applies TCP
+  backpressure rather than growing memory. Non-101 responses to
+  upgrade requests (e.g. 400/426) flow through the normal response
+  path unchanged.

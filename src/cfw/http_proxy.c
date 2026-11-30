@@ -44,6 +44,7 @@
 #define CFW_HP_REQ_STREAM_PAUSE_BYTES (64u * 1024u)
 #define CFW_HP_LISTENER_TOKEN ((void *)(intptr_t)1)
 #define CFW_HP_CONN_TOKEN ((void *)(intptr_t)2)
+#define CFW_HP_TUNNEL_TOKEN ((void *)(intptr_t)3)
 
 typedef enum {
     CFW_HP_FREE = 0,
@@ -61,6 +62,10 @@ typedef enum {
     /* Upstream response head sent downstream; body chunks stream
      * through resp staging until stream_done (ADR 0097). */
     CFW_HP_STREAMING,
+    /* Upgraded-connection tunnel (ADR 0102): a downstream Upgrade
+     * request received a 101; raw bidirectional splice until either
+     * leg closes. Long-lived: exempt from idle_timeout. */
+    CFW_HP_TUNNEL,
     /* Response fully written but the downstream request body is
      * still arriving (early upstream response, ADR 0100): discard
      * body events until MESSAGE_DONE so keep-alive framing stays
@@ -132,6 +137,28 @@ typedef struct cfw_hp_conn {
     int stream_chunked;
     int stream_close_delimit;
     size_t upstream_idx;
+    /* Upgrade tunnel (ADR 0102): upgrade_proto is the owned copy of
+     * the downstream Upgrade header value, kept alive until the
+     * upstream request completes (the async client reads it while
+     * sending). On a 101 the detached upstream transport moves here:
+     * up_fd/up_tls are the write/read leg, tun_up queues
+     * downstream->upstream bytes (seeded with the async client's
+     * pending buffer plus parser leftovers), and conn->resp/resp_pos
+     * double as the upstream->downstream staging queue after the
+     * serialized 101 head drains. tun_up_eof/tun_dn_eof mark each
+     * read side closed; tun_head_pending keeps the 101 head in resp
+     * ahead of tunneled data. up_registered/up_poll_handle track the
+     * second pollset registration for the upstream fd. */
+    char *upgrade_proto;
+    cfw_fd_t up_fd;
+    cfw_tls_conn_t *up_tls;
+    int up_registered;
+    intptr_t up_poll_handle;
+    cfw_buffer_t tun_up;
+    size_t tun_up_pos;
+    int tun_up_eof;
+    int tun_dn_eof;
+    int tun_head_pending;
 } cfw_hp_conn_t;
 
 struct cfw_hp_upstream {
@@ -326,12 +353,71 @@ static int cfw_hp_is_connection_token(const cfw_strview_t *block,
     return 0;
 }
 
+/* RFC 9110 token character check (same set the async client
+ * enforces for upgrade_protocol, ADR 0102). */
+static int cfw_hp_token_char(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '!' || c == '#' ||
+           c == '$' || c == '%' || c == '&' || c == '\'' ||
+           c == '*' || c == '+' || c == '-' || c == '.' || c == '^' ||
+           c == '_' || c == '`' || c == '|' || c == '~';
+}
+
+/* Detects an Upgrade request (ADR 0102): an Upgrade header whose
+ * value is a valid token AND a Connection header listing the
+ * "upgrade" token (RFC 9110 §7.8). Returns an owned NUL-terminated
+ * copy of the Upgrade value, or NULL when the request is not a
+ * well-formed upgrade — such requests take the normal path with the
+ * hop-by-hop headers stripped as usual. */
+static char *cfw_hp_request_upgrade(const cfw_http_request_head_t *head)
+{
+    cfw_strview_t up_name;
+    cfw_strview_t up_value = {0};
+    int have_upgrade = 0;
+    size_t cursor = 0;
+    int done = 0;
+    cfw_http_header_t h;
+    char *out;
+    size_t i;
+
+    if (cfw_strview_from_cstr(&up_name, "upgrade") != CFW_OK) {
+        return NULL;
+    }
+    while (cfw_http_headers_next(&head->headers, &cursor, &h,
+                                 &done) == CFW_OK &&
+           !done) {
+        if (cfw_hp_name_is(&h.name, "upgrade") && !have_upgrade) {
+            up_value = h.value;
+            have_upgrade = 1;
+        }
+    }
+    if (!have_upgrade || up_value.size == 0 || up_value.size > 64 ||
+        !cfw_hp_is_connection_token(&head->headers, &up_name)) {
+        return NULL;
+    }
+    for (i = 0; i < up_value.size; i++) {
+        if (!cfw_hp_token_char((unsigned char)up_value.data[i])) {
+            return NULL;
+        }
+    }
+    out = malloc(up_value.size + 1u);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, up_value.data, up_value.size);
+    out[up_value.size] = '\0';
+    return out;
+}
+
 /* ------------------------------------------------------------------ */
 /* Connection staging lifecycle                                         */
 /* ------------------------------------------------------------------ */
 
 static void cfw_hp_conn_clear_request(cfw_hp_conn_t *conn)
 {
+    free(conn->upgrade_proto);
+    conn->upgrade_proto = NULL;
     free(conn->target);
     conn->target = NULL;
     free(conn->headers);
@@ -410,6 +496,26 @@ static void cfw_hp_conn_release(cfw_hp_conn_t *conn)
     if (conn->used && conn->proxy != NULL) {
         conn->proxy->conn_count--;
     }
+    /* Upgrade tunnel teardown (ADR 0102): drop the upstream poll
+     * registration and both legs; staged bytes are discarded with
+     * the conn. */
+    if (conn->up_registered) {
+        (void)cfw_pollset_remove(conn->proxy->pollset,
+                                 conn->up_poll_handle);
+        conn->up_registered = 0;
+    }
+    if (conn->up_tls != NULL) {
+        cfw_tls_conn_destroy(conn->up_tls);
+        conn->up_tls = NULL;
+    }
+    cfw_fd_close(&conn->up_fd);
+    free(conn->upgrade_proto);
+    conn->upgrade_proto = NULL;
+    cfw_buffer_clear(&conn->tun_up);
+    conn->tun_up_pos = 0;
+    conn->tun_up_eof = 0;
+    conn->tun_dn_eof = 0;
+    conn->tun_head_pending = 0;
     conn->state = CFW_HP_FREE;
     conn->used = 0;
 }
@@ -591,6 +697,10 @@ static cfw_status_t cfw_hp_stage_request(cfw_hp_conn_t *conn,
                                                     conn->hdr_mem);
         idx++;
     }
+    /* Upgrade passthrough detection (ADR 0102): the owned protocol
+     * string feeds req.upgrade_protocol at dispatch; NULL keeps the
+     * normal hop-by-hop stripping path. */
+    conn->upgrade_proto = cfw_hp_request_upgrade(head);
     conn->head_staged = 1;
     return CFW_OK;
 }
@@ -664,6 +774,10 @@ static cfw_status_t cfw_hp_build_head_only(cfw_hp_conn_t *conn,
 
 static void cfw_hp_service_write(cfw_hp_conn_t *conn);
 static void cfw_hp_conn_orphan(cfw_hp_conn_t *conn);
+static void cfw_hp_tunnel_begin(cfw_hp_conn_t *conn,
+                                const cfw_http_async_result_t *res);
+static void cfw_hp_service_tunnel(cfw_http_proxy_t *proxy,
+                                  cfw_hp_conn_t *conn);
 static void cfw_hp_upstream_note_failure(cfw_http_proxy_t *proxy,
                                          struct cfw_hp_upstream *up);
 static void cfw_hp_upstream_note_success(struct cfw_hp_upstream *up);
@@ -826,6 +940,7 @@ static void cfw_hp_on_done(void *user,
     cfw_hp_conn_t *conn = user;
     uint32_t req_error = 0;
     int req_drain = 0;
+    int upgrade_accepted = 0;
 
     /* The done callback fires exactly once per accepted upstream
      * request — including the orphan path — so the in-flight count
@@ -862,6 +977,12 @@ static void cfw_hp_on_done(void *user,
      * keep draining body events after the response so keep-alive
      * framing stays intact (ADR 0100). */
     req_drain = conn->req_streaming && !conn->req_body_eof;
+    /* A 101 on an upgrade request detaches the upstream transport
+     * (ADR 0102); capture before clear_request frees upgrade_proto. */
+    upgrade_accepted = conn->upgrade_proto != NULL &&
+                       res->status == CFW_OK &&
+                       res->head.status_code == 101 &&
+                       cfw_fd_valid(&res->upgrade.fd);
     cfw_hp_conn_clear_request(conn);
     conn->req_body_drain = req_drain;
 
@@ -882,6 +1003,12 @@ static void cfw_hp_on_done(void *user,
         return;
     }
 
+    if (upgrade_accepted) {
+        /* head_sink never ran on the detach path; the 101 head is
+         * serialized here and the conn becomes a raw tunnel. */
+        cfw_hp_tunnel_begin(conn, res);
+        return;
+    }
     if (!conn->stream_active) {
         /* head_sink runs before done on every successful exchange;
          * reaching here means the callback path was bypassed. */
@@ -1195,6 +1322,7 @@ static void cfw_hp_dispatch(cfw_http_proxy_t *proxy, cfw_hp_conn_t *conn)
     req.head_sink_user = conn;
     req.body_sink = cfw_hp_on_body;
     req.body_sink_user = conn;
+    req.upgrade_protocol = conn->upgrade_proto;
 
     st = cfw_http_async_perform(proxy->client, &req);
     if (st != CFW_OK) {
@@ -1381,6 +1509,394 @@ static void cfw_hp_service_request_drain(cfw_hp_conn_t *conn)
             cfw_hp_conn_close(conn);
             return;
         }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Upgrade tunnel (ADR 0102)                                            */
+/* ------------------------------------------------------------------ */
+
+/* Serializes the 101 response head for the downstream conn,
+ * preserving Connection/Upgrade (and other end-to-end headers) that
+ * the normal response path strips as hop-by-hop. Content-Length and
+ * Transfer-Encoding are dropped — an upgraded stream has no HTTP
+ * body framing. */
+static cfw_status_t cfw_hp_build_upgrade_head(
+    cfw_hp_conn_t *conn, const cfw_http_response_head_t *head)
+{
+    cfw_http_version_t ver = conn->req_version;
+    size_t cursor = 0;
+    int done = 0;
+    cfw_http_header_t h;
+
+    if (cfw_hp_status_line(&conn->resp, &ver, head->status_code,
+                           head->reason.size != 0 ? &head->reason
+                                                   : NULL) != CFW_OK) {
+        return CFW_ERROR_NOMEM;
+    }
+    while (cfw_http_headers_next(&head->headers, &cursor, &h,
+                                 &done) == CFW_OK &&
+           !done) {
+        int strip;
+        if (cfw_hp_name_is(&h.name, "content-length") ||
+            cfw_hp_name_is(&h.name, "transfer-encoding") ||
+            cfw_hp_name_is(&h.name, "keep-alive") ||
+            cfw_hp_name_is(&h.name, "te") ||
+            cfw_hp_name_is(&h.name, "trailer") ||
+            cfw_hp_name_is(&h.name, "proxy-authenticate") ||
+            cfw_hp_name_is(&h.name, "proxy-authorization")) {
+            strip = 1;
+        } else if (cfw_hp_name_is(&h.name, "connection") ||
+                   cfw_hp_name_is(&h.name, "upgrade")) {
+            strip = 0; /* required for the upgrade to succeed */
+        } else {
+            strip = cfw_hp_is_connection_token(&head->headers,
+                                               &h.name);
+        }
+        if (strip) {
+            continue;
+        }
+        if (cfw_hp_buf_append_sv(&conn->resp, &h.name) != CFW_OK ||
+            cfw_buffer_append(&conn->resp, ": ", 2u) != CFW_OK ||
+            cfw_hp_buf_append_sv(&conn->resp, &h.value) != CFW_OK ||
+            cfw_buffer_append(&conn->resp, "\r\n", 2u) != CFW_OK) {
+            return CFW_ERROR_NOMEM;
+        }
+    }
+    return cfw_buffer_append(&conn->resp, "\r\n", 2u);
+}
+
+/* Upstream-leg teardown shared by EOF propagation and error paths:
+ * drops the poll registration, destroys TLS, closes the socket. */
+static void cfw_hp_tunnel_close_up(cfw_hp_conn_t *conn)
+{
+    if (conn->up_registered) {
+        (void)cfw_pollset_remove(conn->proxy->pollset,
+                                 conn->up_poll_handle);
+        conn->up_registered = 0;
+    }
+    if (conn->up_tls != NULL) {
+        cfw_tls_conn_destroy(conn->up_tls);
+        conn->up_tls = NULL;
+    }
+    cfw_fd_close(&conn->up_fd);
+    conn->tun_dn_eof = 1;
+}
+
+/* Entered from cfw_hp_on_done when the upstream answered 101 to an
+ * upgrade request: adopts the detached transport, seeds already-
+ * buffered downstream bytes, serializes the 101 head, and starts
+ * the splice. */
+static void cfw_hp_tunnel_begin(cfw_hp_conn_t *conn,
+                                const cfw_http_async_result_t *res)
+{
+    cfw_status_t st;
+    const cfw_buffer_t *pend = &res->upgrade.pending;
+
+    conn->up_fd = res->upgrade.fd;
+    conn->up_tls = res->upgrade.tls;
+    conn->tun_up_pos = 0;
+    conn->tun_up_eof = 0;
+    conn->tun_dn_eof = 0;
+    conn->tun_head_pending = 1;
+    conn->req_body_drain = 0;
+
+    /* Bytes the async client read past the 101 head (early protocol
+     * frames) lead the upstream queue. The pending buffer is freed
+     * unconditionally — an empty one still owns capacity. */
+    st = pend->size != 0
+             ? cfw_buffer_append(&conn->tun_up, pend->data,
+                                 pend->size)
+             : CFW_OK;
+    cfw_buffer_free((cfw_buffer_t *)pend);
+    if (st != CFW_OK) {
+        cfw_hp_conn_close(conn);
+        return;
+    }
+    /* Bytes the downstream parser already consumed past the request
+     * head (clients may send frames before the 101 arrives) follow. */
+    {
+        cfw_buffer_t *sp = &conn->http.server.pending;
+        size_t avail = sp->size - conn->http.server.pending_pos;
+        if (avail != 0) {
+            if (cfw_buffer_append(&conn->tun_up,
+                                  (const char *)sp->data +
+                                      conn->http.server.pending_pos,
+                                  avail) != CFW_OK) {
+                cfw_hp_conn_close(conn);
+                return;
+            }
+            conn->http.server.pending_pos = sp->size;
+        }
+    }
+
+    /* The 101 head occupies resp ahead of upstream->downstream data;
+     * tun_head_pending marks the boundary. */
+    cfw_buffer_clear(&conn->resp);
+    conn->resp_pos = 0;
+    if (cfw_hp_build_upgrade_head(conn, &res->head) != CFW_OK) {
+        cfw_hp_conn_close(conn);
+        return;
+    }
+    conn->state = CFW_HP_TUNNEL;
+    cfw_hp_update_interest(conn->proxy, conn);
+    cfw_hp_service_tunnel(conn->proxy, conn);
+}
+
+/* Reads the upstream leg: TLS record I/O when the upstream is TLS,
+ * raw recv otherwise. Same contract as cfw_http1_transport_t. */
+static cfw_status_t cfw_hp_up_read(cfw_hp_conn_t *conn, void *buf,
+                                   size_t size, size_t *done)
+{
+    if (conn->up_tls != NULL) {
+        return cfw_tls_read(conn->up_tls, buf, size, done);
+    }
+    return cfw_net_recv(&conn->up_fd, buf, size, done);
+}
+
+static cfw_status_t cfw_hp_up_write(cfw_hp_conn_t *conn, const void *data,
+                                    size_t size, size_t *done)
+{
+    if (conn->up_tls != NULL) {
+        return cfw_tls_write(conn->up_tls, data, size, done);
+    }
+    return cfw_net_send(&conn->up_fd, data, size, done);
+}
+
+/* Reads the downstream leg bypassing the HTTP parser: transport
+ * override (TLS) or raw recv on the conn fd. */
+static cfw_status_t cfw_hp_down_read(cfw_hp_conn_t *conn, void *buf,
+                                     size_t size, size_t *done)
+{
+    if (conn->http.transport != NULL) {
+        return conn->http.transport->read(conn->http.transport->user,
+                                          buf, size, done);
+    }
+    return cfw_net_recv(&conn->http.fd, buf, size, done);
+}
+
+/* Compacts a pos-tracked staging buffer so capacity tracks unread
+ * bytes only (same discipline as cfw_ha_in_reserve). */
+static void cfw_hp_buf_compact(cfw_buffer_t *buf, size_t *pos)
+{
+    if (*pos == buf->size) {
+        buf->size = 0;
+        *pos = 0;
+    } else if (*pos > 0) {
+        memmove(buf->data, buf->data + *pos, buf->size - *pos);
+        buf->size -= *pos;
+        *pos = 0;
+    }
+}
+
+/* Drives the splice until every leg would block, an EOF propagates,
+ * or the conn closes. Bounded per call; interest is refreshed by the
+ * caller. */
+static void cfw_hp_service_tunnel(cfw_http_proxy_t *proxy,
+                                  cfw_hp_conn_t *conn)
+{
+    int guard = 0;
+
+    if (!conn->used || conn->state != CFW_HP_TUNNEL) {
+        return;
+    }
+    while (conn->used && conn->state == CFW_HP_TUNNEL &&
+           guard++ < 256) {
+        cfw_status_t st;
+        int progress = 0;
+
+        /* 1. Flush the downstream output queue, then stage the next
+         *    resp slice (101 head first, then up->down data). */
+        st = cfw_http1_conn_flush(&conn->http);
+        if (st == CFW_ERROR_IO) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        if (conn->resp_pos < conn->resp.size) {
+            size_t pending = cfw_http1_conn_pending_out(&conn->http);
+            size_t free_bytes;
+            size_t n;
+            if (pending >= conn->http.max_out_size) {
+                goto blocked;
+            }
+            free_bytes = conn->http.max_out_size - pending;
+            n = conn->resp.size - conn->resp_pos;
+            if (n > free_bytes) {
+                n = free_bytes;
+            }
+            if (n != 0 &&
+                cfw_http1_conn_queue(&conn->http,
+                                     conn->resp.data + conn->resp_pos,
+                                     n) == CFW_OK) {
+                conn->resp_pos += n;
+                progress = 1;
+            }
+        }
+        if (conn->resp_pos == conn->resp.size) {
+            /* Slice fully staged: reclaim the buffer for the next
+             * upstream->downstream chunk. */
+            cfw_buffer_clear(&conn->resp);
+            conn->resp_pos = 0;
+        }
+        if (conn->tun_head_pending && conn->resp.size == 0 &&
+            conn->resp_pos == 0 &&
+            cfw_http1_conn_pending_out(&conn->http) == 0) {
+            conn->tun_head_pending = 0;
+        }
+        st = cfw_http1_conn_flush(&conn->http);
+        if (st == CFW_ERROR_IO) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+
+        /* 2. tun_up -> upstream (bounded partial writes). */
+        while (conn->tun_up_pos < conn->tun_up.size &&
+               cfw_fd_valid(&conn->up_fd)) {
+            size_t done = 0;
+            st = cfw_hp_up_write(
+                conn,
+                (const char *)conn->tun_up.data + conn->tun_up_pos,
+                conn->tun_up.size - conn->tun_up_pos, &done);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                break;
+            }
+            if (st != CFW_OK || done == 0) {
+                cfw_hp_conn_close(conn);
+                return;
+            }
+            conn->tun_up_pos += done;
+            progress = 1;
+        }
+        if (conn->tun_up_pos == conn->tun_up.size) {
+            cfw_buffer_clear(&conn->tun_up);
+            conn->tun_up_pos = 0;
+        }
+
+        /* 3. downstream -> tun_up, bounded by out_buffer_size of
+         *    unread bytes (TCP backpressure does the rest). */
+        if (!conn->tun_up_eof && cfw_fd_valid(&conn->up_fd) &&
+            conn->tun_up.size - conn->tun_up_pos <
+                proxy->out_buffer_size) {
+            size_t room = proxy->out_buffer_size -
+                          (conn->tun_up.size - conn->tun_up_pos);
+            size_t chunk = room < 65536u ? room : 65536u;
+            size_t done = 0;
+            cfw_hp_buf_compact(&conn->tun_up, &conn->tun_up_pos);
+            st = cfw_buffer_reserve(&conn->tun_up,
+                                    conn->tun_up.size + chunk);
+            if (st != CFW_OK) {
+                cfw_hp_conn_close(conn);
+                return;
+            }
+            st = cfw_hp_down_read(
+                conn, (char *)conn->tun_up.data + conn->tun_up.size,
+                chunk, &done);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                /* nothing */
+            } else if (st != CFW_OK || done == 0) {
+                if (st == CFW_OK) {
+                    conn->tun_up_eof = 1;
+                } else {
+                    cfw_hp_conn_close(conn);
+                    return;
+                }
+            } else {
+                conn->tun_up.size += done;
+                progress = 1;
+            }
+        }
+
+        /* 4. upstream -> resp staging, same bound. */
+        if (!conn->tun_dn_eof && cfw_fd_valid(&conn->up_fd) &&
+            conn->resp.size - conn->resp_pos <
+                proxy->out_buffer_size) {
+            size_t room = proxy->out_buffer_size -
+                          (conn->resp.size - conn->resp_pos);
+            size_t chunk = room < 65536u ? room : 65536u;
+            size_t done = 0;
+            cfw_hp_buf_compact(&conn->resp, &conn->resp_pos);
+            st = cfw_buffer_reserve(&conn->resp,
+                                    conn->resp.size + chunk);
+            if (st != CFW_OK) {
+                cfw_hp_conn_close(conn);
+                return;
+            }
+            st = cfw_hp_up_read(
+                conn, (char *)conn->resp.data + conn->resp.size,
+                chunk, &done);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                /* nothing */
+            } else if (st != CFW_OK || done == 0) {
+                if (st == CFW_OK) {
+                    conn->tun_dn_eof = 1;
+                } else {
+                    cfw_hp_conn_close(conn);
+                    return;
+                }
+            } else {
+                conn->resp.size += done;
+                progress = 1;
+            }
+        }
+
+        /* 5. EOF propagation: once the downstream finished sending
+         *    and tun_up drained, close the upstream leg (FIN /
+         *    close_notify) — no more up->down data can arrive. */
+        if (conn->tun_up_eof &&
+            conn->tun_up_pos >= conn->tun_up.size &&
+            cfw_fd_valid(&conn->up_fd)) {
+            cfw_hp_tunnel_close_up(conn);
+        }
+        /* Whole conn done when the up leg is gone and everything
+         * staged downstream has flushed. */
+        if (conn->tun_dn_eof && conn->resp_pos >= conn->resp.size &&
+            cfw_http1_conn_pending_out(&conn->http) == 0) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        if (!progress) {
+            break;
+        }
+    }
+blocked:
+    return;
+}
+
+/* Recomputes pollset interest for both tunnel legs. The downstream
+ * registration is the shared conn->poll_handle path; the upstream
+ * fd gets its own registration under CFW_HP_TUNNEL_TOKEN. Interest
+ * mirrors the service preconditions so a full staging buffer cannot
+ * spin on level-triggered readiness. */
+static void cfw_hp_tunnel_up_interest(cfw_http_proxy_t *proxy,
+                                      cfw_hp_conn_t *conn,
+                                      uint32_t events)
+{
+    cfw_status_t st;
+
+    if (conn->up_registered) {
+        if (events == 0) {
+            (void)cfw_pollset_remove(proxy->pollset,
+                                     conn->up_poll_handle);
+            conn->up_registered = 0;
+            return;
+        }
+        st = cfw_pollset_modify(proxy->pollset, conn->up_poll_handle,
+                                events, CFW_HP_TUNNEL_TOKEN);
+        if (st != CFW_OK) {
+            (void)cfw_pollset_remove(proxy->pollset,
+                                     conn->up_poll_handle);
+            conn->up_registered = 0;
+        }
+        return;
+    }
+    if (events == 0 || !cfw_fd_valid(&conn->up_fd)) {
+        return;
+    }
+    conn->up_poll_handle = cfw_fd_get(&conn->up_fd);
+    st = cfw_pollset_add(proxy->pollset, conn->up_poll_handle, events,
+                         CFW_HP_TUNNEL_TOKEN);
+    if (st == CFW_OK) {
+        conn->up_registered = 1;
     }
 }
 
@@ -1660,6 +2176,38 @@ static void cfw_hp_update_interest(cfw_http_proxy_t *proxy,
     } else if (conn->state == CFW_HP_DRAIN &&
                cfw_fd_valid(&conn->http.fd)) {
         events = CFW_POLL_IN;
+    } else if (conn->state == CFW_HP_TUNNEL) {
+        /* Splice (ADR 0102): arm IN only while the corresponding
+         * staging queue has room so a full buffer cannot spin on
+         * level-triggered readiness; OUT only while bytes are
+         * pending downstream. */
+        if (cfw_fd_valid(&conn->http.fd)) {
+            if (!conn->tun_up_eof &&
+                conn->tun_up.size - conn->tun_up_pos <
+                    proxy->out_buffer_size) {
+                events |= CFW_POLL_IN;
+            }
+            if (conn->resp_pos < conn->resp.size ||
+                cfw_http1_conn_pending_out(&conn->http) != 0) {
+                events |= CFW_POLL_OUT;
+            }
+        }
+        {
+            uint32_t up_events = 0;
+            if (cfw_fd_valid(&conn->up_fd)) {
+                if (!conn->tun_dn_eof &&
+                    conn->resp.size - conn->resp_pos <
+                        proxy->out_buffer_size) {
+                    up_events |= CFW_POLL_IN;
+                }
+                if (conn->tun_up_pos < conn->tun_up.size ||
+                    (conn->up_tls != NULL &&
+                     cfw_tls_conn_want_write(conn->up_tls))) {
+                    up_events |= CFW_POLL_OUT;
+                }
+            }
+            cfw_hp_tunnel_up_interest(proxy, conn, up_events);
+        }
     } else {
         events = 0;
     }
@@ -1788,11 +2336,22 @@ static void cfw_hp_free_conns(cfw_http_proxy_t *proxy)
         if (conn->used) {
             cfw_http1_conn_free(&conn->http);
         }
+#if CFW_HAVE_TLS
+        if (conn->up_tls != NULL) {
+            cfw_tls_conn_destroy(conn->up_tls);
+            conn->up_tls = NULL;
+        }
+#endif
         free(conn->target);
         free(conn->headers);
         free(conn->hdr_mem);
         cfw_buffer_free(&conn->req_body);
         cfw_buffer_free(&conn->resp);
+        cfw_buffer_free(&conn->tun_up);
+        if (cfw_fd_valid(&conn->up_fd)) {
+            cfw_fd_close(&conn->up_fd);
+        }
+        free(conn->upgrade_proto);
     }
     free(proxy->conns);
     proxy->conns = NULL;
@@ -1962,8 +2521,10 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
     for (i = 0; i < proxy->max_connections; i++) {
         cfw_hp_conn_t *conn = &proxy->conns[i];
         cfw_fd_init(&conn->http.fd);
+        cfw_fd_init(&conn->up_fd);
         if (cfw_buffer_init(&conn->req_body) != CFW_OK ||
-            cfw_buffer_init(&conn->resp) != CFW_OK) {
+            cfw_buffer_init(&conn->resp) != CFW_OK ||
+            cfw_buffer_init(&conn->tun_up) != CFW_OK) {
             st = CFW_ERROR_NOMEM;
             goto fail;
         }
@@ -2023,6 +2584,11 @@ fail:
         for (i = 0; i < proxy->max_connections; i++) {
             cfw_buffer_free(&proxy->conns[i].req_body);
             cfw_buffer_free(&proxy->conns[i].resp);
+            cfw_buffer_free(&proxy->conns[i].tun_up);
+            if (cfw_fd_valid(&proxy->conns[i].up_fd)) {
+                cfw_fd_close(&proxy->conns[i].up_fd);
+            }
+            free(proxy->conns[i].upgrade_proto);
         }
         free(proxy->conns);
     }
@@ -2198,6 +2764,31 @@ cfw_status_t cfw_http_proxy_step(cfw_http_proxy_t *proxy,
             }
         }
     }
+    /* Upstream tunnel legs (ADR 0102): second registration per
+     * upgraded conn, matched by poll handle. */
+    for (i = 0; i < count; i++) {
+        cfw_hp_conn_t *tconn = NULL;
+        intptr_t handle;
+        size_t j;
+        if (events[i].token != CFW_HP_TUNNEL_TOKEN) {
+            continue;
+        }
+        handle = events[i].handle;
+        for (j = 0; j < proxy->max_connections; j++) {
+            if (proxy->conns[j].used && proxy->conns[j].up_registered &&
+                proxy->conns[j].up_poll_handle == handle &&
+                proxy->conns[j].state == CFW_HP_TUNNEL) {
+                tconn = &proxy->conns[j];
+                break;
+            }
+        }
+        if (tconn == NULL) {
+            continue;
+        }
+        (void)cfw_time_now(&tconn->last_active);
+        cfw_hp_service_tunnel(proxy, tconn);
+        cfw_hp_update_interest(proxy, tconn);
+    }
     for (i = 0; i < count; i++) {
         cfw_hp_conn_t *conn;
         if (events[i].token != CFW_HP_CONN_TOKEN) {
@@ -2255,6 +2846,13 @@ cfw_status_t cfw_http_proxy_step(cfw_http_proxy_t *proxy,
                 (CFW_POLL_IN | CFW_POLL_ERR | CFW_POLL_HUP)) {
                 (void)cfw_time_now(&conn->last_active);
                 cfw_hp_service_read(proxy, conn);
+            }
+        } else if (conn->state == CFW_HP_TUNNEL) {
+            if (events[i].events &
+                (CFW_POLL_IN | CFW_POLL_OUT | CFW_POLL_ERR |
+                 CFW_POLL_HUP)) {
+                (void)cfw_time_now(&conn->last_active);
+                cfw_hp_service_tunnel(proxy, conn);
             }
         } else if (conn->state == CFW_HP_WRITING ||
                    conn->state == CFW_HP_DONE_CLOSE ||

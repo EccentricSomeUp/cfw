@@ -955,6 +955,264 @@ cleanup:
     return rc;
 }
 
+/* WebSocket-style echo upstream for the tunnel test (ADR 0102):
+ * accepts one conn, reads the request head, replies 101, then echoes
+ * every subsequent byte back until the peer closes. */
+typedef struct {
+    cfw_fd_t listener;
+    cfw_atomic_int done;
+    uint16_t port;
+    char capture[4096];
+    size_t capture_len;
+} cfw_hp_echo_up_t;
+
+static int cfw_hp_echo_write_all(cfw_fd_t *conn, const char *data,
+                                 size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        size_t sent = 0;
+        cfw_status_t st =
+            cfw_net_send(conn, data + off, len - off, &sent);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        if (st != CFW_OK || sent == 0) {
+            return -1;
+        }
+        off += sent;
+    }
+    return 0;
+}
+
+static int cfw_hp_echo_up_run(void *arg)
+{
+    cfw_hp_echo_up_t *u = (cfw_hp_echo_up_t *)arg;
+    cfw_fd_t conn;
+    cfw_addr_t peer;
+    cfw_status_t st;
+    char buf[8192];
+    size_t len = 0;
+    size_t head_len = 0;
+    size_t echo_pos = 0;
+
+    cfw_fd_init(&conn);
+    for (;;) {
+        st = cfw_net_accept(&u->listener, &peer, &conn);
+        if (st == CFW_ERROR_WOULDBLOCK || st != CFW_OK) {
+            if (atomic_load_explicit(&u->done, memory_order_acquire) !=
+                0) {
+                return 0;
+            }
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        break;
+    }
+    while (atomic_load_explicit(&u->done, memory_order_acquire) == 0) {
+        size_t got = 0;
+        st = cfw_net_recv(&conn, buf + len, sizeof(buf) - len, &got);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        if (st != CFW_OK || got == 0) {
+            break;
+        }
+        len += got;
+        if (head_len == 0) {
+            const char *end =
+                cfw_test_memmem(buf, len, "\r\n\r\n", 4);
+            if (end != NULL) {
+                static const char resp[] =
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "\r\n";
+                head_len = (size_t)(end - buf) + 4;
+                {
+                    size_t keep = head_len < sizeof(u->capture) - 1
+                                      ? head_len
+                                      : sizeof(u->capture) - 1;
+                    memcpy(u->capture, buf, keep);
+                    u->capture[keep] = '\0';
+                    u->capture_len = keep;
+                }
+                if (cfw_hp_echo_write_all(&conn, resp,
+                                          sizeof(resp) - 1) != 0) {
+                    break;
+                }
+                echo_pos = head_len;
+            }
+        }
+        if (head_len != 0 && len > echo_pos) {
+            if (cfw_hp_echo_write_all(&conn, buf + echo_pos,
+                                      len - echo_pos) != 0) {
+                break;
+            }
+            echo_pos = len;
+        }
+    }
+    cfw_fd_close(&conn);
+    return 0;
+}
+
+static cfw_status_t cfw_hp_echo_start(cfw_hp_echo_up_t *u,
+                                      cfw_thread_t *thread)
+{
+    cfw_addr_t addr;
+    cfw_addr_t local;
+    cfw_status_t st;
+
+    memset(u, 0, sizeof(*u));
+    atomic_init(&u->done, 0);
+    cfw_fd_init(&u->listener);
+    st = cfw_addr_any(0, 0, &addr);
+    if (st != CFW_OK ||
+        cfw_addr_resolve(&addr, "127.0.0.1", 0,
+                         CFW_ADDR_FAMILY_IPV4) != CFW_OK ||
+        cfw_net_socket(AF_INET, SOCK_STREAM, 0, &u->listener) !=
+            CFW_OK ||
+        cfw_net_bind(&u->listener, &addr) != CFW_OK ||
+        cfw_net_listen(&u->listener, 4) != CFW_OK ||
+        cfw_net_local_addr(&u->listener, &local) != CFW_OK ||
+        cfw_addr_port(&local, &u->port) != CFW_OK) {
+        cfw_fd_close(&u->listener);
+        return CFW_ERROR_IO;
+    }
+    if (cfw_thread_create(thread, cfw_hp_echo_up_run, u) != CFW_OK) {
+        cfw_fd_close(&u->listener);
+        return CFW_ERROR_IO;
+    }
+    return CFW_OK;
+}
+
+static int cfw_test_http_proxy_upgrade_tunnel(void)
+{
+    cfw_hp_echo_up_t up;
+    cfw_thread_t up_thread;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t client;
+    char resp[8192];
+    size_t resp_len = 0;
+    int up_started = 0;
+    const char *req =
+        "GET /chat HTTP/1.1\r\n"
+        "Host: example.test\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZQ==\r\n"
+        "\r\n";
+    int rc = 1;
+    int spins;
+
+    CFW_HP_ASSERT(cfw_hp_echo_start(&up, &up_thread) == CFW_OK);
+    up_started = 1;
+
+    {
+        cfw_http_proxy_options_t opts;
+        cfw_http_proxy_upstream_t table[1];
+        memset(&opts, 0, sizeof(opts));
+        memset(table, 0, sizeof(table));
+        table[0].host = "127.0.0.1";
+        table[0].port = up.port;
+        opts.upstreams = table;
+        opts.upstream_count = 1;
+        CFW_HP_ASSERT(cfw_http_proxy_create(&proxy, &opts) == CFW_OK);
+    }
+
+    cfw_fd_init(&client);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &client) == CFW_OK);
+
+    /* Send the upgrade request head. */
+    {
+        size_t sent = 0;
+        CFW_HP_ASSERT(cfw_net_send(&client, req, strlen(req),
+                                   &sent) == CFW_OK &&
+                      sent == strlen(req));
+    }
+
+    /* Pump until the 101 head arrives downstream. */
+    for (spins = 0; spins < 2000; spins++) {
+        size_t got = 0;
+        cfw_status_t st = cfw_net_recv(&client, resp + resp_len,
+                                       sizeof(resp) - resp_len, &got);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            /* fall through to step */
+        } else if (st != CFW_OK) {
+            goto cleanup;
+        } else {
+            resp_len += got;
+        }
+        if (cfw_test_memmem(resp, resp_len, "\r\n\r\n", 4) != NULL) {
+            break;
+        }
+        if (cfw_http_proxy_step(proxy, NULL) != CFW_OK) {
+            goto cleanup;
+        }
+        cfw_test_sleep_us(1000);
+    }
+    CFW_HP_ASSERT(spins < 2000);
+    CFW_HP_ASSERT(resp_len > 12);
+    CFW_HP_ASSERT(memcmp(resp, "HTTP/1.1 101", 12) == 0 ||
+                  memcmp(resp, "HTTP/1.0 101", 12) == 0);
+    /* Upgrade headers survive the hop-by-hop strip on 101. */
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "websocket"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "Upgrade"));
+    /* Upstream saw the generated upgrade headers. */
+    CFW_HP_ASSERT(strstr(up.capture, "upgrade: websocket") != NULL);
+    CFW_HP_ASSERT(strstr(up.capture, "connection: Upgrade") != NULL);
+
+    /* Bidirectional splice: send a frame downstream, expect the echo
+     * back through the tunnel. */
+    {
+        static const char frame[] = "FRAME-ONE";
+        size_t sent = 0;
+        size_t want = resp_len;
+        int got_echo = 0;
+        CFW_HP_ASSERT(cfw_net_send(&client, frame, sizeof(frame) - 1,
+                                   &sent) == CFW_OK);
+        for (spins = 0; spins < 2000 && !got_echo; spins++) {
+            size_t got = 0;
+            cfw_status_t st = cfw_net_recv(
+                &client, resp + resp_len,
+                sizeof(resp) - resp_len, &got);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                /* fall through */
+            } else if (st == CFW_OK && got != 0) {
+                resp_len += got;
+            } else {
+                goto cleanup;
+            }
+            if (cfw_test_memmem(resp + want, resp_len - want,
+                                frame, sizeof(frame) - 1) != NULL) {
+                got_echo = 1;
+            }
+            if (cfw_http_proxy_step(proxy, NULL) != CFW_OK) {
+                goto cleanup;
+            }
+            cfw_test_sleep_us(1000);
+        }
+        CFW_HP_ASSERT(got_echo);
+    }
+    rc = 0;
+
+cleanup:
+    cfw_fd_close(&client);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    atomic_store_explicit(&up.done, 1, memory_order_release);
+    if (up_started) {
+        int code = 0;
+        (void)cfw_thread_join(&up_thread, &code);
+    }
+    cfw_fd_close(&up.listener);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_proxy_tls_downstream(void);
 #endif
@@ -978,6 +1236,8 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
      cfw_test_http_proxy_upstream_health},
     {"http_proxy_health_probe",
      cfw_test_http_proxy_health_probe},
+    {"http_proxy_upgrade_tunnel",
+     cfw_test_http_proxy_upgrade_tunnel},
 #if CFW_HAVE_TLS
     {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
 #endif

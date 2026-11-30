@@ -260,6 +260,9 @@ Candidates, each gated on its own ADR and audit pass:
   proxy). Active L7 health probes landed too (ADR 0101: opt-in
   `health_check_path` probing through the shared async client,
   feeding the ADR 0099 cooldown with proactive recovery).
+  Upgrade/WebSocket passthrough landed too (ADR 0102:
+  `upgrade_protocol` detach on the async client plus a bidirectional
+  splice tunnel in the proxy, cleartext or TLS on either leg).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 
