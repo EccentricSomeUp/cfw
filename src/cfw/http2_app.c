@@ -86,7 +86,8 @@ static int cfw_h2as_hop_by_hop(const cfw_strview_t *name)
            cfw_h2as_ieq(name, "keep-alive") ||
            cfw_h2as_ieq(name, "proxy-connection") ||
            cfw_h2as_ieq(name, "transfer-encoding") ||
-           cfw_h2as_ieq(name, "upgrade") || cfw_h2as_ieq(name, "te");
+           cfw_h2as_ieq(name, "upgrade") || cfw_h2as_ieq(name, "te") ||
+           cfw_h2as_ieq(name, "http2-settings");
 }
 
 /* --- stream table --- */
@@ -597,6 +598,64 @@ static cfw_status_t cfw_h2as_reject(cfw_http2_app_t *app,
     return st;
 }
 
+/* Synthesizes the same internal request view for an adopted h2c
+ * upgrade request: method/target come from the HTTP/1.1 request line,
+ * regular header fields are re-serialized (hop-by-hop fields and the
+ * consumed HTTP2-Settings are dropped), and the already-complete body
+ * is buffered. */
+static cfw_status_t cfw_h2as_adopt_request(cfw_http2_app_t *app,
+                                           cfw_h2as_stream_t *s,
+                                           const cfw_http_request_head_t *head,
+                                           const cfw_span_t *body)
+{
+    cfw_strview_t block = head->headers;
+    size_t cursor = 0;
+    int done = 0;
+    cfw_status_t st;
+
+    s->method = head->request_line.method;
+    st = cfw_buffer_append(&s->path_buf, head->request_line.target.data,
+                           head->request_line.target.size);
+    if (st != CFW_OK) {
+        return st;
+    }
+    for (;;) {
+        cfw_http_header_t field;
+        if (cfw_http_headers_next(&block, &cursor, &field, &done) != CFW_OK ||
+            done) {
+            break;
+        }
+        if (cfw_h2as_hop_by_hop(&field.name)) {
+            continue;
+        }
+        if (cfw_h2as_ieq(&field.name, "content-length")) {
+            s->cl_seen = 1;
+        }
+        st = cfw_h2as_head_line(&s->head_buf, &field.name, &field.value);
+        if (st != CFW_OK) {
+            return st;
+        }
+    }
+    if (body != NULL && body->size != 0) {
+        uint64_t cap = app->opts.max_body_size;
+        if (cap != 0 && (uint64_t)body->size > cap) {
+            s->req_ended = 1;
+            s->head_built = 1;
+            (void)cfw_time_now(&s->start);
+            return cfw_h2as_reject(app, s, CFW_HTTP_STATUS_PAYLOAD_TOO_LARGE);
+        }
+        st = cfw_buffer_append(&s->body_buf, body->data, body->size);
+        if (st != CFW_OK) {
+            return st;
+        }
+    }
+    s->request_bytes = body != NULL ? (uint64_t)body->size : 0;
+    s->req_ended = 1;
+    s->head_built = 1;
+    (void)cfw_time_now(&s->start);
+    return cfw_h2as_dispatch(app, s);
+}
+
 /* --- event feed --- */
 
 static void cfw_h2as_on_headers(cfw_http2_app_t *app,
@@ -844,7 +903,13 @@ static cfw_status_t cfw_h2as_service(cfw_http2_app_t *app)
             i++;
             continue;
         }
-        /* COLLECT streams need nothing until events arrive. */
+        /* COLLECT streams need nothing until events arrive; an
+         * adopted h2c request is already req_ended, so a headers-only
+         * response completes here. */
+        if (s->resp_done && s->req_ended) {
+            cfw_h2as_finish(app, s);
+            continue;
+        }
         i++;
     }
     return CFW_OK;
@@ -869,6 +934,27 @@ cfw_status_t cfw_http2_app_init(cfw_http2_app_t *app, cfw_fd_t *fd,
     }
     app->opts = *options;
     return CFW_OK;
+}
+
+cfw_status_t cfw_http2_app_adopt_upgrade(cfw_http2_app_t *app,
+                                         const cfw_http_request_head_t *head,
+                                         const cfw_span_t *body)
+{
+    cfw_h2as_stream_t *s;
+    cfw_status_t st;
+
+    if (app == NULL || head == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    st = cfw_http2_conn_adopt_upgrade(&app->conn);
+    if (st != CFW_OK) {
+        return st;
+    }
+    st = cfw_h2as_alloc(app, 1, NULL, &s);
+    if (st != CFW_OK) {
+        return st;
+    }
+    return cfw_h2as_adopt_request(app, s, head, body);
 }
 
 void cfw_http2_app_free(cfw_http2_app_t *app)

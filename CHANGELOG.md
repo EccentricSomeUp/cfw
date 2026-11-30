@@ -10,6 +10,20 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- h2c HTTP/1.1 Upgrade support (ADR 0109): when `cfw_server_options_t.http2`
+  is enabled, a valid bodyless `Upgrade: h2c` request now receives a
+  `101 Switching Protocols` and continues as HTTP/2 stream 1, with the
+  `HTTP2-Settings` payload applied as the peer's initial SETTINGS.
+  Prior-knowledge h2c and TLS ALPN are unchanged; malformed or
+  body-bearing upgrade requests remain ordinary HTTP/1.1.
+- `cfw_http2_conn_adopt_upgrade` / `cfw_http2_app_adopt_upgrade` adopt
+  the HTTP/1.1 request that triggered an h2c upgrade as stream 1 and
+  dispatch it through the same pipeline as HPACK-decoded requests;
+  `cfw_http2_conn_options_t` gains `upgrade_settings` /
+  `upgrade_settings_size` for the decoded `HTTP2-Settings` payload.
+
 ## [1.4.0] - 2026-11-30
 
 ### Added

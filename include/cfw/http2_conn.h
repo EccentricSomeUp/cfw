@@ -133,6 +133,15 @@ typedef struct cfw_http2_conn_options {
     /* Optional transport override (TLS); same contract as
      * cfw_http1_conn_options_t.transport. */
     const cfw_http1_transport_t *transport;
+    /* h2c Upgrade support (ADR 0109): when non-NULL, `size` bytes are
+     * the decoded HTTP2-Settings payload from the HTTP/1.1 upgrade
+     * request. They are applied as the peer's initial SETTINGS before
+     * the first frame (no SETTINGS ACK is emitted for them; the
+     * subsequent client preface SETTINGS is still acknowledged). The
+     * payload must be a multiple of 6 octets. Server-managed; cleartext
+     * h2c only — TLS uses ALPN. */
+    const unsigned char *upgrade_settings;
+    size_t upgrade_settings_size;
 } cfw_http2_conn_options_t;
 
 
@@ -225,6 +234,13 @@ CFW_API cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn,
                                          cfw_fd_t *fd,
                                          const cfw_http2_conn_options_t
                                              *options);
+/* Adopts the HTTP/1.1 request that triggered an h2c Upgrade as stream
+ * 1 (ADR 0109): the stream is created already half-closed (remote)
+ * so the application can emit the response without a HEADERS event.
+ * Must be called once, before any client frames are processed, on a
+ * connection initialized with upgrade_settings. Fails when stream 1
+ * already exists or the stream table is full. */
+CFW_API cfw_status_t cfw_http2_conn_adopt_upgrade(cfw_http2_conn_t *conn);
 CFW_API void cfw_http2_conn_free(cfw_http2_conn_t *conn);
 
 /* Produces the next connection event, reading from the socket as

@@ -215,9 +215,10 @@ Candidates, each gated on its own ADR and audit pass:
   state machine with flow control, `cfw_http2_app` dispatch adapter
   sharing the existing pipeline, and `cfw_server_options_t.http2`
   server wiring (ALPN "h2" for TLS, prior-knowledge preface sniff
-  for cleartext). Remaining deferred items each need their own ADR:
-  h2c Upgrade mechanism, server push, priority, trailer semantics,
-  h2 client, TLS-without-ALPN prior knowledge.
+  and RFC 7540 §3.2 `Upgrade: h2c` for cleartext — ADR 0109).
+  Remaining deferred items each need their own ADR: server push,
+  priority, trailer semantics, h2 client, TLS-without-ALPN prior
+  knowledge, and h2c upgrade for requests with bodies.
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a

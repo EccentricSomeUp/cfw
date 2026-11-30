@@ -89,6 +89,9 @@ typedef void (*cfw_upload_end_fn)(void *upload, int completed);
  * The server then stops HTTP framing and delivers readiness events to
  * the hook; the application drives the new protocol through the
  * cfw_upgraded_* functions. See docs/decisions/0034-protocol-upgrades.md.
+ * Exception: a valid `Upgrade: h2c` request is claimed by the server
+ * itself when `options.http2` is enabled (ADR 0109) and never reaches
+ * dispatch or this hook.
  *
  * `events` is a bitmask of CFW_UPGRADE_EV_* flags. The hook is invoked
  * once with CFW_UPGRADE_EV_READY immediately after takeover (the 101
@@ -301,12 +304,13 @@ typedef struct cfw_server_options {
      * the ALPN result ("h2" selects HTTP/2, anything else HTTP/1.x —
      * configure "h2" in cfw_tls_ctx_options_t.alpn_protos to enable
      * it), and cleartext connections are sniffed for the HTTP/2
-     * client preface (prior-knowledge h2c only; the HTTP/1.1
-     * Upgrade mechanism is not supported). HTTP/2 requests run the
-     * same dispatch pipeline via cfw_http2_app; per-request audit
+     * client preface (prior-knowledge h2c) or a valid bodyless
+     * HTTP/1.1 `Upgrade: h2c` request (ADR 0109). HTTP/2 requests run
+     * the same dispatch pipeline via cfw_http2_app; per-request audit
      * records report protocol "h2". The upload_* hooks,
      * upgrade hook, and expect/continue handling remain
-     * HTTP/1.x-only. */
+     * HTTP/1.x-only (the h2c upgrade is handled by the server before
+     * dispatch and never reaches the upgrade hook). */
     int http2;
     /* HTTP/2 connection limits (ADR 0089); consulted only when
      * http2 is nonzero. transport is managed by the server (TLS

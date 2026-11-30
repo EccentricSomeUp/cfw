@@ -138,6 +138,19 @@ CFW_API cfw_status_t cfw_http2_app_init(cfw_http2_app_t *app, cfw_fd_t *fd,
                                         const cfw_http2_conn_options_t *conn_options,
                                         const cfw_http2_app_options_t *options);
 
+/* Adopts the HTTP/1.1 request that triggered an h2c Upgrade as stream
+ * 1 (ADR 0109). The connection must have been initialized with
+ * conn_options.upgrade_settings; this function marks stream 1
+ * half-closed (remote), synthesizes the same internal request view
+ * the HPACK path produces (hop-by-hop fields and HTTP2-Settings are
+ * stripped, Content-Length is injected when needed), and dispatches
+ * it immediately. The caller must have already sent the HTTP/1.1 101
+ * response; the app's queued output begins with its SETTINGS frame.
+ * `head` and `body` are borrowed only for the call. */
+CFW_API cfw_status_t cfw_http2_app_adopt_upgrade(
+    cfw_http2_app_t *app, const cfw_http_request_head_t *head,
+    const cfw_span_t *body);
+
 CFW_API void cfw_http2_app_free(cfw_http2_app_t *app);
 
 /* Consumes all currently available connection events, runs dispatch

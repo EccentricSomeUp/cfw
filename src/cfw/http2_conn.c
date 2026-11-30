@@ -136,6 +136,29 @@ static size_t cfw_h2_open_stream_count(const cfw_http2_conn_t *conn)
     return n;
 }
 
+cfw_status_t cfw_http2_conn_adopt_upgrade(cfw_http2_conn_t *conn)
+{
+    cfw_h2_stream_t *s;
+
+    if (conn == NULL || conn->failed || conn->state == CFW_H2_STATE_FAILED ||
+        conn->state != CFW_H2_STATE_PREFACE || conn->goaway_received ||
+        conn->last_stream_id != 0 ||
+        cfw_h2_stream_find(conn, 1) != NULL ||
+        cfw_h2_open_stream_count(conn) >= conn->our_max_streams) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    s = cfw_h2_stream_alloc(conn, 1);
+    if (s == NULL) {
+        return CFW_ERROR_NOMEM;
+    }
+    /* RFC 7540 3.2: the HTTP/1.1 upgrade request is stream 1 and is
+     * implicitly half-closed from the client; only the response side
+     * remains open. */
+    s->state = CFW_H2_STREAM_HALF_CLOSED_REMOTE;
+    conn->last_stream_id = 1;
+    return CFW_OK;
+}
+
 /* Queues a raw frame (header + payload) into the outbound buffer,
  * honoring max_out_size. */
 static cfw_status_t cfw_h2_conn_queue_frame(cfw_http2_conn_t *conn,
@@ -1037,7 +1060,10 @@ cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn, cfw_fd_t *fd,
     cfw_http2_settings_t local;
 
     if (conn == NULL || fd == NULL || options == NULL ||
-        options->max_out_size == 0 || !cfw_fd_valid(fd)) {
+        options->max_out_size == 0 || !cfw_fd_valid(fd) ||
+        (options->upgrade_settings_size != 0 &&
+         (options->upgrade_settings == NULL ||
+          options->upgrade_settings_size % 6u != 0))) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
 
@@ -1090,6 +1116,18 @@ cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn, cfw_fd_t *fd,
     conn->peer.max_header_list_size = 0;
     conn->conn_in_window = (int64_t)local.initial_window_size;
     conn->conn_out_window = 65535; /* peer default until SETTINGS */
+
+    /* h2c Upgrade: HTTP2-Settings is the peer's first SETTINGS
+     * payload; apply it before the client preface's own SETTINGS
+     * frame so window/header limits are correct from the start. */
+    if (options->upgrade_settings_size != 0) {
+        status = cfw_h2_conn_apply_settings(
+            conn, options->upgrade_settings,
+            options->upgrade_settings_size);
+        if (status != CFW_OK) {
+            return status;
+        }
+    }
 
     status = cfw_buffer_init(&conn->in);
     if (status != CFW_OK) {

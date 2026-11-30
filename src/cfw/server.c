@@ -4,6 +4,7 @@
 
 #include <cfw/server.h>
 #include <cfw/strview.h>
+#include <cfw/codec.h>
 
 
 #include <cfw/net.h>
@@ -219,6 +220,14 @@ struct cfw_server_conn {
     cfw_http2_app_t *h2;
     int proto_unknown;
     int h2c_sniff;
+    /* h2c Upgrade transition (ADR 0109): h2c_upgrade marks a validated
+     * bodyless Upgrade: h2c request whose MESSAGE_DONE will switch the
+     * connection; h2c_switch means the 101 response is queued/draining
+     * and the fd must not return to HTTP/1 parsing; h2c_settings holds
+     * the decoded HTTP2-Settings payload until the app adopts stream 1. */
+    int h2c_upgrade;
+    int h2c_switch;
+    cfw_buffer_t h2c_settings;
     cfw_server_t *server;
     intptr_t handle;
     cfw_server_conn_t *next;
@@ -338,6 +347,7 @@ static void cfw_server_close_conn(cfw_server_t *server,
     cfw_buffer_free(&conn->body);
     cfw_buffer_free(&conn->head_scratch);
     cfw_buffer_free(&conn->upgrade_pending);
+    cfw_buffer_free(&conn->h2c_settings);
     free(conn->headers);
     free(conn->params);
     free(conn);
@@ -493,8 +503,12 @@ static cfw_status_t cfw_server_conn_start_h2(cfw_server_t *server,
     if (copts.max_out_size == 0) {
         copts.max_out_size = server->options.max_out_size;
     }
-    /* transport is server-managed: populated by attach_tls. */
+    /* transport is server-managed: populated by attach_tls.
+     * upgrade_settings is server-managed too: only the h2c Upgrade
+     * path (cfw_server_conn_start_h2_upgrade) supplies it. */
     copts.transport = conn->tls != NULL ? &conn->transport : NULL;
+    copts.upgrade_settings = NULL;
+    copts.upgrade_settings_size = 0;
 
     memset(&aopts, 0, sizeof(aopts));
     aopts.dispatch = server->options.dispatch;
@@ -531,6 +545,76 @@ static cfw_status_t cfw_server_conn_start_h2(cfw_server_t *server,
     cfw_http1_conn_free(&conn->http);
     conn->proto_unknown = 0;
     conn->h2c_sniff = 0;
+    return CFW_OK;
+}
+
+/* Completes an h2c Upgrade (ADR 0109): the HTTP/1.1 101 has already
+ * drained, so the fd can move to the HTTP/2 app. The decoded
+ * HTTP2-Settings payload is handed to the connection as the peer's
+ * initial SETTINGS, and the HTTP/1.1 request is adopted as stream 1
+ * before the http1 reader is freed (its head storage still backs the
+ * borrowed head view during adoption). */
+static cfw_status_t cfw_server_conn_start_h2_upgrade(
+    cfw_server_t *server, cfw_server_conn_t *conn)
+{
+    cfw_http2_conn_options_t copts;
+    cfw_http2_app_options_t aopts;
+    cfw_http2_app_options_t *ua = &server->options.http2_app;
+    cfw_fd_t fd;
+    cfw_span_t body;
+    cfw_status_t st;
+
+    memset(&copts, 0, sizeof(copts));
+    copts = server->options.http2_conn;
+    if (copts.max_out_size == 0) {
+        copts.max_out_size = server->options.max_out_size;
+    }
+    copts.transport = NULL; /* cleartext h2c only */
+    copts.upgrade_settings = conn->h2c_settings.data;
+    copts.upgrade_settings_size = conn->h2c_settings.size;
+
+    memset(&aopts, 0, sizeof(aopts));
+    aopts.dispatch = server->options.dispatch;
+    aopts.max_headers = ua->max_headers;
+    aopts.max_response_headers = ua->max_response_headers;
+    aopts.max_params = ua->max_params;
+    aopts.max_body_size = ua->max_body_size;
+    aopts.max_response_stage = ua->max_response_stage;
+    aopts.remote_addr = &conn->remote_addr;
+    aopts.tls_conn = NULL;
+    aopts.done = cfw_server_h2_done;
+    aopts.done_user = conn;
+
+    conn->h2 = calloc(1, sizeof(*conn->h2));
+    if (conn->h2 == NULL) {
+        return CFW_ERROR_NOMEM;
+    }
+    fd.handle = cfw_fd_release(&conn->http.fd);
+    st = cfw_http2_app_init(conn->h2, &fd, &copts, &aopts);
+    if (st == CFW_OK) {
+        memset(&body, 0, sizeof(body));
+        body.data = conn->body.data;
+        body.size = conn->body.size;
+        st = cfw_http2_app_adopt_upgrade(conn->h2, &conn->head, &body);
+    }
+    if (st != CFW_OK) {
+        /* fd is invalid once conn_init adopted it; closing it here is
+         * a no-op in that case and releases it on early init failure. */
+        cfw_fd_close(&fd);
+        cfw_http2_app_free(conn->h2);
+        free(conn->h2);
+        conn->h2 = NULL;
+        conn->dead = 1;
+        return st;
+    }
+    cfw_http1_conn_free(&conn->http);
+    conn->proto_unknown = 0;
+    conn->h2c_sniff = 0;
+    conn->h2c_upgrade = 0;
+    conn->h2c_switch = 0;
+    conn->have_head = 0;
+    conn->audit_pending = 0;
+    cfw_buffer_free(&conn->h2c_settings);
     return CFW_OK;
 }
 
@@ -626,6 +710,20 @@ static void cfw_server_update_conn_interest(cfw_server_t *server,
 {
     uint32_t events = 0;
     if (conn->dead) {
+        return;
+    }
+    if (conn->h2c_switch) {
+        /* 101 drain: only writability can advance the transition. */
+        if (cfw_http1_conn_pending_out(&conn->http) != 0) {
+            events = CFW_POLL_OUT;
+        }
+        if (events == 0 || events == conn->poll_events) {
+            return;
+        }
+        if (cfw_pollset_modify(server->pollset, conn->handle, events,
+                               conn) == CFW_OK) {
+            conn->poll_events = events;
+        }
         return;
     }
     if (conn->h2 != NULL) {
@@ -1456,6 +1554,250 @@ static int cfw_server_head_has_upgrade(const cfw_http_request_head_t *head)
     }
 }
 
+static size_t cfw_server_head_header_count(const cfw_http_request_head_t *head,
+                                           const char *name)
+{
+    cfw_strview_t block;
+    cfw_strview_t want;
+    size_t cursor = 0;
+    size_t count = 0;
+    int done = 0;
+
+    cfw_strview_from_cstr(&want, name);
+    block = head->headers;
+    for (;;) {
+        cfw_http_header_t field;
+        int eq = 0;
+        if (cfw_http_headers_next(&block, &cursor, &field, &done) != CFW_OK ||
+            done) {
+            break;
+        }
+        if (cfw_strview_equal_nocase(&field.name, &want, &eq) == CFW_OK && eq) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Returns 1 when any header field named `name` carries `token` in its
+ * comma-separated list (OWS-trimmed, case-insensitive). */
+static int cfw_server_head_header_has_token(
+    const cfw_http_request_head_t *head, const char *name, const char *token)
+{
+    cfw_strview_t block;
+    cfw_strview_t want_name;
+    cfw_strview_t want_token;
+    size_t cursor = 0;
+    int done = 0;
+
+    cfw_strview_from_cstr(&want_name, name);
+    cfw_strview_from_cstr(&want_token, token);
+    block = head->headers;
+    for (;;) {
+        cfw_http_header_t field;
+        int eq = 0;
+        if (cfw_http_headers_next(&block, &cursor, &field, &done) != CFW_OK ||
+            done) {
+            break;
+        }
+        if (cfw_strview_equal_nocase(&field.name, &want_name, &eq) != CFW_OK ||
+            !eq) {
+            continue;
+        }
+        {
+            size_t pos = 0;
+            while (pos <= field.value.size) {
+                size_t ts = pos;
+                size_t te;
+                cfw_strview_t item;
+                int tok_eq = 0;
+                while (pos < field.value.size &&
+                       field.value.data[pos] != ',') {
+                    pos++;
+                }
+                te = pos;
+                if (pos < field.value.size) {
+                    pos++;
+                }
+                while (ts < te &&
+                       (field.value.data[ts] == ' ' ||
+                        field.value.data[ts] == '\t')) {
+                    ts++;
+                }
+                while (te > ts &&
+                       (field.value.data[te - 1] == ' ' ||
+                        field.value.data[te - 1] == '\t')) {
+                    te--;
+                }
+                cfw_strview_init(&item, field.value.data + ts, te - ts);
+                if (cfw_strview_equal_nocase(&item, &want_token,
+                                             &tok_eq) == CFW_OK &&
+                    tok_eq) {
+                    return 1;
+                }
+                if (pos >= field.value.size) {
+                    break;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* SETTINGS payload sanity for the upgrade header: entry ranges that
+ * cfw_h2_conn_apply_settings rejects are rejected here so a malformed
+ * HTTP2-Settings value falls back to plain HTTP/1 instead of failing
+ * after the 101 has been sent. */
+static int cfw_server_h2c_settings_valid(const unsigned char *p,
+                                         size_t size)
+{
+    size_t i;
+    if (size % 6u != 0) {
+        return 0;
+    }
+    for (i = 0; i + 6 <= size; i += 6) {
+        uint32_t id = ((uint32_t)p[i] << 8) | (uint32_t)p[i + 1];
+        uint32_t val = ((uint32_t)p[i + 2] << 24) |
+                       ((uint32_t)p[i + 3] << 16) |
+                       ((uint32_t)p[i + 4] << 8) | (uint32_t)p[i + 5];
+        if (id == CFW_H2_SETTINGS_INITIAL_WINDOW_SIZE &&
+            val > 0x7FFFFFFFu) {
+            return 0;
+        }
+        if (id == CFW_H2_SETTINGS_MAX_FRAME_SIZE &&
+            (val < CFW_H2_MIN_MAX_FRAME_SIZE ||
+             val > CFW_H2_HARD_MAX_FRAME_SIZE)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Validates an HTTP/1.1 h2c Upgrade request (RFC 7540 3.2) and decodes
+ * its HTTP2-Settings payload into conn->h2c_settings. Returns 1 for a
+ * bodyless upgrade candidate, 0 for ordinary HTTP/1.1, and -1 on
+ * allocation failure (caller marks the conn dead). Body-bearing
+ * requests are declined here: they remain normal HTTP/1.1 requests. */
+static int cfw_server_h2c_request(cfw_server_t *server,
+                                  cfw_server_conn_t *conn)
+{
+    cfw_http_message_framing_t framing;
+    cfw_strview_t block;
+    cfw_strview_t settings_value;
+    size_t cursor = 0;
+    int done = 0;
+    size_t written = 0;
+    cfw_status_t st;
+
+    if (!server->options.http2 || conn->tls != NULL ||
+        conn->head.request_line.version.major != 1 ||
+        conn->head.request_line.version.minor != 1 ||
+        cfw_http_request_framing(&conn->head, &framing) != CFW_OK ||
+        framing.framing != CFW_HTTP_BODY_NONE ||
+        cfw_server_head_header_count(&conn->head, "upgrade") != 1 ||
+        !cfw_server_head_header_has_token(&conn->head, "upgrade", "h2c") ||
+        !cfw_server_head_header_has_token(&conn->head, "connection",
+                                          "upgrade") ||
+        !cfw_server_head_header_has_token(&conn->head, "connection",
+                                          "http2-settings") ||
+        cfw_server_head_header_count(&conn->head, "http2-settings") != 1) {
+        return 0;
+    }
+
+    settings_value.data = NULL;
+    settings_value.size = 0;
+    block = conn->head.headers;
+    for (;;) {
+        cfw_http_header_t field;
+        cfw_strview_t want;
+        int eq = 0;
+        if (cfw_http_headers_next(&block, &cursor, &field, &done) != CFW_OK ||
+            done) {
+            break;
+        }
+        cfw_strview_from_cstr(&want, "http2-settings");
+        if (cfw_strview_equal_nocase(&field.name, &want, &eq) == CFW_OK &&
+            eq) {
+            settings_value = field.value;
+            break;
+        }
+    }
+    if (settings_value.data == NULL) {
+        return 0;
+    }
+
+    cfw_buffer_clear(&conn->h2c_settings);
+    /* The encoded form is always at least as long as the decoded
+     * payload, so it is a tight reserve bound. */
+    st = cfw_buffer_reserve(&conn->h2c_settings, settings_value.size);
+    if (st != CFW_OK) {
+        return -1;
+    }
+    st = cfw_base64url_decode(&settings_value, conn->h2c_settings.data,
+                              conn->h2c_settings.capacity, &written);
+    if (st != CFW_OK ||
+        !cfw_server_h2c_settings_valid(conn->h2c_settings.data, written)) {
+        cfw_buffer_free(&conn->h2c_settings);
+        return 0;
+    }
+    conn->h2c_settings.size = written;
+    return 1;
+}
+
+/* Moves the connection to HTTP/2 once the queued 101 has fully
+ * drained. Called after every h1 flush while h2c_switch is set. */
+static void cfw_server_h2c_maybe_switch(cfw_server_t *server,
+                                        cfw_server_conn_t *conn)
+{
+    if (!conn->h2c_switch || conn->dead ||
+        cfw_http1_conn_pending_out(&conn->http) != 0) {
+        return;
+    }
+    if (cfw_server_conn_start_h2_upgrade(server, conn) != CFW_OK) {
+        conn->dead = 1;
+    }
+}
+
+/* Queues the h2c 101 and begins the protocol transition. If bytes were
+ * already buffered past the request they cannot be HTTP/2 (the client
+ * must wait for the 101 before sending its preface), so the upgrade is
+ * declined and the request is dispatched as ordinary HTTP/1.1. */
+static void cfw_server_h2c_finish(cfw_server_t *server,
+                                  cfw_server_conn_t *conn)
+{
+    static const char response[] =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Connection: Upgrade\r\n"
+        "Upgrade: h2c\r\n"
+        "\r\n";
+    cfw_http1_server_t *reader = &conn->http.server;
+    size_t avail = reader->pending.size - reader->pending_pos;
+
+    if (avail != 0) {
+        conn->h2c_upgrade = 0;
+        cfw_buffer_free(&conn->h2c_settings);
+        cfw_server_handle_done(server, conn);
+        return;
+    }
+    if (cfw_http1_conn_queue(&conn->http, response,
+                             sizeof(response) - 1) != CFW_OK) {
+        conn->dead = 1;
+        return;
+    }
+    conn->http.close_after_write = 0;
+    conn->h2c_upgrade = 0;
+    conn->h2c_switch = 1;
+    conn->have_head = 0;
+    conn->audit_pending = 0; /* the h2 stream emits the audit record */
+    cfw_buffer_clear(&conn->body);
+    cfw_server_conn_deadline(conn, server->options.keep_alive_timeout);
+    if (cfw_http1_conn_flush(&conn->http) == CFW_ERROR_IO) {
+        conn->dead = 1;
+        return;
+    }
+    cfw_server_h2c_maybe_switch(server, conn);
+}
+
 /* Takes over an upgraded connection (ADR 0034): stages any input bytes
  * the HTTP reader already buffered past the request, marks the conn
  * upgraded, and invokes the app hook once with CFW_UPGRADE_EV_READY.
@@ -1563,6 +1905,7 @@ static void cfw_server_service_read(cfw_server_t *server,
             conn->route_pattern.data = NULL;
             conn->route_pattern.size = 0;
             cfw_buffer_clear(&conn->body);
+            conn->h2c_upgrade = 0;
             /* Defensive: a previous request's upload should already be
              * ended; if one leaked, report it incomplete. */
             if (conn->upload != NULL) {
@@ -1599,6 +1942,17 @@ static void cfw_server_service_read(cfw_server_t *server,
                 if (expect == 1) {
                     cfw_server_expect_continue(server, conn);
                 }
+            }
+            /* h2c Upgrade (ADR 0109): a validated bodyless
+             * Upgrade: h2c request switches protocols at MESSAGE_DONE
+             * instead of dispatching as HTTP/1.1. */
+            {
+                int h2c = cfw_server_h2c_request(server, conn);
+                if (h2c < 0) {
+                    conn->dead = 1;
+                    break;
+                }
+                conn->h2c_upgrade = h2c;
             }
             /* Upload hooks: begin once per request whose framing
              * declares a non-empty body, after all head validation so
@@ -1657,7 +2011,11 @@ static void cfw_server_service_read(cfw_server_t *server,
             break;
         case CFW_HTTP1_EV_MESSAGE_DONE:
             if (conn->have_head) {
-                cfw_server_handle_done(server, conn);
+                if (conn->h2c_upgrade) {
+                    cfw_server_h2c_finish(server, conn);
+                } else {
+                    cfw_server_handle_done(server, conn);
+                }
             }
             break;
         case CFW_HTTP1_EV_ERROR:
@@ -1678,7 +2036,7 @@ static void cfw_server_service_read(cfw_server_t *server,
             break;
         }
         if (conn->dead || conn->stream_fn != NULL || conn->rejecting ||
-            conn->upgraded) {
+            conn->upgraded || conn->h2c_switch || conn->h2 != NULL) {
             break;
         }
     }
@@ -1692,6 +2050,18 @@ static void cfw_server_service_conn(cfw_server_t *server,
     }
     if (conn->upgraded) {
         cfw_server_service_upgraded(server, conn, events);
+        cfw_server_update_conn_interest(server, conn);
+        return;
+    }
+    /* h2c 101 is queued/draining: do not feed more bytes to the HTTP/1
+     * reader — the next bytes belong to the HTTP/2 preface once the fd
+     * moves. Only POLLOUT can make progress here. */
+    if (conn->h2c_switch) {
+        if ((events & CFW_POLL_OUT) &&
+            cfw_http1_conn_flush(&conn->http) == CFW_ERROR_IO) {
+            conn->dead = 1;
+        }
+        cfw_server_h2c_maybe_switch(server, conn);
         cfw_server_update_conn_interest(server, conn);
         return;
     }
@@ -1796,6 +2166,13 @@ static void cfw_server_service_conn(cfw_server_t *server,
             cfw_server_service_read(server, conn);
         }
     }
+    /* An h2c upgrade can complete inside service_read: the fd now
+     * belongs to the HTTP/2 app, so do not touch the freed http1 conn. */
+    if (conn->h2 != NULL) {
+        cfw_server_service_h2(server, conn, events);
+        cfw_server_update_conn_interest(server, conn);
+        return;
+    }
     if (!conn->dead && (events & CFW_POLL_OUT)) {
         if (cfw_http1_conn_flush(&conn->http) == CFW_ERROR_IO) {
             conn->dead = 1;
@@ -1811,6 +2188,9 @@ static void cfw_server_service_conn(cfw_server_t *server,
         cfw_http1_conn_pending_out(&conn->http) > 0 &&
         cfw_http1_conn_flush(&conn->http) == CFW_ERROR_IO) {
         conn->dead = 1;
+    }
+    if (!conn->dead) {
+        cfw_server_h2c_maybe_switch(server, conn);
     }
     cfw_server_update_conn_interest(server, conn);
 }
@@ -1926,7 +2306,8 @@ static void cfw_server_accept(cfw_server_t *server)
             (server->options.max_params != 0 && conn->params == NULL) ||
             cfw_buffer_init(&conn->body) != CFW_OK ||
             cfw_buffer_init(&conn->head_scratch) != CFW_OK ||
-            cfw_buffer_init(&conn->upgrade_pending) != CFW_OK) {
+            cfw_buffer_init(&conn->upgrade_pending) != CFW_OK ||
+            cfw_buffer_init(&conn->h2c_settings) != CFW_OK) {
             cfw_http1_conn_free(&conn->http);
             if (conn->tls != NULL) {
                 cfw_tls_conn_destroy(conn->tls);

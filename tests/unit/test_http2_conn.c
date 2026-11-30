@@ -1290,6 +1290,74 @@ static int test_h2_conn_continuation_outbound(void)
     return 0;
 }
 
+static int test_h2_conn_adopt_upgrade(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char upgrade_settings[] = {0x00, 0x04, 0x00, 0x00, 0x10, 0x00};
+    unsigned char out[1024];
+    cfw_http2_event_t ev;
+    int spins;
+    size_t got, off;
+    int saw_ack = 0, saw_headers = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 1 << 20;
+    opts.upgrade_settings = upgrade_settings;
+    opts.upgrade_settings_size = sizeof(upgrade_settings);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+
+    /* Stream 1 is adopted half-closed (remote); a second adoption and
+     * any later client stream id <= 1 are rejected. */
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_adopt_upgrade(&conn), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_adopt_upgrade(&conn),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    spins = 0;
+    for (;;) {
+        cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            break;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        CFW_TEST_ASSERT_TRUE(spins++ < 100);
+        cfw_test_sleep_us(1000);
+    }
+
+    /* The adopted stream accepts a response without a HEADERS event. */
+    CFW_TEST_ASSERT_EQ(
+        cfw_http2_conn_send_response_headers(&conn, 1, cfw_test_sv("200"),
+                                             NULL, 0, 1),
+        CFW_OK);
+    cfw_http2_conn_flush(&conn);
+
+    got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
+    CFW_TEST_ASSERT_TRUE(got >= 45);
+    off = 0;
+    while (off < got) {
+        uint8_t type, flags;
+        uint32_t sid;
+        size_t plen;
+        (void)cfw_test_h2_next_frame(out, got, &off, &type, &flags, &sid,
+                                     &plen);
+        if (sid == 0 && type == CFW_H2_FRAME_SETTINGS &&
+            (flags & CFW_H2_FLAG_ACK) != 0) {
+            saw_ack = 1;
+        }
+        if (sid == 1 && type == CFW_H2_FRAME_HEADERS) {
+            CFW_TEST_ASSERT_TRUE((flags & CFW_H2_FLAG_END_HEADERS) != 0);
+            CFW_TEST_ASSERT_TRUE((flags & CFW_H2_FLAG_END_STREAM) != 0);
+            saw_headers = 1;
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(saw_ack);
+    CFW_TEST_ASSERT_TRUE(saw_headers);
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http2_conn_cases[] = {
     {"h2_conn_init_and_settings", test_h2_conn_init_and_settings},
     {"h2_conn_headers_and_stream_end",
@@ -1308,5 +1376,6 @@ const cfw_test_case cfw_test_http2_conn_cases[] = {
     {"h2_conn_send_errors", test_h2_conn_send_errors},
     {"h2_conn_continuation_outbound",
      test_h2_conn_continuation_outbound},
+    {"h2_conn_adopt_upgrade", test_h2_conn_adopt_upgrade},
     {NULL, NULL},
 };
