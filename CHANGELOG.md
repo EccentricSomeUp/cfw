@@ -10,6 +10,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-30
+
 ### Added
 
 - HTTP/2 client response trailers (ADR 0113):
