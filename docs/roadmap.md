@@ -249,9 +249,11 @@ Candidates, each gated on its own ADR and audit pass:
   prerequisite landed as `cfw/http_async.h` (ADR 0094,
   `cfw_http_async_client_t`). L7 reverse proxy landed as
   `cfw/http_proxy.h` (ADR 0096, `cfw_http_proxy_t`: round-robin
-  upstreams, header rewriting, XFF, bounded buffering). L7 health
-  checks, least-connection scheduling, and streaming body relay
-  remain open on top of it (own ADRs).
+  upstreams, header rewriting, XFF, bounded buffering). Response
+  streaming landed on top (ADR 0097: head/body sink callbacks with
+  backpressure on the async client, incremental relay with framing
+  translation in the proxy). L7 health checks, least-connection
+  scheduling, and streaming request bodies remain open (own ADRs).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 

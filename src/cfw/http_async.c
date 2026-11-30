@@ -112,6 +112,11 @@ typedef struct cfw_ha_conn {
     uint64_t body_bytes;
     uint64_t max_body;
     cfw_buffer_t body_acc;
+    /* Sink backpressure (ADR 0097): when body_sink returns
+     * CFW_ERROR_WOULDBLOCK the refused chunk is retained here and the
+     * conn stops reading until cfw_http_async_sink_resume retries it. */
+    cfw_buffer_t sink_hold;
+    int sink_paused;
 
     /* Keep-alive pooling (ADR 0095). While IDLE the request snapshot
      * pointers may dangle, so the pool key is copied: remote address
@@ -273,6 +278,7 @@ static void cfw_ha_conn_release(cfw_http_async_client_t *client,
     cfw_buffer_free(&conn->out_head);
     cfw_buffer_free(&conn->in);
     cfw_buffer_free(&conn->body_acc);
+    cfw_buffer_free(&conn->sink_hold);
     free(conn->idle_host);
     conn->idle_host = NULL;
     if (conn->reader_ready) {
@@ -399,6 +405,8 @@ static void cfw_ha_conn_reset_io(cfw_ha_conn_t *conn)
     memset(&conn->resp_head, 0, sizeof(conn->resp_head));
     memset(&conn->framing, 0, sizeof(conn->framing));
     cfw_buffer_clear(&conn->body_acc);
+    cfw_buffer_clear(&conn->sink_hold);
+    conn->sink_paused = 0;
     if (conn->reader_ready) {
         cfw_http_head_reader_reset(&conn->reader);
     }
@@ -527,10 +535,27 @@ static void cfw_ha_conn_update_interest(cfw_http_async_client_t *client,
         }
         break;
     case CFW_HA_READING_HEAD:
-    case CFW_HA_READING_BODY:
         want = CFW_POLL_IN;
         if (conn->tls != NULL && cfw_tls_conn_want_write(conn->tls)) {
             want |= CFW_POLL_OUT;
+        }
+        break;
+    case CFW_HA_READING_BODY:
+        if (conn->sink_paused) {
+            /* Sink backpressure (ADR 0097): stop reading until
+             * cfw_http_async_sink_resume; the request deadline is
+             * still enforced by the step() sweep. */
+            want = 0;
+            if (conn->tls != NULL &&
+                cfw_tls_conn_want_write(conn->tls)) {
+                want = CFW_POLL_OUT;
+            }
+        } else {
+            want = CFW_POLL_IN;
+            if (conn->tls != NULL &&
+                cfw_tls_conn_want_write(conn->tls)) {
+                want |= CFW_POLL_OUT;
+            }
         }
         break;
     case CFW_HA_IDLE:
@@ -810,6 +835,20 @@ static cfw_status_t cfw_ha_deliver(cfw_ha_conn_t *conn, const void *data,
     }
     if (conn->req.body_sink != NULL) {
         st = conn->req.body_sink(conn->req.body_sink_user, data, size);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            /* Backpressure (ADR 0097): retain the refused chunk and
+             * pause; the caller checks conn->sink_paused and stops
+             * delivery until cfw_http_async_sink_resume retries it.
+             * body_bytes counts pipeline-accepted bytes, so the held
+             * chunk is accounted now. */
+            st = cfw_buffer_append(&conn->sink_hold, data, size);
+            if (st != CFW_OK) {
+                return CFW_ERROR_NOMEM;
+            }
+            conn->sink_paused = 1;
+            conn->body_bytes += size;
+            return CFW_OK;
+        }
         if (st != CFW_OK) {
             return st;
         }
@@ -910,6 +949,13 @@ static cfw_status_t cfw_ha_head_step(cfw_http_async_client_t *client,
             conn->framing.framing == CFW_HTTP_BODY_CONTENT_LENGTH
                 ? conn->framing.content_length
                 : 0;
+        if (conn->req.head_sink != NULL) {
+            st = conn->req.head_sink(conn->req.head_sink_user,
+                                     &conn->resp_head, &conn->framing);
+            if (st != CFW_OK) {
+                return st;
+            }
+        }
         conn->state = CFW_HA_READING_BODY;
         return CFW_OK;
     }
@@ -924,6 +970,10 @@ static cfw_status_t cfw_ha_body_step(cfw_http_async_client_t *client,
     cfw_status_t st;
 
     *finished = 0;
+    if (conn->sink_paused) {
+        /* Held chunk not yet accepted; only sink_resume clears this. */
+        return CFW_ERROR_WOULDBLOCK;
+    }
     switch (conn->framing.framing) {
     case CFW_HTTP_BODY_NONE:
         *finished = 1;
@@ -957,8 +1007,14 @@ static cfw_status_t cfw_ha_body_step(cfw_http_async_client_t *client,
             if (st != CFW_OK) {
                 return st;
             }
+            /* Bytes are consumed into the sink pipeline (sink or
+             * hold buffer) before the pause check so resume never
+             * re-delivers them. */
             conn->in_pos += take;
             conn->body_remaining -= (uint64_t)take;
+            if (conn->sink_paused) {
+                return CFW_ERROR_WOULDBLOCK;
+            }
         }
         *finished = 1;
         return CFW_OK;
@@ -1006,6 +1062,9 @@ static cfw_status_t cfw_ha_body_step(cfw_http_async_client_t *client,
                 if (st != CFW_OK) {
                     return st;
                 }
+                if (conn->sink_paused) {
+                    return CFW_ERROR_WOULDBLOCK;
+                }
             }
             if (fin) {
                 *finished = 1;
@@ -1032,6 +1091,9 @@ static cfw_status_t cfw_ha_body_step(cfw_http_async_client_t *client,
                     return st;
                 }
                 conn->in_pos = conn->in.size;
+                if (conn->sink_paused) {
+                    return CFW_ERROR_WOULDBLOCK;
+                }
                 continue;
             }
             st = cfw_ha_conn_fill(client, conn, &eof);
@@ -1872,6 +1934,40 @@ cfw_status_t cfw_http_async_step(cfw_http_async_client_t *client,
     }
     cfw_ha_refill(client);
     return CFW_OK;
+}
+
+void cfw_http_async_sink_resume(cfw_http_async_client_t *client)
+{
+    size_t i;
+
+    if (client == NULL) {
+        return;
+    }
+    for (i = 0; i < client->max_connections; i++) {
+        cfw_ha_conn_t *conn = &client->conns[i];
+        cfw_status_t st;
+
+        if (!conn->used || !conn->sink_paused ||
+            conn->state != CFW_HA_READING_BODY ||
+            conn->req.body_sink == NULL || conn->sink_hold.size == 0) {
+            continue;
+        }
+        /* Retry the held chunk verbatim; the sink contract requires
+         * WOULDBLOCK to leave all bytes unconsumed. */
+        st = conn->req.body_sink(conn->req.body_sink_user,
+                                 conn->sink_hold.data,
+                                 conn->sink_hold.size);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            continue;
+        }
+        if (st != CFW_OK) {
+            cfw_ha_conn_fail(client, conn, st);
+            continue;
+        }
+        cfw_buffer_clear(&conn->sink_hold);
+        conn->sink_paused = 0;
+        cfw_ha_conn_service(client, conn);
+    }
 }
 
 cfw_status_t cfw_http_async_run(cfw_http_async_client_t *client)

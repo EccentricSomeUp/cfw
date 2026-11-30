@@ -349,6 +349,171 @@ cleanup:
     return rc;
 }
 
+typedef struct {
+    int calls;
+    uint32_t status_code;
+    cfw_http_body_framing_t framing;
+    cfw_http_message_framing_t framing_full;
+} cfw_test_head_result_t;
+
+static cfw_status_t cfw_test_head_sink(void *user,
+                                       const cfw_http_response_head_t *head,
+                                       const cfw_http_message_framing_t *framing)
+{
+    cfw_test_head_result_t *r = (cfw_test_head_result_t *)user;
+
+    r->calls++;
+    r->status_code = head->status_code;
+    r->framing = framing->framing;
+    r->framing_full = *framing;
+    return CFW_OK;
+}
+
+/* head_sink fires once with the parsed head and framing before any
+ * body_sink/done delivery (ADR 0097). */
+static int cfw_test_http_async_head_sink(void)
+{
+    cfw_test_httpd_t httpd;
+    cfw_thread_t thread;
+    cfw_http_async_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http_async_request_t req;
+    cfw_test_result_t result;
+    cfw_test_head_result_t head;
+    int rc = 1;
+
+    memset(&httpd, 0, sizeof(httpd));
+    httpd.responses[0] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 5\r\n"
+        "\r\n"
+        "hello";
+    httpd.response_count = 1;
+    CFW_HA_ASSERT(cfw_test_httpd_start(&httpd) == CFW_OK);
+    CFW_HA_ASSERT(cfw_thread_create(&thread, cfw_test_httpd_run,
+                                      &httpd) == CFW_OK);
+
+    CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_make_client(&client, 4, 16) == CFW_OK);
+
+    memset(&result, 0, sizeof(result));
+    atomic_init(&result.done, 0);
+    memset(&head, 0, sizeof(head));
+    memset(&req, 0, sizeof(req));
+    req.remote = &addr;
+    req.method = CFW_HTTP_METHOD_GET;
+    req.target = "/head";
+    req.head_sink = cfw_test_head_sink;
+    req.head_sink_user = &head;
+    req.done = cfw_test_done;
+    req.user = &result;
+
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_drive(client, &result.done) == 0);
+
+    CFW_HA_ASSERT(result.status == CFW_OK);
+    CFW_HA_ASSERT_EQ(head.calls, 1);
+    CFW_HA_ASSERT_EQ(head.status_code, 200);
+    CFW_HA_ASSERT_EQ(head.framing, CFW_HTTP_BODY_CONTENT_LENGTH);
+    CFW_HA_ASSERT_EQ(head.framing_full.content_length, 5);
+    rc = 0;
+
+cleanup:
+    cfw_http_async_client_destroy(client);
+    cfw_test_httpd_stop(&httpd, &thread);
+    return rc;
+}
+
+typedef struct {
+    cfw_test_result_t result;
+    int allow;
+    int blocked;
+} cfw_test_pause_t;
+
+static cfw_status_t cfw_test_pause_sink(void *user, const void *data,
+                                        size_t size)
+{
+    cfw_test_pause_t *p = (cfw_test_pause_t *)user;
+
+    if (!p->allow) {
+        p->blocked++;
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    return cfw_test_sink(&p->result, data, size);
+}
+
+/* body_sink WOULDBLOCK pauses upstream reads; sink_resume retries the
+ * held chunk and delivery completes (ADR 0097). */
+static int cfw_test_http_async_sink_pause_resume(void)
+{
+    cfw_test_httpd_t httpd;
+    cfw_thread_t thread;
+    cfw_http_async_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http_async_request_t req;
+    cfw_test_pause_t pause;
+    int spins;
+    int rc = 1;
+
+    memset(&httpd, 0, sizeof(httpd));
+    httpd.responses[0] =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "5\r\nhello\r\n"
+        "6\r\n world\r\n"
+        "0\r\n\r\n";
+    httpd.response_count = 1;
+    CFW_HA_ASSERT(cfw_test_httpd_start(&httpd) == CFW_OK);
+    CFW_HA_ASSERT(cfw_thread_create(&thread, cfw_test_httpd_run,
+                                      &httpd) == CFW_OK);
+
+    CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
+    CFW_HA_ASSERT(cfw_test_make_client(&client, 4, 16) == CFW_OK);
+
+    memset(&pause, 0, sizeof(pause));
+    atomic_init(&pause.result.done, 0);
+    memset(&req, 0, sizeof(req));
+    req.remote = &addr;
+    req.method = CFW_HTTP_METHOD_GET;
+    req.target = "/pause";
+    req.body_sink = cfw_test_pause_sink;
+    req.body_sink_user = &pause;
+    req.done = cfw_test_done;
+    req.user = &pause.result;
+
+    CFW_HA_ASSERT(cfw_http_async_perform(client, &req) == CFW_OK);
+
+    /* Drive manually: resume paused sinks each iteration and open
+     * the gate after the first pause is observed. */
+    for (spins = 0; spins < 400; spins++) {
+        if (atomic_load_explicit(&pause.result.done,
+                                 memory_order_acquire) != 0) {
+            break;
+        }
+        if (cfw_http_async_step(client, NULL) != CFW_OK) {
+            goto cleanup;
+        }
+        cfw_http_async_sink_resume(client);
+        if (pause.blocked > 0 && spins > 5) {
+            pause.allow = 1;
+        }
+    }
+    CFW_HA_ASSERT(atomic_load_explicit(&pause.result.done,
+                                       memory_order_acquire) != 0);
+    CFW_HA_ASSERT(pause.blocked > 0);
+    CFW_HA_ASSERT(pause.result.status == CFW_OK);
+    CFW_HA_ASSERT_EQ(pause.result.body_bytes, 11);
+    CFW_HA_ASSERT(strcmp(pause.result.body, "hello world") == 0);
+    rc = 0;
+
+cleanup:
+    cfw_http_async_client_destroy(client);
+    cfw_test_httpd_stop(&httpd, &thread);
+    return rc;
+}
+
 static int cfw_test_http_async_timeout(void)
 {
     cfw_test_httpd_t httpd;
@@ -736,6 +901,9 @@ const cfw_test_case cfw_test_http_async_cases[] = {
     {"http_async_post_body", cfw_test_http_async_post_body},
     {"http_async_chunked", cfw_test_http_async_chunked},
     {"http_async_sink", cfw_test_http_async_sink},
+    {"http_async_head_sink", cfw_test_http_async_head_sink},
+    {"http_async_sink_pause_resume",
+     cfw_test_http_async_sink_pause_resume},
     {"http_async_timeout", cfw_test_http_async_timeout},
     {"http_async_pending_overflow", cfw_test_http_async_pending_overflow},
     {"http_async_rejects_managed_header",

@@ -12,6 +12,20 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Streaming response delivery (ADR 0097): `cfw_http_async_request_t`
+  gains `head_sink`/`head_sink_user` (invoked once when the final
+  response head is parsed, before body delivery) and `body_sink` may
+  now return `CFW_ERROR_WOULDBLOCK` to pause delivery without
+  consuming bytes; `cfw_http_async_sink_resume` retries held chunks
+  client-wide while request deadlines keep enforcing expiry.
+  `cfw_http_proxy_t` relays upstream responses incrementally instead
+  of buffering them whole: response heads are serialized on arrival,
+  bodies stream through bounded staging with sink backpressure,
+  framing is translated (Content-Length passthrough, chunked
+  re-encode for HTTP/1.1 downstreams, close-delimited for HTTP/1.0),
+  and mid-stream downstream death uses the orphan state so sink
+  callbacks never touch freed staging. Per-connection memory is now
+  bounded by `2 * out_buffer_size` regardless of body size.
 - `cfw/http_proxy.h`: L7 HTTP/1.1 reverse proxy (ADR 0096) —
   `cfw_http_proxy_t` accepts downstream HTTP/1.1 connections via
   `cfw_http1_conn_t`, forwards requests through a shared
@@ -20,8 +34,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   ways, injects `X-Forwarded-For`, optionally terminates TLS
   downstream (`options.tls_ctx`, ADR 0058 transport seam), and
   relays responses with backpressure-bounded writes. Request bodies are buffered up to
-  `max_request_body_size` (413 beyond); responses are buffered up to
-  the async client's `max_body_size`. Upstream failures yield 502.
+  `max_request_body_size` (413 beyond); response bodies stream
+  (ADR 0097). Upstream failures yield 502.
   v1 scope: no streaming bodies, no Upgrade/WebSocket passthrough,
   HTTP/1.1 only on both legs (TLS supported on each).
 - Opt-in keep-alive pooling for `cfw_http_async_client_t` (ADR 0095):

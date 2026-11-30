@@ -160,8 +160,13 @@ typedef struct cfw_http_async_request {
     /* Optional streaming response-body sink (same contract as the
      * synchronous client): invoked on the loop thread with decoded
      * chunks; must return CFW_OK to continue, any other status aborts
-     * the request with that status. When NULL the body accumulates
-     * (bounded by max_body_size) into result.body. */
+     * the request with that status — EXCEPT CFW_ERROR_WOULDBLOCK,
+     * which pauses delivery without consuming bytes (ADR 0097): the
+     * client retains the refused chunk privately and stops reading
+     * the socket until cfw_http_async_sink_resume is called. On
+     * WOULDBLOCK the sink MUST NOT have consumed any part of the
+     * chunk; the same bytes are retried verbatim. When NULL the body
+     * accumulates (bounded by max_body_size) into result.body. */
     cfw_status_t (*body_sink)(void *user, const void *data,
                               size_t size);
     void *body_sink_user;
@@ -171,6 +176,18 @@ typedef struct cfw_http_async_request {
      * on the loop thread, before the connection slot is released.
      * Requests abandoned by destroy never invoke it. Required. */
     cfw_http_async_done_fn done;
+    /* Optional response-head callback (ADR 0097): invoked exactly
+     * once on the loop thread when the final response head has been
+     * parsed and body framing determined — interim 1xx responses are
+     * skipped, matching done semantics. head and framing point into
+     * client-owned storage valid only for the call. Return CFW_OK to
+     * proceed to body delivery; any other status fails the request
+     * and done fires with that status. There is no pause semantics —
+     * the callback must not block. NULL skips the callback. */
+    cfw_status_t (*head_sink)(void *user,
+                              const cfw_http_response_head_t *head,
+                              const cfw_http_message_framing_t *framing);
+    void *head_sink_user;
 } cfw_http_async_request_t;
 
 /* Allocates a client. Returns CFW_ERROR_INVALID_ARGUMENT for NULL
@@ -211,6 +228,15 @@ CFW_API cfw_status_t cfw_http_async_step(
  * shutdown, stop new performs, keep stepping until the count
  * queries reach zero, then destroy. */
 CFW_API cfw_status_t cfw_http_async_run(cfw_http_async_client_t *client);
+
+/* Resumes every connection whose body_sink paused delivery by
+ * returning CFW_ERROR_WOULDBLOCK (ADR 0097). Each paused connection
+ * retries its held chunk once; sinks that still cannot accept remain
+ * paused, and any other sink error fails that request. Call whenever
+ * downstream capacity may have freed — typically after draining a
+ * response buffer. Safe to call with no paused connections. Must be
+ * called on the loop thread (same threading contract as step). */
+CFW_API void cfw_http_async_sink_resume(cfw_http_async_client_t *client);
 
 /* Requests shutdown: prevents new performs and wakes a blocked
  * run()/step(). Idempotent; safe to call from a different thread

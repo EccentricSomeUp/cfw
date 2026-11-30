@@ -309,7 +309,8 @@ cleanup:
 
 /* Upstream sends hop-by-hop headers (including a Connection-nominated
  * token) plus a chunked body; the proxy must strip the hop-by-hop
- * headers, decode the chunked body, and re-emit Content-Length. */
+ * headers and re-frame the decoded body as downstream chunked
+ * (streaming relay, ADR 0097). */
 static int cfw_test_http_proxy_response_rewrite(void)
 {
     cfw_hp_upstream_t up;
@@ -339,14 +340,14 @@ static int cfw_test_http_proxy_response_rewrite(void)
     CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req, resp,
                                        sizeof(resp), &resp_len) == 0);
     CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "200"));
-    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "content-length: 5"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len,
+                                   "transfer-encoding: chunked"));
     CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "x-good: kept"));
-    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "hello"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "5\r\nhello\r\n"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "0\r\n\r\n"));
+    CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len, "content-length:"));
     CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len, "x-bad:"));
     CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len, "keep-alive:"));
-    CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len,
-                                   "transfer-encoding:"));
-    CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len, "chunked"));
     rc = 0;
 cleanup:
     cfw_fd_close(&client);
@@ -541,6 +542,135 @@ cleanup:
     return rc;
 }
 
+/* Chunked upstream body larger than out_buffer_size: the streaming
+ * relay must engage sink backpressure and still deliver the full
+ * re-chunked body downstream (ADR 0097). */
+static int cfw_test_http_proxy_stream_large_chunked(void)
+{
+    cfw_hp_upstream_t up;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t client;
+    int rc = 1;
+    char *resp = NULL;
+    size_t resp_len = 0;
+    char *script = NULL;
+    size_t script_len;
+    size_t i;
+    size_t a_count = 0;
+    static const char *req = "GET / HTTP/1.1\r\nhost: h\r\n\r\n";
+    /* 5 chunks x 64 KiB = 320 KiB > default 256 KiB out buffer. */
+    enum { NCHUNKS = 5, CHUNK = 65536 };
+
+    memset(&up, 0, sizeof(up));
+    script_len = 256 + (size_t)NCHUNKS * (16 + CHUNK + 16) + 16;
+    script = (char *)malloc(script_len);
+    resp = (char *)malloc(768 * 1024);
+    CFW_HP_ASSERT(script != NULL && resp != NULL);
+    {
+        int n = snprintf(script, script_len,
+                         "HTTP/1.1 200 OK\r\n"
+                         "transfer-encoding: chunked\r\n"
+                         "x-tag: stream\r\n"
+                         "\r\n");
+        CFW_HP_ASSERT(n > 0);
+        {
+            size_t off = (size_t)n;
+            char *p = script + off;
+            for (i = 0; i < (size_t)NCHUNKS; i++) {
+                n = snprintf(p, script_len - off, "%x\r\n", CHUNK);
+                CFW_HP_ASSERT(n > 0);
+                p += (size_t)n;
+                off += (size_t)n;
+                memset(p, 'A', CHUNK);
+                p += CHUNK;
+                off += CHUNK;
+                memcpy(p, "\r\n", 2);
+                p += 2;
+                off += 2;
+            }
+            memcpy(p, "0\r\n\r\n", 5);
+            off += 5;
+            script_len = off;
+        }
+        script[script_len] = '\0';
+    }
+    up.httpd.responses[0] = script;
+    up.httpd.response_count = 1;
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up, 0) == 0);
+    CFW_HP_ASSERT(cfw_hp_proxy_create(&proxy, &up, 1, 0, 0) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &client) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req, resp,
+                                       768 * 1024, &resp_len) == 0);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "200"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len,
+                                   "transfer-encoding: chunked"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "x-tag: stream"));
+    /* Every upstream payload byte must appear exactly once as 'A'
+     * (chunk-size hex is lowercase, never 'A'). */
+    for (i = 0; i < resp_len; i++) {
+        if (resp[i] == 'A') {
+            a_count++;
+        }
+    }
+    CFW_HP_ASSERT_EQ(a_count, (size_t)NCHUNKS * (size_t)CHUNK);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "0\r\n\r\n"));
+    rc = 0;
+cleanup:
+    free(script);
+    free(resp);
+    cfw_fd_close(&client);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_upstream_stop(&up);
+    return rc;
+}
+
+/* HTTP/1.0 downstream cannot do chunked: a chunked upstream body is
+ * close-delimited instead (ADR 0097). */
+static int cfw_test_http_proxy_stream_http10(void)
+{
+    cfw_hp_upstream_t up;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t client;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    static const char *script =
+        "HTTP/1.1 200 OK\r\n"
+        "transfer-encoding: chunked\r\n"
+        "\r\n"
+        "5\r\nhello\r\n"
+        "6\r\n world\r\n"
+        "0\r\n\r\n";
+    static const char *req = "GET / HTTP/1.0\r\n\r\n";
+
+    memset(&up, 0, sizeof(up));
+    up.httpd.responses[0] = script;
+    up.httpd.response_count = 1;
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up, 0) == 0);
+    CFW_HP_ASSERT(cfw_hp_proxy_create(&proxy, &up, 1, 0, 0) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &client) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "200"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "connection: close"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "hello world"));
+    CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len,
+                                   "transfer-encoding:"));
+    CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len, "chunked"));
+    rc = 0;
+cleanup:
+    cfw_fd_close(&client);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_upstream_stop(&up);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_proxy_tls_downstream(void);
 #endif
@@ -554,6 +684,9 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_upstream_down", cfw_test_http_proxy_upstream_down},
     {"http_proxy_body_too_large", cfw_test_http_proxy_body_too_large},
     {"http_proxy_round_robin", cfw_test_http_proxy_round_robin},
+    {"http_proxy_stream_large_chunked",
+     cfw_test_http_proxy_stream_large_chunked},
+    {"http_proxy_stream_http10", cfw_test_http_proxy_stream_http10},
 #if CFW_HAVE_TLS
     {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
 #endif
