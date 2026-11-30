@@ -214,6 +214,32 @@ if(NOT WIN32)
     add_test(NAME cfw_pollset_poll COMMAND cfw_pollset_poll_tests)
 endif()
 
+# io_uring backend variant (ADR 0091): only built when the opt-in
+# CFW_ENABLE_IOURING probe succeeded, so the suite exercises the real
+# backend on capable kernels without changing default builds.
+if(CFW_HAVE_IOURING)
+    add_executable(cfw_pollset_iouring_tests
+        ../src/cfw/pollset.c
+        unit/test_pollset.c
+        unit/test_pollset_main.c
+    )
+
+    target_include_directories(cfw_pollset_iouring_tests PRIVATE
+        unit
+        ${CMAKE_SOURCE_DIR}/src/cfw
+    )
+    target_link_libraries(cfw_pollset_iouring_tests PRIVATE cfw)
+    target_compile_definitions(cfw_pollset_iouring_tests PRIVATE
+        CFW_POLLF_BACKEND=iouring
+    )
+
+    cfw_apply_strict_flags(cfw_pollset_iouring_tests)
+    cfw_apply_hardening_flags(cfw_pollset_iouring_tests)
+    cfw_apply_sanitizer_flags(cfw_pollset_iouring_tests)
+
+    add_test(NAME cfw_pollset_iouring COMMAND cfw_pollset_iouring_tests)
+endif()
+
 # Backend compile fixtures: these object targets verify that each backend
 # selection still compiles when forced, without requiring the host to provide
 # every platform's runtime headers. kqueue uses a minimal stub header on

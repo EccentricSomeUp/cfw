@@ -32,6 +32,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   path; the client exchange was rewritten as head-then-counted-body
   so responses of any size fit fixed buffers. `mode:` is reported
   alongside `tls:` in the output.
+- Opt-in io_uring pollset backend (ADR 0091): `-DCFW_ENABLE_IOURING=ON`
+  on Linux builds the `cfw_pollset_t` backend on raw
+  `io_uring_setup`/ring-`mmap`/`io_uring_enter` syscalls (no liburing
+  dependency), using multishot `IORING_OP_POLL_ADD` per fd and
+  generation-tagged `user_data` so stale completions from
+  cancelled/replaced polls are dropped safely. Default builds are
+  unchanged; a `CFW_POLLF_BACKEND=iouring` fixture runs the full
+  pollset suite against the backend when the probe succeeds.
 
 ## [1.3.0] - 2026-11-30
 

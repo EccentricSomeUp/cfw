@@ -47,8 +47,9 @@ extern "C" {
  *   cfw_pollset_wait. Concurrent use requires external synchronization
  *   or one pollset per thread.
  *
- * Platform support: POSIX — epoll on Linux/Android, kqueue on
- * macOS/BSD, poll() fallback elsewhere — and Windows via WSAPoll
+ * Platform support: POSIX — io_uring on Linux when built with
+ * CFW_ENABLE_IOURING (ADR 0091), epoll on other Linux/Android, kqueue
+ * on macOS/BSD, poll() fallback elsewhere — and Windows via WSAPoll
  * (ADR 0072). On any platform without a backend every function
  * returns CFW_ERROR_UNAVAILABLE.
  */

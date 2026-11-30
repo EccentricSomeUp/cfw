@@ -54,6 +54,7 @@ macro(cfw_detect_platform)
             EPOLL
             KQUEUE
             POLL
+            IOURING
             GETRANDOM
             ARC4RANDOM_BUF
             ACCEPT4
@@ -148,6 +149,43 @@ int main(void)
     return ready + (int)(POLLIN | POLLOUT | POLLERR | POLLHUP | POLLNVAL);
 }
 ]==] CFW_CHECK_HAVE_POLL)
+
+        if(CFW_ENABLE_IOURING AND CFW_PLATFORM_LINUX)
+            # Opt-in io_uring backend (ADR 0091): probe the raw syscall
+            # surface the backend uses — setup, ring mmap, enter, and
+            # the multishot-poll flag (header >= Linux 5.13).
+            check_c_source_compiles([==[
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void)
+{
+    struct io_uring_params p;
+    struct io_uring_sqe sqe;
+    struct io_uring_cqe cqe;
+    int fd = (int)syscall(__NR_io_uring_setup, 8, &p);
+    void *sq = MAP_FAILED;
+    void *cq = MAP_FAILED;
+    void *sqes = MAP_FAILED;
+    size_t sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+    size_t cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(cqe);
+    int flags = IORING_POLL_ADD_MULTI;
+    if (fd >= 0) {
+        sq = mmap(0, sq_sz, PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        cq = mmap(0, cq_sz, PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+        sqes = mmap(0, p.sq_entries * sizeof(sqe), PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        (void)syscall(__NR_io_uring_enter, fd, 0, 0, 0, NULL, 0);
+    }
+    return fd < 0 || sq == MAP_FAILED || cq == MAP_FAILED ||
+           sqes == MAP_FAILED || flags != IORING_POLL_ADD_MULTI ||
+           sqe.opcode != IORING_OP_NOP || cqe.user_data != 0;
+}
+]==] CFW_CHECK_HAVE_IOURING)
+        endif()
 
         check_c_source_compiles([==[
 #include <sys/random.h>
@@ -274,6 +312,7 @@ int main(void)
             EPOLL
             KQUEUE
             POLL
+            IOURING
             GETRANDOM
             ARC4RANDOM_BUF
             ACCEPT4

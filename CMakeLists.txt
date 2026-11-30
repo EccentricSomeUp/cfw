@@ -14,8 +14,6 @@ include(GNUInstallDirs)
 include(cmake/cfw_compile_options.cmake)
 include(cmake/cfw_platform_detection.cmake)
 
-cfw_detect_platform()
-
 # Stable ABI lineage, exposed via CFW_ABI_VERSION / cfw_get_abi_version().
 # 1 denotes the ABI frozen at the 1.0.0 release; bump only when a
 # breaking ABI change ships (always a MAJOR release). See
@@ -31,6 +29,11 @@ option(CFW_ENABLE_TSAN "Enable the ThreadSanitizer data-race detector" OFF)
 option(CFW_ENABLE_HARDENING "Enable available platform hardening flags" ON)
 option(CFW_ENABLE_TLS "Build the optional OpenSSL-backed TLS module (ADR 0057)" OFF)
 option(CFW_ENABLE_FUZZING "Build coverage-guided fuzz targets (ADR 0077)" OFF)
+option(CFW_ENABLE_IOURING "Build the opt-in io_uring pollset backend (ADR 0091, Linux only)" OFF)
+
+# Detection must run after the options above: the io_uring probe is
+# gated on CFW_ENABLE_IOURING (ADR 0091).
+cfw_detect_platform()
 
 if(CFW_ENABLE_TSAN)
     if(CFW_ENABLE_SANITIZERS)

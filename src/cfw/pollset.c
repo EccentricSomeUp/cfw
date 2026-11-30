@@ -22,7 +22,8 @@
     #define CFW_POLLF_BACKEND_epoll 1
     #define CFW_POLLF_BACKEND_kqueue 2
     #define CFW_POLLF_BACKEND_poll 3
-    #define CFW_POLLF_BACKEND_none 4
+    #define CFW_POLLF_BACKEND_iouring 4
+    #define CFW_POLLF_BACKEND_none 5
     #define CFW_POLLF_BACKEND_CAT_I(a, b) a##b
     #define CFW_POLLF_BACKEND_CAT(a, b) CFW_POLLF_BACKEND_CAT_I(a, b)
     #define CFW_POLLF_BACKEND_VALUE \
@@ -30,8 +31,10 @@
     #if CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_epoll && \
         CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_kqueue && \
         CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_poll && \
+        CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_iouring && \
         CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_none
-        #error "CFW_POLLF_BACKEND must be one of: epoll, kqueue, poll, none"
+        #error "CFW_POLLF_BACKEND must be one of: epoll, kqueue, poll, " \
+               "iouring, none"
     #endif
 #endif
 
@@ -51,9 +54,25 @@
         #include <poll.h>
         #include <unistd.h>
         #define CFW_POLLF_HAVE_POLL 1
+    #elif CFW_POLLF_BACKEND_VALUE == CFW_POLLF_BACKEND_iouring
+        #include <poll.h>
+        #include <linux/io_uring.h>
+        #include <sys/mman.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        #define CFW_POLLF_HAVE_IOURING 1
     #else
         #define CFW_POLLF_HAVE_NONE 1
     #endif
+#elif CFW_HAVE_IOURING
+    /* Opt-in io_uring backend (ADR 0091); preferred over epoll when the
+     * build enables it. */
+    #include <poll.h>
+    #include <linux/io_uring.h>
+    #include <sys/mman.h>
+    #include <sys/syscall.h>
+    #include <unistd.h>
+    #define CFW_POLLF_HAVE_IOURING 1
 #elif CFW_HAVE_EPOLL
     #include <sys/epoll.h>
     #include <unistd.h>
@@ -83,6 +102,7 @@
     #undef CFW_POLLF_BACKEND_epoll
     #undef CFW_POLLF_BACKEND_kqueue
     #undef CFW_POLLF_BACKEND_poll
+    #undef CFW_POLLF_BACKEND_iouring
     #undef CFW_POLLF_BACKEND_none
     #undef CFW_POLLF_BACKEND_CAT_I
     #undef CFW_POLLF_BACKEND_CAT
@@ -96,7 +116,8 @@
 /* The none backend validates nothing; these helpers serve the real
  * backends only. */
 #if defined(CFW_POLLF_HAVE_EPOLL) || defined(CFW_POLLF_HAVE_KQUEUE) || \
-    defined(CFW_POLLF_HAVE_POLL) || defined(CFW_POLLF_HAVE_WSAPOLL)
+    defined(CFW_POLLF_HAVE_POLL) || defined(CFW_POLLF_HAVE_WSAPOLL) || \
+    defined(CFW_POLLF_HAVE_IOURING)
 static int cfw_pollset_level_is_valid(uint32_t events)
 {
     const uint32_t known = CFW_POLL_IN | CFW_POLL_OUT | CFW_POLL_ERR |
@@ -1436,6 +1457,587 @@ cfw_status_t cfw_pollset_wait(cfw_pollset_t *pollset,
     }
     *count = produced;
     return CFW_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* io_uring backend (Linux, opt-in ADR 0091)                           */
+/* ------------------------------------------------------------------ */
+
+#elif defined(CFW_POLLF_HAVE_IOURING)
+
+#include <stdatomic.h>
+
+/* Fixed slot table; user_data packs (gen << 32 | index + 1) and the
+ * cancel request's own user_data flips the top bit, so completions
+ * from cancelled or replaced polls are dropped by generation check
+ * instead of dereferenced. See ADR 0091. */
+/* Slot array is sized for the largest ring we attempt; the runtime
+ * fd cap scales with the entries the kernel actually grants, since
+ * ring memory is charged against RLIMIT_MEMLOCK and large rings can
+ * fail with ENOMEM on constrained hosts. */
+#define CFW_IORING_MAX_FDS 2048u
+#define CFW_IORING_MAX_ENTRIES 4096u
+static const unsigned cfw_iouring_entry_steps[] = {4096u, 2048u, 1024u,
+                                                   512u};
+#define CFW_IORING_UD_CANCEL UINT64_C(0x8000000000000000)
+#define CFW_IORING_UD_INDEX_MASK UINT32_C(0xffffffff)
+#define CFW_IORING_UD_GEN_MASK UINT32_C(0x7fffffff)
+
+typedef _Atomic unsigned cfw_iouring_u32;
+
+typedef struct cfw_iouring_slot {
+    intptr_t handle;
+    void *token;
+    uint32_t gen;
+    uint32_t mask; /* armed POLL* mask */
+    int used;
+} cfw_iouring_slot_t;
+
+struct cfw_pollset {
+    int ring_fd;
+    void *sq_ring;
+    size_t sq_ring_size;
+    void *cq_ring;
+    size_t cq_ring_size;
+    void *sqes;
+    size_t sqes_size;
+    cfw_iouring_u32 *sq_head;
+    cfw_iouring_u32 *sq_tail;
+    unsigned *sq_ring_mask;
+    unsigned *sq_entries_n;
+    unsigned *sq_array;
+    cfw_iouring_u32 *cq_head;
+    cfw_iouring_u32 *cq_tail;
+    unsigned *cq_ring_mask;
+    struct io_uring_cqe *cqes;
+    unsigned sq_tail_cached;
+    unsigned sq_pending;
+    uint32_t max_fds;
+    cfw_iouring_slot_t slots[CFW_IORING_MAX_FDS];
+    uint32_t free_stack[CFW_IORING_MAX_FDS];
+    uint32_t free_count;
+};
+
+static uint64_t cfw_iouring_make_ud(const cfw_iouring_slot_t *slot,
+                                    uint32_t index)
+{
+    return ((uint64_t)(slot->gen & CFW_IORING_UD_GEN_MASK) << 32) |
+           (uint64_t)(index + 1u);
+}
+
+static int32_t cfw_iouring_find(const cfw_pollset_t *pollset,
+                                intptr_t handle)
+{
+    uint32_t i;
+
+    for (i = 0; i < pollset->max_fds; i++) {
+        if (pollset->slots[i].used && pollset->slots[i].handle == handle) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static uint32_t cfw_cfw_to_pollmask(uint32_t events)
+{
+    uint32_t mask = 0;
+
+    if ((events & CFW_POLL_IN) != 0) {
+        mask |= POLLIN;
+    }
+    if ((events & CFW_POLL_OUT) != 0) {
+        mask |= POLLOUT;
+    }
+    return mask;
+}
+
+static uint32_t cfw_pollmask_to_cfw(int res)
+{
+    uint32_t events = 0;
+
+    if (res < 0) {
+        return CFW_POLL_ERR | CFW_POLL_HUP;
+    }
+    if ((res & POLLIN) != 0) {
+        events |= CFW_POLL_IN;
+    }
+    if ((res & POLLOUT) != 0) {
+        events |= CFW_POLL_OUT;
+    }
+    if ((res & (POLLERR | POLLNVAL)) != 0) {
+        events |= CFW_POLL_ERR;
+    }
+    if ((res & POLLHUP) != 0) {
+        events |= CFW_POLL_HUP;
+    }
+    return events;
+}
+
+static cfw_status_t cfw_iouring_flush(cfw_pollset_t *pollset)
+{
+    unsigned pending = pollset->sq_pending;
+    int ret;
+
+    if (pending == 0) {
+        return CFW_OK;
+    }
+    atomic_store_explicit(pollset->sq_tail, pollset->sq_tail_cached,
+                          memory_order_release);
+    for (;;) {
+        ret = (int)syscall(__NR_io_uring_enter, pollset->ring_fd, pending, 0,
+                           0, NULL, 0);
+        if (ret >= 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return CFW_ERROR_IO;
+    }
+    pollset->sq_pending -= (unsigned)ret;
+    return CFW_OK;
+}
+
+/* Ensures room for `needed` more SQEs, flushing the SQ if the ring is
+ * (nearly) full. Returns CFW_OK when `needed` slots are guaranteed. */
+static cfw_status_t cfw_iouring_sq_reserve(cfw_pollset_t *pollset,
+                                           unsigned needed)
+{
+    unsigned head;
+
+    for (;;) {
+        head = atomic_load_explicit(pollset->sq_head,
+                                    memory_order_acquire);
+        if (pollset->sq_tail_cached - head + needed <=
+            *pollset->sq_entries_n) {
+            return CFW_OK;
+        }
+        if (cfw_iouring_flush(pollset) != CFW_OK) {
+            return CFW_ERROR_IO;
+        }
+    }
+}
+
+static struct io_uring_sqe *cfw_iouring_sqe_get(cfw_pollset_t *pollset)
+{
+    unsigned idx;
+    struct io_uring_sqe *sqe;
+
+    if (cfw_iouring_sq_reserve(pollset, 1) != CFW_OK) {
+        return NULL;
+    }
+    idx = pollset->sq_tail_cached & *pollset->sq_ring_mask;
+    /* sq_array was identity-mapped at create: slot idx <-> sqes[idx]. */
+    sqe = &((struct io_uring_sqe *)pollset->sqes)[idx];
+    memset(sqe, 0, sizeof(*sqe));
+    pollset->sq_tail_cached++;
+    pollset->sq_pending++;
+    return sqe;
+}
+
+static void cfw_iouring_prep_poll(struct io_uring_sqe *sqe, int fd,
+                                  uint32_t mask, uint64_t ud)
+{
+    sqe->opcode = IORING_OP_POLL_ADD;
+    sqe->fd = fd;
+    sqe->poll32_events = mask;
+    sqe->len = IORING_POLL_ADD_MULTI;
+    sqe->user_data = ud;
+}
+
+static void cfw_iouring_prep_cancel(struct io_uring_sqe *sqe, uint64_t target)
+{
+    sqe->opcode = IORING_OP_ASYNC_CANCEL;
+    sqe->fd = -1;
+    sqe->addr = target;
+    sqe->user_data = target | CFW_IORING_UD_CANCEL;
+}
+
+static cfw_status_t cfw_iouring_deadline_ts(
+    const cfw_timepoint_t *deadline, struct __kernel_timespec *ts, int *expired)
+{
+    cfw_timepoint_t now;
+    cfw_duration_t remaining;
+    cfw_status_t status;
+
+    *expired = 0;
+    if (deadline == NULL) {
+        return CFW_OK;
+    }
+    status = cfw_time_now(&now);
+    if (status != CFW_OK) {
+        return status;
+    }
+    status = cfw_timepoint_diff(deadline, &now, &remaining);
+    if (status != CFW_OK) {
+        return status;
+    }
+    if (remaining.nanoseconds <= 0) {
+        *expired = 1;
+        return CFW_OK;
+    }
+    ts->tv_sec = remaining.nanoseconds / INT64_C(1000000000);
+    ts->tv_nsec = remaining.nanoseconds % INT64_C(1000000000);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_pollset_create(cfw_pollset_t **pollset)
+{
+    struct io_uring_params params;
+    cfw_pollset_t *set;
+    char *sq_ring;
+    char *cq_ring;
+    size_t sq_ring_size;
+    size_t cq_ring_size;
+    int fd;
+    uint32_t i;
+
+    if (pollset == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+
+    fd = -1;
+    for (i = 0; i < sizeof(cfw_iouring_entry_steps) /
+                        sizeof(cfw_iouring_entry_steps[0]);
+         i++) {
+        memset(&params, 0, sizeof(params));
+        fd = (int)syscall(__NR_io_uring_setup,
+                          cfw_iouring_entry_steps[i], &params);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != ENOMEM) {
+            return CFW_ERROR_UNAVAILABLE;
+        }
+    }
+    if (fd < 0) {
+        return CFW_ERROR_NOMEM;
+    }
+
+    sq_ring_size = (size_t)params.sq_off.array +
+                   (size_t)params.sq_entries * sizeof(unsigned);
+    cq_ring_size = (size_t)params.cq_off.cqes +
+                   (size_t)params.cq_entries * sizeof(struct io_uring_cqe);
+    if (cq_ring_size > sq_ring_size) {
+        sq_ring_size = cq_ring_size;
+    }
+
+    set = (cfw_pollset_t *)calloc(1, sizeof(*set));
+    if (set == NULL) {
+        close(fd);
+        return CFW_ERROR_NOMEM;
+    }
+    set->ring_fd = fd;
+    /* Half the ring stays available for armed polls plus transient
+     * cancel/poll SQEs; never exceed the fixed slot table. */
+    set->max_fds = params.sq_entries / 2u;
+    if (set->max_fds > CFW_IORING_MAX_FDS) {
+        set->max_fds = CFW_IORING_MAX_FDS;
+    }
+    if (set->max_fds == 0) {
+        set->max_fds = 1;
+    }
+    set->free_count = set->max_fds;
+    for (i = 0; i < set->max_fds; i++) {
+        set->free_stack[i] = set->max_fds - 1u - i;
+        set->slots[i].gen = 0;
+        set->slots[i].used = 0;
+    }
+
+    sq_ring = (char *)mmap(NULL, sq_ring_size, PROT_READ | PROT_WRITE,
+                           MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+    if (sq_ring == MAP_FAILED) {
+        goto fail_set;
+    }
+    set->sq_ring = sq_ring;
+    set->sq_ring_size = sq_ring_size;
+
+    if ((params.features & IORING_FEAT_SINGLE_MMAP) != 0) {
+        cq_ring = sq_ring;
+        set->cq_ring = cq_ring;
+    } else {
+        cq_ring = (char *)mmap(NULL, cq_ring_size, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, fd,
+                               IORING_OFF_CQ_RING);
+        if (cq_ring == MAP_FAILED) {
+            goto fail_set;
+        }
+        set->cq_ring = cq_ring;
+        set->cq_ring_size = cq_ring_size;
+    }
+
+    set->sqes = mmap(NULL, (size_t)params.sq_entries * sizeof(struct io_uring_sqe),
+                     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+                     IORING_OFF_SQES);
+    set->sqes_size = (size_t)params.sq_entries * sizeof(struct io_uring_sqe);
+    if (set->sqes == MAP_FAILED) {
+        goto fail_set;
+    }
+
+    set->sq_head = (cfw_iouring_u32 *)(sq_ring + params.sq_off.head);
+    set->sq_tail = (cfw_iouring_u32 *)(sq_ring + params.sq_off.tail);
+    set->sq_ring_mask = (unsigned *)(sq_ring + params.sq_off.ring_mask);
+    set->sq_entries_n = (unsigned *)(sq_ring + params.sq_off.ring_entries);
+    set->sq_array = (unsigned *)(sq_ring + params.sq_off.array);
+    set->cq_head = (cfw_iouring_u32 *)(cq_ring + params.cq_off.head);
+    set->cq_tail = (cfw_iouring_u32 *)(cq_ring + params.cq_off.tail);
+    set->cq_ring_mask = (unsigned *)(cq_ring + params.cq_off.ring_mask);
+    set->cqes = (struct io_uring_cqe *)(cq_ring + params.cq_off.cqes);
+
+    /* Identity-map ring slots to SQE indices once; the kernel reads
+     * sq_array[slot] to locate each submission. */
+    {
+        unsigned n = *set->sq_entries_n;
+        if (n > params.sq_entries) {
+            n = params.sq_entries;
+        }
+        for (i = 0; i < n; i++) {
+            set->sq_array[i] = i;
+        }
+    }
+
+    *pollset = set;
+    return CFW_OK;
+
+fail_set:
+    if (set->sq_ring != NULL && set->sq_ring != MAP_FAILED) {
+        munmap(set->sq_ring, set->sq_ring_size);
+    }
+    if (set->cq_ring != NULL && set->cq_ring != MAP_FAILED &&
+        set->cq_ring != set->sq_ring) {
+        munmap(set->cq_ring, set->cq_ring_size);
+    }
+    if (set->sqes != NULL && set->sqes != MAP_FAILED) {
+        munmap(set->sqes, set->sqes_size);
+    }
+    close(fd);
+    free(set);
+    return CFW_ERROR_UNAVAILABLE;
+}
+
+void cfw_pollset_destroy(cfw_pollset_t *pollset)
+{
+    if (pollset == NULL) {
+        return;
+    }
+    if (pollset->sq_ring != NULL && pollset->sq_ring != MAP_FAILED) {
+        munmap(pollset->sq_ring, pollset->sq_ring_size);
+    }
+    if (pollset->cq_ring != NULL && pollset->cq_ring != MAP_FAILED &&
+        pollset->cq_ring != pollset->sq_ring) {
+        munmap(pollset->cq_ring, pollset->cq_ring_size);
+    }
+    if (pollset->sqes != NULL && pollset->sqes != MAP_FAILED) {
+        munmap(pollset->sqes, pollset->sqes_size);
+    }
+    close(pollset->ring_fd);
+    free(pollset);
+}
+
+cfw_status_t cfw_pollset_add(cfw_pollset_t *pollset, intptr_t handle,
+                             uint32_t events, void *token)
+{
+    cfw_iouring_slot_t *slot;
+    struct io_uring_sqe *sqe;
+    uint32_t index;
+    uint64_t ud;
+
+    if (pollset == NULL || !cfw_pollset_handle_is_valid(handle) ||
+        !cfw_pollset_level_is_valid(events) ||
+        cfw_iouring_find(pollset, handle) >= 0) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (pollset->free_count == 0) {
+        return CFW_ERROR_NOMEM;
+    }
+
+    index = pollset->free_stack[--pollset->free_count];
+    slot = &pollset->slots[index];
+    slot->used = 1;
+    slot->handle = handle;
+    slot->token = token;
+    slot->mask = cfw_cfw_to_pollmask(events);
+
+    sqe = cfw_iouring_sqe_get(pollset);
+    if (sqe == NULL) {
+        slot->used = 0;
+        pollset->free_stack[pollset->free_count++] = index;
+        return CFW_ERROR_IO;
+    }
+    ud = cfw_iouring_make_ud(slot, index);
+    cfw_iouring_prep_poll(sqe, (int)handle, slot->mask, ud);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_pollset_modify(cfw_pollset_t *pollset, intptr_t handle,
+                                uint32_t events, void *token)
+{
+    cfw_iouring_slot_t *slot;
+    struct io_uring_sqe *sqe_cancel;
+    struct io_uring_sqe *sqe_poll;
+    int32_t index;
+    uint64_t ud_old;
+    uint64_t ud_new;
+
+    if (pollset == NULL || !cfw_pollset_handle_is_valid(handle) ||
+        !cfw_pollset_level_is_valid(events)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    index = cfw_iouring_find(pollset, handle);
+    if (index < 0) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (cfw_iouring_sq_reserve(pollset, 2) != CFW_OK) {
+        return CFW_ERROR_IO;
+    }
+
+    slot = &pollset->slots[index];
+    ud_old = cfw_iouring_make_ud(slot, (uint32_t)index);
+
+    /* Bump the generation so completions from the old armed poll are
+     * dropped as stale; the cancel targets the old user_data. */
+    slot->gen = (slot->gen + 1u) & CFW_IORING_UD_GEN_MASK;
+    slot->token = token;
+    slot->mask = cfw_cfw_to_pollmask(events);
+    ud_new = cfw_iouring_make_ud(slot, (uint32_t)index);
+
+    sqe_cancel = cfw_iouring_sqe_get(pollset);
+    sqe_poll = cfw_iouring_sqe_get(pollset);
+    if (sqe_cancel == NULL || sqe_poll == NULL) {
+        return CFW_ERROR_IO;
+    }
+    cfw_iouring_prep_cancel(sqe_cancel, ud_old);
+    cfw_iouring_prep_poll(sqe_poll, (int)handle, slot->mask, ud_new);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_pollset_remove(cfw_pollset_t *pollset, intptr_t handle)
+{
+    cfw_iouring_slot_t *slot;
+    struct io_uring_sqe *sqe;
+    int32_t index;
+    uint64_t ud_old;
+
+    if (pollset == NULL || !cfw_pollset_handle_is_valid(handle)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    index = cfw_iouring_find(pollset, handle);
+    if (index < 0) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+
+    sqe = cfw_iouring_sqe_get(pollset);
+    if (sqe == NULL) {
+        return CFW_ERROR_IO;
+    }
+
+    slot = &pollset->slots[index];
+    ud_old = cfw_iouring_make_ud(slot, (uint32_t)index);
+    slot->used = 0;
+    slot->gen = (slot->gen + 1u) & CFW_IORING_UD_GEN_MASK;
+    pollset->free_stack[pollset->free_count++] = (uint32_t)index;
+
+    cfw_iouring_prep_cancel(sqe, ud_old);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_pollset_wait(cfw_pollset_t *pollset,
+                              const cfw_timepoint_t *deadline,
+                              cfw_poll_event_t *events, size_t max_events,
+                              size_t *count)
+{
+    struct io_uring_getevents_arg ga;
+    struct __kernel_timespec ts;
+    size_t produced;
+    int expired;
+    int ret;
+    cfw_status_t status;
+
+    if (pollset == NULL || events == NULL || count == NULL ||
+        max_events == 0 || max_events > INT32_MAX) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+
+    status = cfw_iouring_flush(pollset);
+    if (status != CFW_OK) {
+        return status;
+    }
+
+    for (;;) {
+        status = cfw_iouring_deadline_ts(deadline, &ts, &expired);
+        if (status != CFW_OK) {
+            return status;
+        }
+        if (expired) {
+            *count = 0;
+            return CFW_ERROR_TIMEOUT;
+        }
+
+        /* The 5th enter() argument is a sigset_t pointer; timeouts go
+         * through IORING_ENTER_EXT_ARG's getevents_arg.ts pointer. */
+        memset(&ga, 0, sizeof(ga));
+        ga.ts = deadline != NULL ? (uint64_t)(uintptr_t)&ts : 0;
+        ret = (int)syscall(__NR_io_uring_enter, pollset->ring_fd, 0, 1,
+                           IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                           &ga, sizeof(ga));
+        if (ret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno != ETIME) {
+                return CFW_ERROR_IO;
+            }
+            /* Kernel timeout fired; fall through to reap + recheck. */
+        }
+
+        /* Reap every posted completion; completions beyond max_events
+         * are consumed and dropped — level-triggered semantics make
+         * the kernel re-report still-ready descriptors. */
+        produced = 0;
+        {
+            unsigned head = atomic_load_explicit(pollset->cq_head,
+                                                 memory_order_relaxed);
+            unsigned tail = atomic_load_explicit(pollset->cq_tail,
+                                                 memory_order_acquire);
+            unsigned mask = *pollset->cq_ring_mask;
+            while (head != tail) {
+                struct io_uring_cqe *cqe =
+                    &pollset->cqes[head & mask];
+                uint64_t ud = cqe->user_data;
+                uint32_t idx;
+                uint32_t gen;
+                cfw_iouring_slot_t *slot;
+                head++;
+                if ((ud & CFW_IORING_UD_CANCEL) != 0) {
+                    continue;
+                }
+                idx = (uint32_t)(ud & CFW_IORING_UD_INDEX_MASK);
+                gen = (uint32_t)((ud >> 32) & CFW_IORING_UD_GEN_MASK);
+                if (idx == 0 || idx > CFW_IORING_MAX_FDS) {
+                    continue;
+                }
+                slot = &pollset->slots[idx - 1u];
+                if (!slot->used || slot->gen != gen) {
+                    continue;
+                }
+                if (produced < max_events) {
+                    events[produced].handle = slot->handle;
+                    events[produced].events =
+                        cfw_pollmask_to_cfw(cqe->res);
+                    events[produced].token = slot->token;
+                    produced++;
+                }
+            }
+            atomic_store_explicit(pollset->cq_head, head,
+                                  memory_order_release);
+        }
+
+        if (produced > 0) {
+            *count = produced;
+            return CFW_OK;
+        }
+        /* Only stale/cancel completions arrived; keep waiting. */
+    }
 }
 
 /* ------------------------------------------------------------------ */
