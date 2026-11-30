@@ -236,8 +236,8 @@ Candidates, each gated on its own ADR and audit pass:
   existing tests). Resumable/ranged uploads — met for the framework
   layer (ADR 0087: `cfw_http_content_range_parse` + operations-doc
   pattern; upload-state storage stays application-side). The
-  connection-coalescing groundwork shared with HTTP/2 remains open,
-  deferred to the HTTP/2 ADR.
+  connection-coalescing groundwork shared with HTTP/2 is closed —
+  the shipped h2 stack provides coalescing natively (ADR 0117).
 - Graceful reload — met for SO_REUSEPORT platforms (ADR 0086:
   documented drain + new-worker-first orchestration in
   `docs/operations.md`; in-process drain already provided by
@@ -346,7 +346,9 @@ implement or formally descope with rationale:
   seam, and the Windows listener-FD transfer path deferred from the
   ADR 0086 graceful-reload work; each needs its own ADR.
 - Connection-coalescing groundwork shared with HTTP/2, deferred from
-  Phase 12.
+  Phase 12 — closed by decision (ADR 0117: the h2 server multiplexes
+  streams per connection and the h2 client pools upstream connections,
+  so coalescing is inherent; no HTTP/1.1-side groundwork was needed).
 
 ### Phase 15: Assurance infrastructure
 
