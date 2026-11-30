@@ -60,11 +60,12 @@ typedef struct cfw_static_options {
      * Content-Encoding and Vary: Accept-Encoding. 0 = identity only. */
     int precompressed;
     /* Nonzero lets the server deliver file bodies via zero-copy
-     * sendfile(2) where supported (ADR 0090): the response carries a
-     * cfw_file_body_t hint alongside the usual stream. Cleartext
-     * HTTP/1.1 connections use it; TLS, HTTP/2, and platforms without
-     * sendfile transparently keep the buffered stream path, so this
-     * flag is always safe to enable. 0 = stream only. */
+     * sendfile(2) where supported (ADR 0090, ADR 0105): the response
+     * carries a cfw_file_body_t hint alongside the usual stream.
+     * Cleartext HTTP/1.1 connections and kTLS-offloaded TLS
+     * connections use it; userspace TLS, HTTP/2, and platforms
+     * without sendfile transparently keep the buffered stream path,
+     * so this flag is always safe to enable. 0 = stream only. */
     int sendfile;
 } cfw_static_options_t;
 

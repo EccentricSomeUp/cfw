@@ -672,7 +672,13 @@ static void cfw_server_update_conn_interest(cfw_server_t *server,
     if (!conn->http.input_closed) {
         events |= CFW_POLL_IN;
     }
-    if (cfw_http1_conn_pending_out(&conn->http) > 0) {
+    /* sendfile bypasses the http output queue, so a mid-file
+     * WOULDBLOCK leaves pending_out == 0 — POLLOUT must stay armed
+     * while file_send is active or a body larger than the socket
+     * buffer would stall until the keep-alive timeout (ADR 0105;
+     * latent for the cleartext path since ADR 0090). */
+    if (cfw_http1_conn_pending_out(&conn->http) > 0 ||
+        (conn->stream_fn != NULL && conn->file_send)) {
         events |= CFW_POLL_OUT;
     }
     if (conn->tls != NULL && !cfw_tls_handshake_done(conn->tls)) {
@@ -928,12 +934,17 @@ static void cfw_server_handle_done(cfw_server_t *server,
         conn->stream_user = res.stream_user;
         conn->stream_size = res.stream_size;
         conn->stream_sent = 0;
-        /* Zero-copy hint (ADR 0090): only for cleartext HTTP/1.1 —
-         * the TLS transport and the h2 path never reach this code —
-         * and only when the declared length agrees with the file
-         * body so identity framing stays correct. */
+        /* Zero-copy hint (ADR 0090, ADR 0105): cleartext HTTP/1.1
+         * always qualifies; TLS qualifies only when the kernel
+         * encrypts outbound records (kTLS TX offload) — userspace
+         * TLS keeps the buffered stream path, and the h2 path never
+         * reaches this code. Only when the declared length agrees
+         * with the file body so identity framing stays correct. */
         conn->file_send =
-            conn->http.transport == NULL &&
+            (conn->http.transport == NULL ||
+             (conn->tls != NULL &&
+              (cfw_tls_conn_ktls_offload(conn->tls) &
+               CFW_TLS_KTLS_TX) != 0)) &&
             cfw_file_valid(&res.file_body.file) &&
             res.file_body.size != 0 &&
             res.stream_size != CFW_STREAM_SIZE_UNKNOWN &&
@@ -1197,17 +1208,36 @@ static void cfw_server_stream_pump(cfw_server_t *server,
             want = conn->file_remaining > CFW_SERVER_STREAM_PIECE
                        ? CFW_SERVER_STREAM_PIECE
                        : (size_t)conn->file_remaining;
-            fst = cfw_net_sendfile(&conn->http.fd, conn->file_handle,
-                                   conn->file_offset, want, &sent);
-            if (fst == CFW_ERROR_UNAVAILABLE && conn->stream_sent == 0) {
-                /* Platform has no sendfile path and nothing has been
-                 * emitted yet: hand the body back to the buffered
-                 * stream. Explicit-offset sendfile never moved the
-                 * file position, so the stream reads from the start. */
-                conn->file_send = 0;
-            } else if (fst == CFW_ERROR_WOULDBLOCK) {
+            if (conn->tls != NULL) {
+                fst = cfw_tls_sendfile(conn->tls, conn->file_handle,
+                                       conn->file_offset, want, &sent);
+            } else {
+                fst = cfw_net_sendfile(&conn->http.fd,
+                                       conn->file_handle,
+                                       conn->file_offset, want, &sent);
+            }
+            if (fst == CFW_ERROR_WOULDBLOCK) {
                 return;
-            } else if (fst != CFW_OK) {
+            }
+            if (fst != CFW_OK) {
+                /* No file byte has been emitted yet (explicit-offset
+                 * sendfile never moved the file position): hand the
+                 * body back to the buffered stream. Cleartext only
+                 * degrades on UNAVAILABLE; TLS degrades on any first
+                 * error so kernels that engage kTLS but reject
+                 * sendfile lose the optimization once instead of the
+                 * response. */
+                if (conn->stream_sent == 0 &&
+                    (fst == CFW_ERROR_UNAVAILABLE || conn->tls != NULL)) {
+                    conn->file_send = 0;
+                } else {
+                    conn->dead = 1;
+                    return;
+                }
+            } else if (sent == 0) {
+                /* The file ended before the declared length — the
+                 * hint no longer matches reality; do not emit a
+                 * short body. */
                 conn->dead = 1;
                 return;
             } else {

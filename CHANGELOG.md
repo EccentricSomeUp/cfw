@@ -12,6 +12,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Zero-copy file bodies over kTLS-offloaded TLS (ADR 0105): new
+  `cfw_tls_sendfile` transport API (requires `CFW_TLS_KTLS_TX`
+  engagement, delegates to `SSL_sendfile`) lets `cfw_server` deliver
+  `cfw_file_body_t` hints without userspace copies when the kernel
+  encrypts records; userspace TLS is unchanged. First-attempt
+  sendfile errors degrade once to the buffered stream, and the
+  stream pump now keeps POLLOUT armed during file sends — fixing a
+  latent stall for bodies larger than the socket buffer.
 - Grammar-fragment custom mutators for the libFuzzer targets
   (ADR 0104): `tests/fuzz/fuzz_mutate.c` implements
   `LLVMFuzzerCustomMutator`/`LLVMFuzzerCustomCrossOver` for every

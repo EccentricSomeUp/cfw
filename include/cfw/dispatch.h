@@ -197,10 +197,12 @@ typedef struct cfw_request {
     char request_id_storage[CFW_REQUEST_ID_MAX];
 } cfw_request_t;
 
-/* Zero-copy file-body hint (ADR 0090). When `file` is valid, the
- * server MAY deliver the body via sendfile(2)-style transfer instead
- * of pulling `stream`, for cleartext HTTP/1.1 connections only —
- * TLS and HTTP/2 transports ignore it and use the stream path.
+/* Zero-copy file-body hint (ADR 0090, ADR 0105). When `file` is
+ * valid, the server MAY deliver the body via sendfile(2)-style
+ * transfer instead of pulling `stream`, for cleartext HTTP/1.1
+ * connections and for TLS connections whose TX direction is
+ * kernel-offloaded (kTLS). Userspace TLS and HTTP/2 transports
+ * ignore it and use the stream path.
  *
  * Ownership: `file` is a BORROWED alias — the handle remains owned by
  * the stream machinery (stream_user/stream_end, e.g. a cfw_static

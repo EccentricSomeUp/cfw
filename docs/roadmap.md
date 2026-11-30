@@ -274,8 +274,9 @@ Candidates, each gated on its own ADR and audit pass:
   it, reducing per-byte TLS cost for high-throughput deployments —
   met for the record-crypto path (ADR 0093: opt-in
   `cfw_tls_ctx_options_t.ktls`, best-effort engagement reported via
-  `cfw_tls_conn_ktls_offload`; `SSL_sendfile` zero-copy under TLS
-  remains open).
+  `cfw_tls_conn_ktls_offload`) and for zero-copy file bodies
+  (ADR 0105: `cfw_tls_sendfile`/`SSL_sendfile` under
+  `CFW_TLS_KTLS_TX`).
 - Zero-copy static-file paths (sendfile/splice on Linux, equivalent
   platform calls elsewhere) inside the existing stream-slot model.
 - Multi-worker hardening: per-worker memory arenas, connection

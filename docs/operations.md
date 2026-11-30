@@ -137,9 +137,11 @@ keeps userspace crypto and behaves identically.
   `NONE` means userspace — check that the kernel `tls` module is
   loaded (`CONFIG_TLS`) before assuming a deployment problem.
 - Once a direction reports offloaded, the socket must only be used
-  through `cfw_tls_*` — raw `send`/`recv`/`sendfile` on the
-  descriptor would bypass or corrupt the kernel crypto state. This
-  is already the framework's contract; do not hand the TLS
+  through `cfw_tls_*` — raw `send`/`recv` on the descriptor would
+  bypass OpenSSL's record-layer bookkeeping, and raw `sendfile`
+  bypasses `SSL_sendfile`'s engagement checks. The framework's
+  zero-copy file bodies already route through `cfw_tls_sendfile`
+  (ADR 0105) when `CFW_TLS_KTLS_TX` is engaged; do not hand the TLS
   connection's fd to other subsystems.
 
 ## L7 reverse proxy (ADRs 0096–0102)

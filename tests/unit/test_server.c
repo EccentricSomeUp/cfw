@@ -4582,6 +4582,199 @@ static int test_server_tls_detect_mixed(void)
     return rc;
 }
 
+/* Zero-copy file body over TLS (ADR 0105): with the ktls ctx option
+ * the server may engage file_send via cfw_tls_sendfile; the handler
+ * poisons the stream only when kTLS TX is actually offloaded, so the
+ * test proves whichever path the kernel allows and never depends on
+ * kernel kTLS support. */
+typedef struct {
+    cfw_file_stream_t stream;
+    unsigned char buf[256];
+    uint64_t size;
+    int poison_calls;
+    int ktls_tx;
+} cfw_test_tls_fb_state;
+
+static cfw_status_t cfw_test_tls_fb_poison(void *user, cfw_span_t *chunk,
+                                           int *eof)
+{
+    cfw_test_tls_fb_state *st = (cfw_test_tls_fb_state *)user;
+    (void)chunk;
+    (void)eof;
+    st->poison_calls++;
+    return CFW_ERROR_IO;
+}
+
+static void cfw_test_tls_fb_end(void *user)
+{
+    cfw_test_tls_fb_state *st = (cfw_test_tls_fb_state *)user;
+    cfw_file_stream_close(&st->stream);
+}
+
+static cfw_status_t cfw_test_tls_fb_handler(cfw_request_t *req,
+                                            cfw_response_t *res,
+                                            void *user)
+{
+    cfw_test_tls_fb_state *st = (cfw_test_tls_fb_state *)user;
+
+    st->ktls_tx = req->tls_conn != NULL &&
+                  (cfw_tls_conn_ktls_offload(req->tls_conn) &
+                   CFW_TLS_KTLS_TX) != 0;
+    res->status = CFW_HTTP_STATUS_OK;
+    res->stream_size = st->size;
+    res->file_body.file = st->stream.file;
+    res->file_body.offset = 0;
+    res->file_body.size = st->size;
+    if (st->ktls_tx) {
+        /* Zero-copy must serve the body; any fallback pulls the
+         * poisoned stream and kills the connection. */
+        res->stream = cfw_test_tls_fb_poison;
+        res->stream_user = st;
+    } else {
+        res->stream = cfw_file_stream_read;
+        res->stream_user = &st->stream;
+    }
+    res->stream_end = cfw_test_tls_fb_end;
+    return CFW_OK;
+}
+
+static int test_server_tls_sendfile_file_body(void)
+{
+    cfw_test_server ts;
+    cfw_server_options_t options;
+    cfw_dispatch_options_t doptions;
+    cfw_tls_ctx_options_t sopt;
+    cfw_tls_ctx_options_t copt;
+    cfw_tls_ctx_t *sctx = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+    cfw_tls_conn_t *client = NULL;
+    cfw_test_tls_fb_state st;
+    cfw_fd_t raw;
+    char cert[512];
+    char key[512];
+    char *response = NULL;
+    const char *path = "cfw_test_srv_tlsfb.bin";
+    static const char payload[] =
+        "cfw-tls-sendfile-proof-0123456789-abcdefghijklmnopqrstuvwxyz-"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ-TLSFB-TAIL";
+    FILE *fp;
+    size_t used = 0;
+    size_t head_len;
+    intptr_t n;
+    uint16_t port;
+    int rc = 1;
+
+    fp = fopen(path, "wb");
+    CFW_TEST_ASSERT_TRUE(fp != NULL);
+    CFW_TEST_ASSERT_EQ(fwrite(payload, 1, sizeof(payload) - 1, fp),
+                       sizeof(payload) - 1);
+    CFW_TEST_ASSERT_EQ(fclose(fp), 0);
+
+    memset(&st, 0, sizeof(st));
+    CFW_TEST_ASSERT_EQ(cfw_file_stream_init(&st.stream, path, st.buf,
+                                            sizeof(st.buf)),
+                       CFW_OK);
+    st.size = sizeof(payload) - 1;
+
+    memset(&sopt, 0, sizeof(sopt));
+    sopt.role = CFW_TLS_SERVER;
+    sopt.ktls = 1;
+    snprintf(cert, sizeof(cert), "%s/server.crt", CFW_TEST_TLS_DIR);
+    snprintf(key, sizeof(key), "%s/server.key", CFW_TEST_TLS_DIR);
+    sopt.cert_file = cert;
+    sopt.key_file = key;
+    CFW_TEST_ASSERT_EQ(cfw_tls_ctx_create(&sopt, &sctx), CFW_OK);
+
+    memset(&copt, 0, sizeof(copt));
+    copt.role = CFW_TLS_CLIENT;
+    CFW_TEST_ASSERT_EQ(cfw_tls_ctx_create(&copt, &cctx), CFW_OK);
+
+    memset(&ts, 0, sizeof(ts));
+    ts.arena = cfw_arena_create(32768);
+    CFW_TEST_ASSERT_TRUE(ts.arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&ts.router, ts.arena), CFW_OK);
+    memset(&doptions, 0, sizeof(doptions));
+    doptions.router = &ts.router;
+    doptions.handler = cfw_test_ok_handler;
+    doptions.max_middleware = 4;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&ts.dispatch, ts.arena,
+                                         &doptions),
+                       CFW_OK);
+    {
+        cfw_strview_t pattern;
+        cfw_strview_from_cstr(&pattern, "/fb");
+        CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(
+                               &ts.dispatch, CFW_HTTP_METHOD_GET,
+                               &pattern, cfw_test_tls_fb_handler, &st),
+                           CFW_OK);
+    }
+    memset(&options, 0, sizeof(options));
+    options.host = "127.0.0.1";
+    options.port = 0;
+    options.backlog = 16;
+    options.dispatch = &ts.dispatch;
+    options.http.max_head_size = 8192;
+    options.http.max_body_size = 65536;
+    options.http.max_pending_size = 65536;
+    options.max_out_size = 65536;
+    options.max_connections = 8;
+    options.max_headers = 32;
+    options.max_params = 16;
+    options.tls_ctx = sctx;
+    CFW_TEST_ASSERT_EQ(cfw_server_init(&ts.server, &options), CFW_OK);
+    port = cfw_server_port(&ts.server);
+    CFW_TEST_ASSERT_TRUE(port != 0);
+
+    response = (char *)malloc(65536);
+    CFW_TEST_ASSERT_TRUE(response != NULL);
+
+    cfw_fd_init(&raw);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&raw, port), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_tls_conn_create(cctx, cfw_fd_get(&raw),
+                                           &client),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_handshake(&ts.server, client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_write_all(
+                           &ts.server, client,
+                           "GET /fb HTTP/1.1\r\n"
+                           "Host: t\r\n\r\n"),
+                       0);
+    n = cfw_test_tls_read_until(&ts.server, client, response,
+                                65536, "TLSFB-TAIL");
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    used = (size_t)n;
+    response[used] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used,
+                                           "HTTP/1.1 200 OK"));
+    {
+        const char *body = strstr(response, "\r\n\r\n");
+        CFW_TEST_ASSERT_TRUE(body != NULL);
+        body += 4;
+        head_len = (size_t)(body - response);
+        CFW_TEST_ASSERT_EQ(used - head_len, sizeof(payload) - 1);
+        CFW_TEST_ASSERT_EQ(memcmp(body, payload, sizeof(payload) - 1),
+                           0);
+    }
+    /* When kTLS TX was offloaded the poisoned stream must never have
+     * been pulled; otherwise the buffered fallback served it. */
+    CFW_TEST_ASSERT_EQ(st.poison_calls, 0);
+    CFW_TEST_ASSERT_FALSE(cfw_file_valid(&st.stream.file));
+    rc = 0;
+
+    if (client != NULL) {
+        cfw_tls_conn_destroy(client);
+    }
+    cfw_fd_close(&raw);
+    free(response);
+    cfw_tls_ctx_destroy(sctx);
+    cfw_tls_ctx_destroy(cctx);
+    if (ts.arena != NULL) {
+        cfw_test_server_teardown(&ts);
+    }
+    CFW_TEST_ASSERT_EQ(remove(path), 0);
+    return rc;
+}
+
 #endif /* CFW_HAVE_TLS */
 
 
@@ -5280,6 +5473,8 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_tls_upgrade_echo", test_server_tls_upgrade_echo},
     {"server_tls_ws_echo", test_server_tls_ws_echo},
     {"server_tls_detect_mixed", test_server_tls_detect_mixed},
+    {"server_tls_sendfile_file_body",
+     test_server_tls_sendfile_file_body},
 #endif
     {NULL, NULL},
 };

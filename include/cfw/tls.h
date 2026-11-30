@@ -182,6 +182,21 @@ CFW_API int cfw_tls_conn_want_write(const cfw_tls_conn_t *conn);
  * is nonzero. */
 CFW_API size_t cfw_tls_pending(const cfw_tls_conn_t *conn);
 
+/* Zero-copy file-body send over a kTLS-offloaded connection (ADR
+ * 0105). Mirrors cfw_net_sendfile's contract: on CFW_OK, *sent holds
+ * bytes written (may be less than count; retry with the remainder);
+ * CFW_ERROR_WOULDBLOCK means retry after the indicated direction is
+ * ready; CFW_ERROR_IO is unrecoverable; CFW_ERROR_UNAVAILABLE means
+ * the connection's TX direction is not kernel-offloaded (or TLS
+ * sendfile is unsupported) — callers should fall back to the
+ * buffered stream path. Only meaningful once the handshake has
+ * completed and cfw_tls_conn_ktls_offload reports CFW_TLS_KTLS_TX;
+ * on userspace-TLS connections it always returns UNAVAILABLE. */
+CFW_API cfw_status_t cfw_tls_sendfile(cfw_tls_conn_t *conn,
+                                      intptr_t file_handle,
+                                      uint64_t offset, size_t count,
+                                      size_t *sent);
+
 /* Returns the ALPN protocol negotiated during the handshake (ADR
  * 0060). On CFW_OK, `proto` is a view into TLS-session memory valid
  * until cfw_tls_conn_destroy (do not free it); an empty view

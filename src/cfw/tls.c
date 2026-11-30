@@ -501,6 +501,46 @@ size_t cfw_tls_pending(const cfw_tls_conn_t *conn)
     return (size_t)SSL_pending(conn->ssl);
 }
 
+cfw_status_t cfw_tls_sendfile(cfw_tls_conn_t *conn,
+                              intptr_t file_handle, uint64_t offset,
+                              size_t count, size_t *sent)
+{
+    ossl_ssize_t n;
+    int err;
+
+    if (conn == NULL || conn->ssl == NULL || sent == NULL ||
+        file_handle < 0 || offset > (uint64_t)INT64_MAX) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    *sent = 0;
+    if (count == 0) {
+        return CFW_OK;
+    }
+    /* SSL_sendfile is only meaningful with kernel TX offload (ADR
+     * 0105): on userspace TLS it would bypass the record layer, so
+     * gate on the engagement bits OpenSSL itself reports. */
+    if ((cfw_tls_conn_ktls_offload(conn) & CFW_TLS_KTLS_TX) == 0) {
+        return CFW_ERROR_UNAVAILABLE;
+    }
+    n = SSL_sendfile(conn->ssl, (int)file_handle, (off_t)offset, count, 0);
+    if (n > 0) {
+        *sent = (size_t)n;
+        return CFW_OK;
+    }
+    if (n == 0) {
+        /* Successful call reporting zero bytes means the file ended
+         * before `count` — the declared length no longer matches. */
+        return CFW_ERROR_IO;
+    }
+    err = SSL_get_error(conn->ssl, (int)n);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        conn->want_read = err == SSL_ERROR_WANT_READ;
+        conn->want_write = err == SSL_ERROR_WANT_WRITE;
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    return CFW_ERROR_IO;
+}
+
 cfw_status_t cfw_tls_conn_alpn(const cfw_tls_conn_t *conn,
                                cfw_strview_t *proto)
 {
@@ -792,6 +832,20 @@ size_t cfw_tls_pending(const cfw_tls_conn_t *conn)
 {
     (void)conn;
     return 0;
+}
+
+cfw_status_t cfw_tls_sendfile(cfw_tls_conn_t *conn,
+                              intptr_t file_handle, uint64_t offset,
+                              size_t count, size_t *sent)
+{
+    (void)conn;
+    (void)file_handle;
+    (void)offset;
+    (void)count;
+    if (sent != NULL) {
+        *sent = 0;
+    }
+    return CFW_ERROR_UNAVAILABLE;
 }
 
 cfw_status_t cfw_tls_conn_alpn(const cfw_tls_conn_t *conn,
