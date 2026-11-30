@@ -138,8 +138,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `close_after_write`, and protocol-error GOAWAYs. Stream state
   machine covers open/half-closed-remote plus refused-block draining;
   header-block continuation exclusivity, odd/increasing stream-id
-  rules, frame-size and header-block caps are enforced. Application
-  response serialization (HEADERS/DATA for streams) is Phase C.
+  rules, frame-size and header-block caps are enforced.
+- `cfw/http2_conn.h` send path (ADR 0089 Phase B2):
+  `cfw_http2_conn_send_response_headers` HPACK-encodes `:status` plus
+  caller headers into HEADERS (+CONTINUATION frames when the block
+  exceeds the peer's SETTINGS_MAX_FRAME_SIZE), and
+  `cfw_http2_conn_send_data` frames DATA honoring both connection
+  and stream outbound windows (WINDOW_UPDATE and peer
+  INITIAL_WINDOW_SIZE deltas now correctly grow the *send* windows
+  and raise `CFW_H2_EV_SEND_WINDOW` events for retry). Sends are
+  atomic against a full output queue and reject closed/unknown
+  streams.
 - `cfw/http2_frame.h`: HTTP/2 frame codec (ADR 0089 Phase A) —
   `cfw_h2_frame_parse_header`/`_encode_header` round-trip the 9-octet
   frame header (24-bit length, type, flags, 31-bit stream id with

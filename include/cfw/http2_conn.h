@@ -73,6 +73,11 @@ typedef enum cfw_http2_event_kind {
     /* The peer sent GOAWAY; event.error_code and event.last_stream_id
      * describe it. No new streams will be accepted afterwards. */
     CFW_H2_EV_GOAWAY,
+    /* The peer granted more outbound flow-control window: a
+     * WINDOW_UPDATE arrived for the connection (stream_id == 0) or
+     * for `stream_id`. Callers blocked on send_data should retry.
+     * At most one such event is pending per stream/connection. */
+    CFW_H2_EV_SEND_WINDOW,
     /* A protocol or transport error occurred; the connection is
      * closing (a GOAWAY was queued when the failure allows it).
      * Check the return status of next_event for the error class. */
@@ -143,6 +148,9 @@ typedef struct cfw_h2_stream {
     int end_stream;      /* END_STREAM seen on the HEADERS frame */
     int64_t in_window;   /* remaining inbound flow-control window */
     size_t in_used;      /* bytes consumed since last WINDOW_UPDATE */
+    int64_t out_window;  /* remaining outbound flow-control window */
+    int win_ev_pending;  /* SEND_WINDOW event already queued */
+    int local_end;       /* we sent END_STREAM on this stream */
 } cfw_h2_stream_t;
 
 typedef struct cfw_h2_pending_ev {
@@ -176,6 +184,8 @@ struct cfw_http2_conn {
 
     int64_t conn_in_window;
     size_t conn_in_used;
+    int64_t conn_out_window;
+    int conn_win_ev_pending;
     int goaway_received;
     uint32_t goaway_last;
     uint32_t goaway_error;
@@ -188,9 +198,11 @@ struct cfw_http2_conn {
     uint32_t continuation_stream; /* 0 = no open header block */
 
     cfw_hpack_decoder_t *hpack_dec;
+    cfw_hpack_encoder_t *hpack_enc; /* lazy: created on first response */
     cfw_hpack_header_t *hdr_scratch;
     size_t hdr_scratch_cap;
     cfw_buffer_t data_scratch;
+    cfw_buffer_t blk_scratch; /* outbound HPACK block assembly */
 
     cfw_h2_pending_ev_t pending[CFW_H2_MAX_PENDING_EVENTS];
     size_t pending_head;
@@ -235,6 +247,34 @@ CFW_API void cfw_http2_conn_close_after_write(cfw_http2_conn_t *conn);
 
 /* Closes the socket immediately, discarding queued output. */
 CFW_API void cfw_http2_conn_close(cfw_http2_conn_t *conn);
+
+/*
+ * Response serialization (ADR 0089 Phase B2). These queue HEADERS
+ * (+CONTINUATION when the block exceeds the peer's max frame size)
+ * and DATA frames on an open stream, honoring outbound flow
+ * control: at most min(remaining conn+stream windows, peer
+ * SETTINGS_MAX_FRAME_SIZE) bytes are framed per call.
+ *
+ * cfw_http2_conn_send_response_headers emits :status (a strview like
+ * "200") followed by `headers` (regular fields only — pseudo-headers
+ * other than :status are the caller's responsibility and are encoded
+ * in array order after :status). end_stream marks the response
+ * complete (trailers may follow via a second call while the stream
+ * remains open).
+ *
+ * cfw_http2_conn_send_data frames up to the available window and
+ * peer frame-size cap; `accepted` receives the payload bytes
+ * actually queued (may be less than `size`, or 0 when the window is
+ * exhausted). Callers retry the remainder on CFW_H2_EV_SEND_WINDOW.
+ * end_stream on the final chunk half-closes the stream.
+ */
+CFW_API cfw_status_t cfw_http2_conn_send_response_headers(
+    cfw_http2_conn_t *conn, uint32_t stream_id, cfw_strview_t status,
+    const cfw_hpack_header_t *headers, size_t header_count,
+    int end_stream);
+CFW_API cfw_status_t cfw_http2_conn_send_data(
+    cfw_http2_conn_t *conn, uint32_t stream_id, const void *data,
+    size_t size, int end_stream, size_t *accepted);
 
 /* The peer's effective SETTINGS values (RFC defaults applied for
  * parameters the peer did not send). Valid after the handshake;

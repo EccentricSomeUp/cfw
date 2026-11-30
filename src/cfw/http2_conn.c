@@ -115,8 +115,10 @@ static cfw_h2_stream_t *cfw_h2_stream_alloc(cfw_http2_conn_t *conn,
     victim->id = id;
     victim->state = CFW_H2_STREAM_HEADERS_PENDING;
     victim->end_stream = 0;
-    victim->in_window = (int64_t)conn->peer.initial_window_size;
+    victim->in_window = (int64_t)conn->local.initial_window_size;
     victim->in_used = 0;
+    victim->out_window = (int64_t)conn->peer.initial_window_size;
+    victim->win_ev_pending = 0;
     return victim;
 }
 
@@ -274,6 +276,16 @@ static int cfw_h2_pending_pop(cfw_http2_conn_t *conn,
     event->kind = p->kind;
     event->stream_id = p->stream_id;
     event->error_code = p->error_code;
+    if (p->kind == CFW_H2_EV_SEND_WINDOW) {
+        if (p->stream_id == 0) {
+            conn->conn_win_ev_pending = 0;
+        } else {
+            cfw_h2_stream_t *st = cfw_h2_stream_find(conn, p->stream_id);
+            if (st != NULL) {
+                st->win_ev_pending = 0;
+            }
+        }
+    }
     return 1;
 }
 
@@ -320,6 +332,17 @@ static cfw_status_t cfw_h2_conn_apply_settings(cfw_http2_conn_t *conn,
         switch (id) {
         case CFW_H2_SETTINGS_HEADER_TABLE_SIZE:
             conn->peer.header_table_size = val;
+            if (conn->hpack_enc != NULL) {
+                /* The encoder's table limit is fixed at create
+                 * time; drop it so the lazy path recreates it with
+                 * the new limit (emitting the required dynamic
+                 * table size update). Dynamic-table contents stay
+                 * consistent: indices are relative to the newest
+                 * entry and the peer's decoder simply never sees
+                 * references to entries our fresh encoder lacks. */
+                cfw_hpack_encoder_destroy(conn->hpack_enc);
+                conn->hpack_enc = NULL;
+            }
             break;
         case CFW_H2_SETTINGS_ENABLE_PUSH:
             conn->peer.enable_push = val;
@@ -353,9 +376,9 @@ static cfw_status_t cfw_h2_conn_apply_settings(cfw_http2_conn_t *conn,
                         (int64_t)conn->peer.initial_window_size;
         size_t s;
         conn->peer.initial_window_size = new_initial;
-        conn->conn_in_window += delta;
-        if (conn->conn_in_window < 0 ||
-            conn->conn_in_window > 0x7FFFFFFFLL) {
+        conn->conn_out_window += delta;
+        if (conn->conn_out_window < 0 ||
+            conn->conn_out_window > 0x7FFFFFFFLL) {
             return CFW_ERROR_INVALID_ARGUMENT;
         }
         for (s = 0; s < conn->stream_count; s++) {
@@ -364,16 +387,11 @@ static cfw_status_t cfw_h2_conn_apply_settings(cfw_http2_conn_t *conn,
                 st->state == CFW_H2_STREAM_CLOSED) {
                 continue;
             }
-            st->in_window += delta;
-            if (st->in_window < 0) {
+            st->out_window += delta;
+            if (st->out_window < 0) {
                 return CFW_ERROR_INVALID_ARGUMENT;
             }
         }
-        conn->window_threshold =
-            (uint32_t)(new_initial / 2u > CFW_H2_WINDOW_REPLENISH_MAX
-                           ? CFW_H2_WINDOW_REPLENISH_MAX
-                           : (new_initial / 2u != 0 ? new_initial / 2u
-                                                    : 1u));
     }
     conn->peer_settings_seen = 1;
     return CFW_OK;
@@ -416,7 +434,9 @@ static cfw_status_t cfw_h2_emit_headers(cfw_http2_conn_t *conn,
     conn->cur.header_count = count;
 
     if (stream->end_stream) {
-        stream->state = CFW_H2_STREAM_HALF_CLOSED_REMOTE;
+        stream->state = stream->local_end
+                            ? CFW_H2_STREAM_CLOSED
+                            : CFW_H2_STREAM_HALF_CLOSED_REMOTE;
         cfw_h2_pending_push(conn, CFW_H2_EV_STREAM_END, stream->id, 0);
         stream->end_stream = 0;
     } else {
@@ -435,7 +455,6 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
     const unsigned char *p = f->payload;
     size_t len = f->length;
     uint32_t sid = f->stream_id;
-
     /* While a header block is incomplete, only the matching
      * CONTINUATION frame may arrive (RFC 9113 6.10). */
     if (conn->continuation_stream != 0 &&
@@ -527,11 +546,16 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
                                         CFW_ERROR_INVALID_ARGUMENT);
             }
             if (sid == 0) {
-                conn->conn_in_window += inc;
-                if (conn->conn_in_window > 0x7FFFFFFFLL) {
+                conn->conn_out_window += inc;
+                if (conn->conn_out_window > 0x7FFFFFFFLL) {
                     return cfw_h2_conn_fail(
                         conn, CFW_H2_ERR_FLOW_CONTROL_ERROR,
                         CFW_ERROR_INVALID_ARGUMENT);
+                }
+                if (!conn->conn_win_ev_pending) {
+                    conn->conn_win_ev_pending = 1;
+                    cfw_h2_pending_push(conn, CFW_H2_EV_SEND_WINDOW, 0,
+                                        0);
                 }
             } else {
                 cfw_h2_stream_t *s = cfw_h2_stream_find(conn, sid);
@@ -544,11 +568,16 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
                 if (s->state == CFW_H2_STREAM_IDLE) {
                     return cfw_h2_conn_protocol_error(conn);
                 }
-                s->in_window += inc;
-                if (s->in_window > 0x7FFFFFFFLL) {
+                s->out_window += inc;
+                if (s->out_window > 0x7FFFFFFFLL) {
                     return cfw_h2_conn_fail(
                         conn, CFW_H2_ERR_FLOW_CONTROL_ERROR,
                         CFW_ERROR_INVALID_ARGUMENT);
+                }
+                if (!s->win_ev_pending) {
+                    s->win_ev_pending = 1;
+                    cfw_h2_pending_push(conn, CFW_H2_EV_SEND_WINDOW, sid,
+                                        0);
                 }
             }
             return CFW_ERROR_WOULDBLOCK;
@@ -632,7 +661,7 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
                 }
             }
         } else {
-            if (s->state != CFW_H2_STREAM_OPEN) {
+            if (s->state != CFW_H2_STREAM_OPEN || s->local_end) {
                 /* HEADERS before CONTINUATION finished, on a
                  * refused/closed stream, or after END_STREAM: all
                  * illegal. */
@@ -712,7 +741,7 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
             return cfw_h2_conn_protocol_error(conn);
         }
         if (s->state == CFW_H2_STREAM_HALF_CLOSED_REMOTE ||
-            s->state == CFW_H2_STREAM_CLOSED) {
+            s->state == CFW_H2_STREAM_CLOSED || s->local_end) {
             (void)cfw_h2_conn_queue_rst_stream(conn, sid,
                                                CFW_H2_ERR_STREAM_CLOSED);
             s->state = CFW_H2_STREAM_CLOSED;
@@ -784,13 +813,15 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
             conn->cur.data = conn->data_scratch.data;
             conn->cur.data_size = dlen;
             if ((f->flags & CFW_H2_FLAG_END_STREAM) != 0) {
-                s->state = CFW_H2_STREAM_HALF_CLOSED_REMOTE;
+                s->state = s->local_end ? CFW_H2_STREAM_CLOSED
+                                        : CFW_H2_STREAM_HALF_CLOSED_REMOTE;
                 cfw_h2_pending_push(conn, CFW_H2_EV_STREAM_END, sid, 0);
             }
             return CFW_OK;
         }
         if ((f->flags & CFW_H2_FLAG_END_STREAM) != 0) {
-            s->state = CFW_H2_STREAM_HALF_CLOSED_REMOTE;
+            s->state = s->local_end ? CFW_H2_STREAM_CLOSED
+                                    : CFW_H2_STREAM_HALF_CLOSED_REMOTE;
             cfw_h2_pending_push(conn, CFW_H2_EV_STREAM_END, sid, 0);
         }
         return CFW_ERROR_WOULDBLOCK;
@@ -1039,7 +1070,15 @@ cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn, cfw_fd_t *fd,
                                   : CFW_H2_DEFAULT_MAX_HEADER_FIELDS;
     conn->max_out_size = options->max_out_size;
     conn->transport = options->transport;
-    conn->window_threshold = CFW_H2_WINDOW_REPLENISH_MAX;
+    /* Replenish threshold tracks OUR advertised receive window: send
+     * WINDOW_UPDATE once half of it has been consumed (bounded). */
+    conn->window_threshold =
+        (uint32_t)(local.initial_window_size / 2u >
+                           CFW_H2_WINDOW_REPLENISH_MAX
+                       ? CFW_H2_WINDOW_REPLENISH_MAX
+                       : (local.initial_window_size / 2u != 0
+                              ? local.initial_window_size / 2u
+                              : 1u));
 
     /* Peer settings start at RFC defaults; the peer's SETTINGS frame
      * adjusts them (INITIAL_WINDOW_SIZE delta semantics). */
@@ -1049,7 +1088,8 @@ cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn, cfw_fd_t *fd,
     conn->peer.initial_window_size = 65535;
     conn->peer.max_frame_size = CFW_H2_DEFAULT_MAX_FRAME_SIZE;
     conn->peer.max_header_list_size = 0;
-    conn->conn_in_window = 65535;
+    conn->conn_in_window = (int64_t)local.initial_window_size;
+    conn->conn_out_window = 65535; /* peer default until SETTINGS */
 
     status = cfw_buffer_init(&conn->in);
     if (status != CFW_OK) {
@@ -1066,6 +1106,13 @@ cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn, cfw_fd_t *fd,
         cfw_buffer_free(&conn->out);
         return status;
     }
+    status = cfw_buffer_init(&conn->blk_scratch);
+    if (status != CFW_OK) {
+        cfw_buffer_free(&conn->in);
+        cfw_buffer_free(&conn->out);
+        cfw_buffer_free(&conn->data_scratch);
+        return status;
+    }
 
     memset(&hopts, 0, sizeof(hopts));
     hopts.max_table_size = local.header_table_size;
@@ -1075,6 +1122,7 @@ cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn, cfw_fd_t *fd,
         cfw_buffer_free(&conn->in);
         cfw_buffer_free(&conn->out);
         cfw_buffer_free(&conn->data_scratch);
+        cfw_buffer_free(&conn->blk_scratch);
         return status;
     }
 
@@ -1104,6 +1152,7 @@ void cfw_http2_conn_free(cfw_http2_conn_t *conn)
     cfw_buffer_free(&conn->in);
     cfw_buffer_free(&conn->out);
     cfw_buffer_free(&conn->data_scratch);
+    cfw_buffer_free(&conn->blk_scratch);
     if (conn->streams != NULL) {
         for (i = 0; i < conn->stream_count; i++) {
             cfw_buffer_free(&conn->streams[i].frag);
@@ -1112,6 +1161,7 @@ void cfw_http2_conn_free(cfw_http2_conn_t *conn)
     }
     free(conn->hdr_scratch);
     cfw_hpack_decoder_destroy(conn->hpack_dec);
+    cfw_hpack_encoder_destroy(conn->hpack_enc);
     memset(conn, 0, sizeof(*conn));
     cfw_fd_init(&conn->fd);
 }
@@ -1246,4 +1296,290 @@ int cfw_http2_conn_peer_settings(const cfw_http2_conn_t *conn,
     }
     *out = conn->peer;
     return 1;
+}
+
+/* --- Response serialization (Phase B2) --- */
+
+static cfw_hpack_encoder_t *cfw_h2_ensure_encoder(cfw_http2_conn_t *conn)
+{
+    cfw_hpack_encoder_options_t opts;
+    cfw_status_t st;
+
+    if (conn->hpack_enc != NULL) {
+        return conn->hpack_enc;
+    }
+    memset(&opts, 0, sizeof(opts));
+    opts.max_table_size = conn->peer.header_table_size;
+    st = cfw_hpack_encoder_create(&conn->hpack_enc, &opts);
+    if (st != CFW_OK) {
+        return NULL;
+    }
+    return conn->hpack_enc;
+}
+
+/* Compacts the outbound buffer and reports whether `need` more bytes
+ * fit under max_out_size. */
+static int cfw_h2_conn_out_room(cfw_http2_conn_t *conn, size_t need)
+{
+    size_t logical;
+    if (conn->out_pos != 0) {
+        memmove(conn->out.data, conn->out.data + conn->out_pos,
+                conn->out.size - conn->out_pos);
+        conn->out.size -= conn->out_pos;
+        conn->out_pos = 0;
+    }
+    logical = conn->out.size;
+    return need <= conn->max_out_size &&
+           logical <= conn->max_out_size - need;
+}
+
+/* Marks local END_STREAM sent; closes the stream when the remote
+ * side already ended too. */
+static void cfw_h2_stream_local_end(cfw_h2_stream_t *s)
+{
+    s->local_end = 1;
+    if (s->state == CFW_H2_STREAM_HALF_CLOSED_REMOTE) {
+        s->state = CFW_H2_STREAM_CLOSED;
+    }
+}
+
+static cfw_status_t cfw_h2_conn_send_header_block(
+    cfw_http2_conn_t *conn, cfw_h2_stream_t *s,
+    const cfw_buffer_t *block, int end_stream)
+{
+    size_t cap = conn->peer.max_frame_size;
+    size_t off = 0;
+    cfw_status_t st;
+
+    if (block->size <= cap) {
+        st = cfw_h2_conn_queue_frame(
+            conn, CFW_H2_FRAME_HEADERS,
+            (uint8_t)((end_stream ? CFW_H2_FLAG_END_STREAM : 0) |
+                      CFW_H2_FLAG_END_HEADERS),
+            s->id, block->size ? block->data : NULL, block->size);
+        if (st != CFW_OK) {
+            return st;
+        }
+    } else {
+        /* HEADERS carries END_STREAM but not END_HEADERS; the final
+         * CONTINUATION carries END_HEADERS (RFC 9113 6.2, 6.10). */
+        st = cfw_h2_conn_queue_frame(
+            conn, CFW_H2_FRAME_HEADERS,
+            (uint8_t)(end_stream ? CFW_H2_FLAG_END_STREAM : 0), s->id,
+            block->data, cap);
+        if (st != CFW_OK) {
+            return st;
+        }
+        off = cap;
+        for (;;) {
+            size_t chunk = block->size - off;
+            int last;
+            if (chunk > cap) {
+                chunk = cap;
+            }
+            last = (off + chunk == block->size);
+            st = cfw_h2_conn_queue_frame(
+                conn, CFW_H2_FRAME_CONTINUATION,
+                (uint8_t)(last ? CFW_H2_FLAG_END_HEADERS : 0), s->id,
+                (const unsigned char *)block->data + off, chunk);
+            if (st != CFW_OK) {
+                return st;
+            }
+            off += chunk;
+            if (last) {
+                break;
+            }
+        }
+    }
+    if (end_stream) {
+        cfw_h2_stream_local_end(s);
+    }
+    return CFW_OK;
+}
+
+cfw_status_t cfw_http2_conn_send_response_headers(
+    cfw_http2_conn_t *conn, uint32_t stream_id, cfw_strview_t status,
+    const cfw_hpack_header_t *headers, size_t header_count,
+    int end_stream)
+{
+    cfw_h2_stream_t *s;
+    cfw_hpack_encoder_t *enc;
+    cfw_hpack_header_t pseudo;
+    size_t i;
+    size_t total_need;
+    cfw_status_t st;
+
+    if (conn == NULL || status.data == NULL || status.size == 0 ||
+        (headers == NULL && header_count != 0)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    s = cfw_h2_stream_find(conn, stream_id);
+    if (s == NULL ||
+        (s->state != CFW_H2_STREAM_OPEN &&
+         s->state != CFW_H2_STREAM_HALF_CLOSED_REMOTE) ||
+        s->local_end) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    enc = cfw_h2_ensure_encoder(conn);
+    if (enc == NULL) {
+        return CFW_ERROR_NOMEM;
+    }
+
+    /* Encode :status then the caller's fields into blk_scratch.
+     * Upper bound per field: name+value+16 covers index prefixes,
+     * string-length prefixes, and table bookkeeping. */
+    cfw_buffer_clear(&conn->blk_scratch);
+    pseudo.name.data = ":status";
+    pseudo.name.size = 7;
+    pseudo.value = status;
+    total_need = status.size + 16;
+    for (i = 0; i < header_count; i++) {
+        total_need += headers[i].name.size + headers[i].value.size + 16;
+    }
+    st = cfw_buffer_reserve(&conn->blk_scratch, total_need);
+    if (st != CFW_OK) {
+        return st;
+    }
+    {
+        size_t w = 0;
+        st = cfw_hpack_encode_header(enc, pseudo.name, pseudo.value,
+                                     conn->blk_scratch.data,
+                                     conn->blk_scratch.capacity, &w);
+        if (st != CFW_OK) {
+            return st;
+        }
+        conn->blk_scratch.size = w;
+    }
+    for (i = 0; i < header_count; i++) {
+        size_t w = 0;
+        size_t need = conn->blk_scratch.size +
+                      headers[i].name.size + headers[i].value.size + 16;
+        if (need > conn->blk_scratch.capacity) {
+            st = cfw_buffer_reserve(&conn->blk_scratch, need);
+            if (st != CFW_OK) {
+                return st;
+            }
+        }
+        st = cfw_hpack_encode_header(
+            enc, headers[i].name, headers[i].value,
+            conn->blk_scratch.data + conn->blk_scratch.size,
+            conn->blk_scratch.capacity - conn->blk_scratch.size, &w);
+        if (st != CFW_OK) {
+            return st;
+        }
+        conn->blk_scratch.size += w;
+    }
+
+    /* Pre-flight the whole frame sequence so a full outbound queue
+     * fails atomically instead of emitting a partial header block. */
+    {
+        size_t cap = conn->peer.max_frame_size;
+        size_t total;
+        if (conn->blk_scratch.size <= cap) {
+            total = CFW_H2_FRAME_HEADER_SIZE + conn->blk_scratch.size;
+        } else {
+            size_t rem = conn->blk_scratch.size - cap;
+            total = CFW_H2_FRAME_HEADER_SIZE + cap;
+            while (rem > 0) {
+                size_t c = rem > cap ? cap : rem;
+                total += CFW_H2_FRAME_HEADER_SIZE + c;
+                rem -= c;
+            }
+        }
+        if (!cfw_h2_conn_out_room(conn, total)) {
+            return CFW_ERROR_OVERFLOW;
+        }
+    }
+    return cfw_h2_conn_send_header_block(conn, s, &conn->blk_scratch,
+                                         end_stream);
+}
+
+cfw_status_t cfw_http2_conn_send_data(cfw_http2_conn_t *conn,
+                                      uint32_t stream_id,
+                                      const void *data, size_t size,
+                                      int end_stream, size_t *accepted)
+{
+    cfw_h2_stream_t *s;
+    const unsigned char *p;
+    size_t done = 0;
+    cfw_status_t st = CFW_OK;
+
+    if (conn == NULL || accepted == NULL ||
+        (data == NULL && size != 0)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    *accepted = 0;
+    s = cfw_h2_stream_find(conn, stream_id);
+    if (s == NULL ||
+        (s->state != CFW_H2_STREAM_OPEN &&
+         s->state != CFW_H2_STREAM_HALF_CLOSED_REMOTE) ||
+        s->local_end) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    p = (const unsigned char *)data;
+
+    if (size == 0) {
+        if (end_stream) {
+            /* Empty DATA frame carrying END_STREAM. */
+            st = cfw_h2_conn_queue_frame(conn, CFW_H2_FRAME_DATA,
+                                         CFW_H2_FLAG_END_STREAM,
+                                         stream_id, NULL, 0);
+            if (st != CFW_OK) {
+                return st;
+            }
+            cfw_h2_stream_local_end(s);
+        }
+        return CFW_OK;
+    }
+
+    while (done < size) {
+        int64_t room_stream = s->out_window;
+        int64_t room_conn = conn->conn_out_window;
+        int64_t room = room_stream < room_conn ? room_stream : room_conn;
+        size_t chunk;
+        size_t frame_cap = conn->peer.max_frame_size;
+        uint8_t flags;
+
+        if (room <= 0) {
+            break; /* window exhausted: wait for SEND_WINDOW */
+        }
+        chunk = size - done;
+        if ((int64_t)chunk > room) {
+            chunk = (size_t)room;
+        }
+        if (chunk > frame_cap) {
+            chunk = frame_cap;
+        }
+        flags = (uint8_t)((done + chunk == size && end_stream)
+                              ? CFW_H2_FLAG_END_STREAM
+                              : 0);
+        /* Queue atomically: each DATA frame is independent, so a
+         * queue-full stop leaves only complete frames behind. */
+        if (!cfw_h2_conn_out_room(
+                conn, CFW_H2_FRAME_HEADER_SIZE + chunk)) {
+            if (done == 0) {
+                return CFW_ERROR_OVERFLOW;
+            }
+            break;
+        }
+        st = cfw_h2_conn_queue_frame(conn, CFW_H2_FRAME_DATA, flags,
+                                     stream_id, p + done, chunk);
+        if (st != CFW_OK) {
+            if (done == 0) {
+                return st;
+            }
+            break;
+        }
+        s->out_window -= (int64_t)chunk;
+        conn->conn_out_window -= (int64_t)chunk;
+        done += chunk;
+        if (done == size) {
+            break;
+        }
+    }
+    *accepted = done;
+    if (done == size && end_stream) {
+        cfw_h2_stream_local_end(s);
+    }
+    return CFW_OK;
 }

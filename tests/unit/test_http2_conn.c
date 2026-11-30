@@ -5,6 +5,7 @@
 
 #include <cfw/http2_conn.h>
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Serializes one frame header+payload (test-side mirror of the
@@ -27,6 +28,14 @@ static size_t cfw_test_h2_frame(unsigned char *out, uint8_t type,
         memcpy(out + 9, payload, len);
     }
     return 9 + len;
+}
+
+static cfw_strview_t cfw_test_sv(const char *s)
+{
+    cfw_strview_t v;
+    v.data = s;
+    v.size = strlen(s);
+    return v;
 }
 
 static const unsigned char cfw_test_h2_preface[24] =
@@ -631,9 +640,13 @@ static int test_h2_conn_window_update_replenish(void)
 
     memset(&opts, 0, sizeof(opts));
     opts.max_out_size = 65536;
+    /* Our advertised receive window is 100 so the client's 150-byte
+     * DATA exceeds it once replenished. */
+    opts.local_settings.initial_window_size = 100;
     CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
 
-    /* Client SETTINGS: INITIAL_WINDOW_SIZE = 100. */
+    /* Client SETTINGS: INITIAL_WINDOW_SIZE = 100 (shrinks only our
+     * outbound windows). */
     settings_pl[0] = 0;
     settings_pl[1] = 4;
     settings_pl[2] = 0;
@@ -760,6 +773,525 @@ static int test_h2_conn_close_after_write(void)
     return 0;
 }
 
+
+/* Parses the next frame from `buf` at *off; returns payload pointer
+ * and advances *off past the frame. */
+static const unsigned char *cfw_test_h2_next_frame(
+    const unsigned char *buf, size_t total, size_t *off, uint8_t *type,
+    uint8_t *flags, uint32_t *stream_id, size_t *payload_len)
+{
+    const unsigned char *p = buf + *off;
+    size_t len = ((size_t)p[0] << 16) | ((size_t)p[1] << 8) | p[2];
+    *type = p[3];
+    *flags = p[4];
+    *stream_id = ((uint32_t)p[5] << 24) | ((uint32_t)p[6] << 16) |
+                 ((uint32_t)p[7] << 8) | (uint32_t)p[8];
+    *stream_id &= 0x7FFFFFFFu;
+    *payload_len = len;
+    *off += 9 + len;
+    (void)total;
+    return p + 9;
+}
+
+static int test_h2_conn_send_response(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char wire[256];
+    unsigned char out[4096];
+    size_t n;
+    cfw_http2_event_t ev;
+    int spins;
+    cfw_hpack_header_t rh[2];
+    size_t accepted = 0;
+    cfw_hpack_decoder_t *hdec;
+    cfw_hpack_decoder_options_t hopts;
+    cfw_hpack_header_t decoded[16];
+    size_t dcount = 0;
+    int i;
+    int found_status = 0, found_ct = 0, found_xa = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 1 << 20;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+
+    /* Client opens stream 1 and ends it immediately. */
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                          CFW_H2_FLAG_END_HEADERS | CFW_H2_FLAG_END_STREAM,
+                          1, cfw_test_h2_headers_block,
+                          sizeof(cfw_test_h2_headers_block));
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    spins = 0;
+    for (;;) {
+        cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            CFW_TEST_ASSERT_TRUE(spins++ < 100);
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        if (ev.kind == CFW_H2_EV_STREAM_END) {
+            break;
+        }
+    }
+
+    /* Send a response: :status 200 + two headers, then "hello". */
+    rh[0].name = cfw_test_sv("content-type");
+    rh[0].value = cfw_test_sv("text/plain");
+    rh[1].name = cfw_test_sv("x-a");
+    rh[1].value = cfw_test_sv("b");
+    CFW_TEST_ASSERT_EQ(
+        cfw_http2_conn_send_response_headers(&conn, 1, cfw_test_sv("200"),
+                                             rh, 2, 0),
+        CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_data(&conn, 1,
+                                              "hello", 5, 1, &accepted),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(accepted, 5u);
+    cfw_http2_conn_flush(&conn);
+
+    /* Parse the outbound frames after our SETTINGS + ACK. */
+    {
+        size_t got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
+        size_t off = 0;
+        int saw_headers = 0, saw_data = 0;
+        const unsigned char *hpayload = NULL;
+        size_t hlen = 0;
+        const unsigned char *dpayload = NULL;
+        size_t dlen = 0;
+        uint8_t type, flags;
+        uint32_t sid;
+        size_t plen;
+        /* Skip our SETTINGS (45) and the ACK (9). */
+        CFW_TEST_ASSERT_TRUE(got >= 54);
+        off = 45;
+        {
+            const unsigned char *p =
+                cfw_test_h2_next_frame(out, got, &off, &type, &flags,
+                                       &sid, &plen);
+            (void)p;
+            CFW_TEST_ASSERT_EQ(type, CFW_H2_FRAME_SETTINGS);
+            CFW_TEST_ASSERT_EQ(flags, CFW_H2_FLAG_ACK);
+        }
+        while (off < got) {
+            const unsigned char *p = cfw_test_h2_next_frame(
+                out, got, &off, &type, &flags, &sid, &plen);
+            if (sid != 1) {
+                continue;
+            }
+            if (type == CFW_H2_FRAME_HEADERS) {
+                saw_headers = 1;
+                hpayload = p;
+                hlen = plen;
+                CFW_TEST_ASSERT_TRUE(
+                    (flags & CFW_H2_FLAG_END_HEADERS) != 0);
+                CFW_TEST_ASSERT_TRUE(
+                    (flags & CFW_H2_FLAG_END_STREAM) == 0);
+            } else if (type == CFW_H2_FRAME_DATA) {
+                saw_data = 1;
+                dpayload = p;
+                dlen = plen;
+                CFW_TEST_ASSERT_TRUE(
+                    (flags & CFW_H2_FLAG_END_STREAM) != 0);
+            }
+        }
+        CFW_TEST_ASSERT_TRUE(saw_headers);
+        CFW_TEST_ASSERT_TRUE(saw_data);
+        CFW_TEST_ASSERT_EQ(dlen, 5u);
+        CFW_TEST_ASSERT_EQ(memcmp(dpayload, "hello", 5), 0);
+
+        /* Decode the HEADERS block client-side. */
+        memset(&hopts, 0, sizeof(hopts));
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&hdec, &hopts),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(
+            cfw_hpack_decode(hdec, hpayload, hlen, decoded, 16,
+                             &dcount),
+            CFW_OK);
+        CFW_TEST_ASSERT_EQ(dcount, 3u);
+        for (i = 0; i < (int)dcount; i++) {
+            if (decoded[i].name.size == 7 &&
+                memcmp(decoded[i].name.data, ":status", 7) == 0) {
+                found_status = decoded[i].value.size == 3 &&
+                               memcmp(decoded[i].value.data, "200", 3) ==
+                                   0;
+            }
+            if (decoded[i].name.size == 12 &&
+                memcmp(decoded[i].name.data, "content-type", 12) == 0) {
+                found_ct = decoded[i].value.size == 10 &&
+                           memcmp(decoded[i].value.data, "text/plain",
+                                  10) == 0;
+            }
+            if (decoded[i].name.size == 3 &&
+                memcmp(decoded[i].name.data, "x-a", 3) == 0) {
+                found_xa = decoded[i].value.size == 1 &&
+                           decoded[i].value.data[0] == 'b';
+            }
+        }
+        CFW_TEST_ASSERT_TRUE(found_status);
+        CFW_TEST_ASSERT_TRUE(found_ct);
+        CFW_TEST_ASSERT_TRUE(found_xa);
+        cfw_hpack_decoder_destroy(hdec);
+    }
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
+static int test_h2_conn_send_data_window_retry(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char settings_pl[6];
+    unsigned char wire[256];
+    unsigned char out[2048];
+    size_t n;
+    cfw_http2_event_t ev;
+    int spins;
+    char body[150];
+    size_t accepted = 0;
+    size_t off;
+    uint8_t type, flags;
+    uint32_t sid;
+    size_t plen;
+    int data_frames = 0;
+    int send_window_events = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 1 << 20;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+
+    /* Peer initial window = 100 for both conn and stream windows. */
+    settings_pl[0] = 0;
+    settings_pl[1] = 4;
+    settings_pl[2] = 0;
+    settings_pl[3] = 0;
+    settings_pl[4] = 0;
+    settings_pl[5] = 100;
+    cfw_test_h2_handshake(&pair[0], settings_pl, sizeof(settings_pl));
+    {
+        cfw_status_t pst = cfw_http2_conn_next_event(&conn, &ev);
+        (void)pst;
+    }
+
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                          CFW_H2_FLAG_END_HEADERS |
+                              CFW_H2_FLAG_END_STREAM,
+                          1, cfw_test_h2_headers_block,
+                          sizeof(cfw_test_h2_headers_block));
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    spins = 0;
+    for (;;) {
+        cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            CFW_TEST_ASSERT_TRUE(spins++ < 100);
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        if (ev.kind == CFW_H2_EV_STREAM_END) {
+            break;
+        }
+    }
+
+    memset(body, 'z', sizeof(body));
+    /* 150 bytes > 100 window: only 100 accepted. */
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_data(&conn, 1, body,
+                                              sizeof(body), 1,
+                                              &accepted),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(accepted, 100u);
+    cfw_http2_conn_flush(&conn);
+
+    /* Client grants +60 on stream 1 and +50 on the connection
+     * (payload is the 4-byte increment; the stream id lives in the
+     * frame header). */
+    {
+        unsigned char wu[4];
+        wu[0] = 0; wu[1] = 0; wu[2] = 0; wu[3] = 60;
+        n = cfw_test_h2_frame(wire, CFW_H2_FRAME_WINDOW_UPDATE, 0, 1, wu,
+                              4);
+        wu[3] = 50;
+        n += cfw_test_h2_frame(wire + n, CFW_H2_FRAME_WINDOW_UPDATE, 0,
+                               0, wu, 4);
+        cfw_test_h2_send_all(&pair[0], wire, n);
+    }
+
+    /* Expect SEND_WINDOW events (stream then conn). */
+    spins = 0;
+    {
+        int got_stream_ev = 0, got_conn_ev = 0;
+        int guard = 0;
+        while (!(got_stream_ev && got_conn_ev) && guard++ < 10) {
+            cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                CFW_TEST_ASSERT_TRUE(spins++ < 200);
+                cfw_test_sleep_us(1000);
+                continue;
+            }
+            CFW_TEST_ASSERT_EQ(st, CFW_OK);
+            if (ev.kind == CFW_H2_EV_SEND_WINDOW) {
+                send_window_events++;
+                if (ev.stream_id == 1) {
+                    got_stream_ev = 1;
+                } else if (ev.stream_id == 0) {
+                    got_conn_ev = 1;
+                }
+            }
+        }
+        CFW_TEST_ASSERT_TRUE(got_stream_ev);
+        CFW_TEST_ASSERT_TRUE(got_conn_ev);
+    }
+
+    /* Retry the remaining 50 bytes with END_STREAM. */
+    accepted = 0;
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_data(&conn, 1, body + 100,
+                                              sizeof(body) - 100, 1,
+                                              &accepted),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(accepted, 50u);
+    cfw_http2_conn_flush(&conn);
+
+    /* Verify outbound DATA frames: 100 + 50 bytes, last has
+     * END_STREAM. */
+    {
+        size_t got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
+        off = 45; /* skip our SETTINGS */
+        /* Skip SETTINGS ACK. */
+        {
+            const unsigned char *p =
+                cfw_test_h2_next_frame(out, got, &off, &type, &flags,
+                                       &sid, &plen);
+            (void)p;
+        }
+        /* WINDOW_UPDATEs we sent for inbound consumption may also
+         * appear; scan all frames for DATA on stream 1. */
+        while (off < got) {
+            (void)cfw_test_h2_next_frame(out, got, &off, &type, &flags,
+                                         &sid, &plen);
+            if (type == CFW_H2_FRAME_DATA && sid == 1) {
+                data_frames++;
+                CFW_TEST_ASSERT_EQ(plen, data_frames == 1 ? 100u : 50u);
+                if (data_frames == 2) {
+                    CFW_TEST_ASSERT_TRUE(
+                        (flags & CFW_H2_FLAG_END_STREAM) != 0);
+                }
+            }
+        }
+        CFW_TEST_ASSERT_EQ(data_frames, 2);
+    }
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
+static int test_h2_conn_send_errors(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char wire[256];
+    size_t n;
+    cfw_http2_event_t ev;
+    int spins;
+    size_t accepted = 0;
+    cfw_hpack_header_t rh[1];
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 65536;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+
+    /* Send on a stream that does not exist. */
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_data(&conn, 7, "x", 1, 0,
+                                              &accepted),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_response_headers(
+                           &conn, 7, cfw_test_sv("200"), NULL, 0, 0),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Open stream 1, respond, then try to respond again after
+     * END_STREAM. */
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                          CFW_H2_FLAG_END_HEADERS, 1,
+                          cfw_test_h2_headers_block,
+                          sizeof(cfw_test_h2_headers_block));
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    spins = 0;
+    for (;;) {
+        cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            CFW_TEST_ASSERT_TRUE(spins++ < 100);
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        if (ev.kind == CFW_H2_EV_HEADERS) {
+            break;
+        }
+    }
+    rh[0].name = cfw_test_sv("x-a");
+    rh[0].value = cfw_test_sv("b");
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_response_headers(
+                           &conn, 1, cfw_test_sv("200"), rh, 1, 1),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_response_headers(
+                           &conn, 1, cfw_test_sv("200"), rh, 1, 0),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_data(&conn, 1, "x", 1, 0,
+                                              &accepted),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    /* Argument validation. */
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_data(NULL, 1, "x", 1, 0,
+                                              &accepted),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_response_headers(
+                           &conn, 1, cfw_test_sv(""), rh, 1, 0),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
+static int test_h2_conn_continuation_outbound(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char wire[256];
+    unsigned char out[40000];
+    size_t n;
+    cfw_http2_event_t ev;
+    int spins;
+    cfw_hpack_header_t *rh;
+    size_t i;
+    size_t accepted = 0;
+    size_t off, got;
+    uint8_t type, flags;
+    uint32_t sid;
+    size_t plen;
+    cfw_buffer_t block;
+    int saw_continuation = 0;
+    cfw_hpack_decoder_t *hdec;
+    cfw_hpack_decoder_options_t hopts;
+    cfw_hpack_header_t *dec_hdrs;
+    size_t dcount = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 1 << 20;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                          CFW_H2_FLAG_END_HEADERS |
+                              CFW_H2_FLAG_END_STREAM,
+                          1, cfw_test_h2_headers_block,
+                          sizeof(cfw_test_h2_headers_block));
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    spins = 0;
+    for (;;) {
+        cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            CFW_TEST_ASSERT_TRUE(spins++ < 100);
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        if (ev.kind == CFW_H2_EV_STREAM_END) {
+            break;
+        }
+    }
+
+    /* ~500 headers -> HPACK block comfortably over 16384 bytes. */
+    rh = (cfw_hpack_header_t *)calloc(500, sizeof(*rh));
+    CFW_TEST_ASSERT_TRUE(rh != NULL);
+    for (i = 0; i < 500; i++) {
+        char nm[32], vl[48];
+        snprintf(nm, sizeof(nm), "x-pad-%03u", (unsigned)i);
+        memset(vl, 'a' + (i % 26), sizeof(vl) - 1);
+        vl[sizeof(vl) - 1] = '\0';
+        /* strdup-free: point into a static pool is messy; use
+         * strdup via malloc and free later. */
+        {
+            char *np = (char *)malloc(strlen(nm) + 1);
+            char *vp = (char *)malloc(strlen(vl) + 1);
+            CFW_TEST_ASSERT_TRUE(np != NULL && vp != NULL);
+            strcpy(np, nm);
+            strcpy(vp, vl);
+            rh[i].name.data = np;
+            rh[i].name.size = strlen(np);
+            rh[i].value.data = vp;
+            rh[i].value.size = strlen(vp);
+        }
+    }
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_response_headers(
+                           &conn, 1, cfw_test_sv("200"), rh, 500, 0),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_send_data(&conn, 1, "done", 4, 1,
+                                              &accepted),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(accepted, 4u);
+    cfw_http2_conn_flush(&conn);
+
+    got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
+    CFW_TEST_ASSERT_TRUE(got > 16384);
+    off = 45;
+    {
+        const unsigned char *p =
+            cfw_test_h2_next_frame(out, got, &off, &type, &flags, &sid,
+                                   &plen);
+        (void)p;
+        CFW_TEST_ASSERT_EQ(type, CFW_H2_FRAME_SETTINGS);
+    }
+    /* Assemble the header block from HEADERS + CONTINUATION frames
+     * on stream 1 (skip our SETTINGS ACK and any WINDOW_UPDATEs). */
+    CFW_TEST_ASSERT_EQ(cfw_buffer_init(&block), CFW_OK);
+    while (off < got) {
+        const unsigned char *p = cfw_test_h2_next_frame(
+            out, got, &off, &type, &flags, &sid, &plen);
+        if (sid != 1) {
+            continue;
+        }
+        if (type == CFW_H2_FRAME_HEADERS) {
+            CFW_TEST_ASSERT_EQ(flags & CFW_H2_FLAG_END_HEADERS, 0u);
+            CFW_TEST_ASSERT_EQ(cfw_buffer_append(&block, p, plen),
+                               CFW_OK);
+        } else if (type == CFW_H2_FRAME_CONTINUATION) {
+            saw_continuation = 1;
+            CFW_TEST_ASSERT_EQ(cfw_buffer_append(&block, p, plen),
+                               CFW_OK);
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(saw_continuation);
+    CFW_TEST_ASSERT_TRUE(block.size > 16384);
+
+    memset(&hopts, 0, sizeof(hopts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&hdec, &hopts), CFW_OK);
+    dec_hdrs = (cfw_hpack_header_t *)calloc(600, sizeof(*dec_hdrs));
+    CFW_TEST_ASSERT_TRUE(dec_hdrs != NULL);
+    CFW_TEST_ASSERT_EQ(
+        cfw_hpack_decode(hdec, block.data, block.size, dec_hdrs, 600,
+                         &dcount),
+        CFW_OK);
+    CFW_TEST_ASSERT_EQ(dcount, 501u);
+    /* Spot-check :status and a middle header. */
+    CFW_TEST_ASSERT_EQ(dec_hdrs[0].name.size, 7u);
+    CFW_TEST_ASSERT_EQ(memcmp(dec_hdrs[0].name.data, ":status", 7), 0);
+    CFW_TEST_ASSERT_EQ(dec_hdrs[250].name.size, 9u);
+    CFW_TEST_ASSERT_EQ(memcmp(dec_hdrs[250].name.data, "x-pad-249", 9),
+                       0);
+    cfw_hpack_decoder_destroy(hdec);
+    free(dec_hdrs);
+    cfw_buffer_free(&block);
+    for (i = 0; i < 500; i++) {
+        free((void *)rh[i].name.data);
+        free((void *)rh[i].value.data);
+    }
+    free(rh);
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http2_conn_cases[] = {
     {"h2_conn_init_and_settings", test_h2_conn_init_and_settings},
     {"h2_conn_headers_and_stream_end",
@@ -772,5 +1304,11 @@ const cfw_test_case cfw_test_http2_conn_cases[] = {
     {"h2_conn_window_update_replenish",
      test_h2_conn_window_update_replenish},
     {"h2_conn_close_after_write", test_h2_conn_close_after_write},
+    {"h2_conn_send_response", test_h2_conn_send_response},
+    {"h2_conn_send_data_window_retry",
+     test_h2_conn_send_data_window_retry},
+    {"h2_conn_send_errors", test_h2_conn_send_errors},
+    {"h2_conn_continuation_outbound",
+     test_h2_conn_continuation_outbound},
     {NULL, NULL},
 };
