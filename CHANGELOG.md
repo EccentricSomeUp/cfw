@@ -50,6 +50,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   (including rejection of non-1.x request versions), request-line and
   header-field syntax, message-length determination, and
   keep-alive semantics.
+- `cfw_fuzz_http1_seq` fuzz target: stateful event-sequence fuzzing
+  of `cfw_http1_conn` — input is a script of SEND / EOF / CLOSE /
+  WAIT peer actions over a socketpair, covering mid-message EOF,
+  pipelining, and abrupt teardown interleavings. Wired into
+  `run.sh`, the CI fuzz matrix, Windows corpus replay, and
+  `cfw-fuzz-coverage.sh`; seeded by `seq-NN-*.bin` corpus entries.
 
 ### Fixed
 

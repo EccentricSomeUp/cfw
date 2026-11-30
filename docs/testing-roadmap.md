@@ -132,10 +132,14 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   and assert that *every* internal interpretation layer (front-end framing,
   route matching, body reader, any proxy path) agrees on where the request
   ends. Divergence is a smuggling bug by definition.
-- **Stateful event-sequence fuzzing.** Not just bytes-in but sequences of
-  operations on the connection object: send head, half-body, RST, new
-  request on the same connection, pipelined requests, upgrade attempts
-  mid-stream. Fuzz the event sequence, not only the buffer.
+- **Stateful event-sequence fuzzing.** *Landed:*
+  `tests/fuzz/fuzz_http1_seq.c` interprets fuzz input as a script of
+  peer actions — length-prefixed SEND / EOF (`SHUT_WR`) / CLOSE /
+  WAIT ops — over `cfw_http1_conn` on a socketpair, reaching
+  interleavings a single byte stream cannot express (half-body then
+  orderly EOF, pipelined requests, abrupt teardown). Wired into
+  `run.sh`, the CI fuzz matrix, Windows corpus replay, and
+  `cfw-fuzz-coverage.sh`.
 
 ### Simulation testing
 

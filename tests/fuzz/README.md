@@ -16,7 +16,7 @@ The same directory is also the seed corpus for the coverage-guided
 libFuzzer targets (`fuzz_http`, `fuzz_uri`, `fuzz_query`,
 `fuzz_multipart`, `fuzz_head_reader`,
 `fuzz_ws_proto`, `fuzz_crypto`,
-`fuzz_http1_conn`, `fuzz_ws_client`,
+`fuzz_http1_conn`, `fuzz_http1_seq`, `fuzz_ws_client`,
 `fuzz_ws_server`, `fuzz_http_client`,
 `fuzz_static`; ADR 0077, built with `CFW_ENABLE_FUZZING=ON`).
 Crashes found by the fuzzer should be added here as regression seeds.
@@ -30,6 +30,14 @@ When adding entries:
   requests, upgrade requests, and truncated inputs.
 - Keep files small (the test reads at most 8 KiB per file).
 - Inputs may contain arbitrary bytes, including NULs.
+
+`seq-NN-*.bin` seeds target `fuzz_http1_seq`, the stateful
+event-sequence target: its input is a script of peer actions —
+`[op:1][len:2 LE][payload]` where `op & 3` is SEND (dribble bytes to
+the peer), EOF (`shutdown(SHUT_WR)`), CLOSE (drop the peer fd), or
+WAIT (idle iteration). This reaches interleavings a flat byte stream
+cannot express: half-bodies followed by orderly EOF, pipelined
+requests, and abrupt teardown mid-message.
 
 ## Grammar dictionaries
 
