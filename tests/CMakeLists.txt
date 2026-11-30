@@ -69,6 +69,7 @@ add_executable(cfw_unit_tests
     unit/test_http1_conn.c
     unit/test_http_fuzz.c
     unit/test_http2_frame.c
+    unit/test_hpack.c
     fuzz/fuzz_support.c
     unit/test_log.c
     unit/test_main.c

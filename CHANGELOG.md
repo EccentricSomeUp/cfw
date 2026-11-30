@@ -95,6 +95,16 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   HTTP-aware (L7) proxy is deferred pending an asynchronous HTTP
   client — `cfw_http_client` is synchronous and cannot run inside
   the event loop.
+- `cfw/hpack.h`: HPACK wire primitives (ADR 0089 Phase A) —
+  `cfw_hpack_decode_integer`/`_encode_integer` implement the RFC
+  7541 section 5.1 N-bit-prefix integer coding with uint64
+  overflow rejection, and `cfw_hpack_huffman_decode`/`_encode`
+  implement the Appendix B canonical Huffman string codec
+  (EOS-prefix padding validation, EOS-in-data rejection, 30-bit
+  code cap). The 257-symbol table is generated verbatim from the
+  RFC and verified prefix-free/Kraft-complete; RFC 7541 Appendix C
+  vectors pass. Header-block assembly (indexed/literal
+  representations, dynamic table) is the next increment.
 - `cfw/http2_frame.h`: HTTP/2 frame codec (ADR 0089 Phase A) —
   `cfw_h2_frame_parse_header`/`_encode_header` round-trip the 9-octet
   frame header (24-bit length, type, flags, 31-bit stream id with
