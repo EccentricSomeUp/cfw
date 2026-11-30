@@ -57,6 +57,10 @@ CFW_API cfw_status_t cfw_time_now(cfw_timepoint_t *timepoint);
  * (monotonic, for timeouts), this may jump on clock adjustments; use it
  * only for timestamps such as HTTP Date headers. */
 CFW_API cfw_status_t cfw_time_wall_now(int64_t *unix_seconds);
+/* Wall-clock time as nanoseconds since the Unix epoch — the
+ * timestamp granularity OTLP span start/end times require. Same
+ * clock-adjustment caveat as cfw_time_wall_now. */
+CFW_API cfw_status_t cfw_time_wall_now_ns(int64_t *unix_nanos);
 CFW_API cfw_status_t cfw_timepoint_add(const cfw_timepoint_t *timepoint,
                                        const cfw_duration_t *duration,
                                        cfw_timepoint_t *result);

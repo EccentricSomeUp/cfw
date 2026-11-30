@@ -47,6 +47,7 @@
 #include <cfw/time.h>
 #include <cfw/tls.h>
 #include <cfw/trace.h>
+#include <cfw/tracer.h>
 #include <cfw/uri.h>
 #include <cfw/validate.h>
 #include <cfw/version.h>

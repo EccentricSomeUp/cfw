@@ -102,6 +102,7 @@ add_executable(cfw_unit_tests
     unit/test_validate.c
     unit/test_ws.c
     unit/test_time.c
+    unit/test_tracer.c
     unit/test_version.c
 )
 

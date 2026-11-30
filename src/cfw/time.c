@@ -310,6 +310,37 @@ cfw_status_t cfw_time_wall_now(int64_t *unix_seconds)
 #endif
 }
 
+cfw_status_t cfw_time_wall_now_ns(int64_t *unix_nanos)
+{
+    if (unix_nanos == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+#if CFW_PLATFORM_WINDOWS
+    FILETIME file_time;
+    uint64_t ticks;
+    GetSystemTimePreciseAsFileTime(&file_time);
+    ticks = ((uint64_t)file_time.dwHighDateTime << 32) |
+            (uint64_t)file_time.dwLowDateTime;
+    /* FILETIME ticks are 100ns units; Unix epoch offset is
+     * 116444736000000000 ticks. */
+    if (ticks < 116444736000000000ULL) {
+        return CFW_ERROR_UNAVAILABLE;
+    }
+    *unix_nanos = (int64_t)((ticks - 116444736000000000ULL) * 100ULL);
+    return CFW_OK;
+#elif CFW_HAVE_CLOCK_REALTIME
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) {
+        return CFW_ERROR_UNAVAILABLE;
+    }
+    *unix_nanos = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return CFW_OK;
+#else
+    (void)unix_nanos;
+    return CFW_ERROR_UNAVAILABLE;
+#endif
+}
+
 cfw_status_t cfw_timepoint_add(const cfw_timepoint_t *timepoint,
                                const cfw_duration_t *duration,
                                cfw_timepoint_t *result)

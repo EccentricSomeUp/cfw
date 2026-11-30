@@ -12,6 +12,19 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `cfw/tracer.h`: bounded span tracer with an OTLP-compatible data
+  model (ADR 0092) — `cfw_span_start`/`cfw_span_end` lifecycle,
+  W3C `cfw_traceparent_t` contexts for propagation, attributes
+  (string/bool/int/double) and status, all field values aligned with
+  OTLP `Span`/`SpanKind`/`StatusCode` semantics. Completed spans are
+  drained oldest-first via `cfw_tracer_drain` for the application to
+  export; storage is fixed-capacity with no post-create allocation,
+  and `cfw_span_start` failing `CFW_ERROR_NOMEM` is the sampling
+  decision point. `cfw_time_wall_now_ns` added for OTLP
+  unix-nano timestamps.
+- Published benchmark numbers in `docs/benchmarks.md` (Phase 13):
+  methodology, medians-of-3 tables for dynamic/static/TLS modes
+  across epoll, io_uring, and TLS builds, and reproduction steps.
 - `cfw_metrics_prometheus_render` (Phase 13): renders every registered
   instrument in the Prometheus text exposition format — TYPE lines,
   scalar samples, and cumulative histogram `le` buckets with
