@@ -12,6 +12,19 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Streaming request-body delivery (ADR 0100):
+  `cfw_http_async_request_t` gains `body_source`/`body_source_user`
+  and `body_mode` for pull-style uploads — `Content-Length` when the
+  total is known, `Transfer-Encoding: chunked` when it is not — with
+  `CFW_ERROR_WOULDBLOCK` pause/resume via
+  `cfw_http_async_source_resume` and the request deadline still
+  enforced. `cfw_http_proxy_t` now dispatches upstream at request-head
+  time for body-bearing requests and relays decoded downstream body
+  events through a bounded 64 KiB high-water queue, so large and
+  chunked uploads no longer wait for `MESSAGE_DONE` or allocate the
+  full `max_request_body_size` per connection; trailing body bytes
+  after a finished exchange are drained under the same cap so
+  keep-alive framing and error responses stay intact.
 - Streaming response delivery (ADR 0097): `cfw_http_async_request_t`
   gains `head_sink`/`head_sink_user` (invoked once when the final
   response head is parsed, before body delivery) and `body_sink` may
@@ -48,11 +61,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   (cleartext or TLS per upstream), rewrites hop-by-hop headers both
   ways, injects `X-Forwarded-For`, optionally terminates TLS
   downstream (`options.tls_ctx`, ADR 0058 transport seam), and
-  relays responses with backpressure-bounded writes. Request bodies are buffered up to
-  `max_request_body_size` (413 beyond); response bodies stream
-  (ADR 0097). Upstream failures yield 502.
-  v1 scope: no streaming bodies, no Upgrade/WebSocket passthrough,
-  HTTP/1.1 only on both legs (TLS supported on each).
+  relays responses with backpressure-bounded writes. Request bodies
+  stream through a bounded queue once the downstream head is parsed
+  (`max_request_body_size` remains the total decoded-body cap, 413
+  beyond); response bodies stream (ADR 0097/0100). Upstream failures
+  yield 502. v1 scope: no Upgrade/WebSocket passthrough, HTTP/1.1
+  only on both legs (TLS supported on each).
 - Opt-in keep-alive pooling for `cfw_http_async_client_t` (ADR 0095):
   `options.keep_alive` sends `Connection: keep-alive` and returns
   cleanly completed connections to a bounded idle pool
@@ -67,10 +81,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   TLS upstreams (client-role `cfw_tls_ctx_t` through the existing
   transport seam), streamed or buffered response bodies bounded by
   `max_body_size`, per-request and connect deadlines, bounded
-  connection and pending-queue pools allocated at create. No
-  keep-alive pooling, redirects, or retries in v1 — each request owns
-  one connection with `Connection: close`. This is the missing piece
-  behind L7 proxying and a future h2 client.
+  connection and pending-queue pools allocated at create, opt-in
+  keep-alive pooling (ADR 0095), and pull-style request-body sources
+  (ADR 0100). This is the missing piece behind L7 proxying and a
+  future h2 client.
 - Opt-in kTLS offload for `cfw_tls` (ADR 0093): the new
   `cfw_tls_ctx_options_t.ktls` flag asks OpenSSL to offload TLS
   record protection to the kernel where the platform supports it

@@ -319,6 +319,62 @@ cleanup:
     return rc;
 }
 
+/* A chunked downstream request body is relayed through the async
+ * client's pull source and re-framed upstream as chunked (ADR 0100). */
+static int cfw_test_http_proxy_request_chunked(void)
+{
+    cfw_hp_upstream_t up;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t client;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    static const char *script =
+        "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\ncreated";
+    static const char *req =
+        "POST /chunked-upload HTTP/1.1\r\n"
+        "host: example.invalid\r\n"
+        "x-custom: yes\r\n"
+        "transfer-encoding: chunked\r\n"
+        "\r\n"
+        "5\r\nhello\r\n"
+        "6\r\n world\r\n"
+        "0\r\n\r\n";
+
+    memset(&up, 0, sizeof(up));
+    up.httpd.responses[0] = script;
+    up.httpd.response_count = 1;
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&up, 0) == 0);
+    CFW_HP_ASSERT(cfw_hp_proxy_create(&proxy, &up, 1, 0, 0) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &client) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "created"));
+    CFW_HP_ASSERT(cfw_hp_test_has(up.httpd.capture, up.httpd.capture_len,
+                                  "POST /chunked-upload"));
+    CFW_HP_ASSERT(cfw_hp_test_has(up.httpd.capture, up.httpd.capture_len,
+                                  "x-custom: yes"));
+    CFW_HP_ASSERT(cfw_hp_test_has(up.httpd.capture, up.httpd.capture_len,
+                                  "transfer-encoding: chunked"));
+    CFW_HP_ASSERT(cfw_hp_test_has(up.httpd.capture, up.httpd.capture_len,
+                                  "hello"));
+    CFW_HP_ASSERT(cfw_hp_test_has(up.httpd.capture, up.httpd.capture_len,
+                                  " world"));
+    CFW_HP_ASSERT(cfw_hp_test_has(up.httpd.capture, up.httpd.capture_len,
+                                  "0\r\n\r\n"));
+    CFW_HP_ASSERT(!cfw_hp_test_has(up.httpd.capture, up.httpd.capture_len,
+                                   "content-length:"));
+    rc = 0;
+cleanup:
+    cfw_fd_close(&client);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_upstream_stop(&up);
+    return rc;
+}
+
 /* Upstream sends hop-by-hop headers (including a Connection-nominated
  * token) plus a chunked body; the proxy must strip the hop-by-hop
  * headers and re-frame the decoded body as downstream chunked
@@ -828,6 +884,7 @@ static int cfw_test_http_proxy_tls_downstream(void);
 const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_get_200", cfw_test_http_proxy_get_200},
     {"http_proxy_post_body", cfw_test_http_proxy_post_body},
+    {"http_proxy_request_chunked", cfw_test_http_proxy_request_chunked},
     {"http_proxy_response_rewrite",
      cfw_test_http_proxy_response_rewrite},
     {"http_proxy_keepalive_reuse", cfw_test_http_proxy_keepalive_reuse},

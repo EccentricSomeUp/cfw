@@ -122,6 +122,27 @@ typedef struct cfw_http_async_result {
 typedef void (*cfw_http_async_done_fn)(void *user,
                                        const cfw_http_async_result_t *result);
 
+/* Pull-style request-body source (ADR 0100). Invoked on the loop thread
+ * when the client needs body bytes; it must not block. On CFW_OK the
+ * callback sets *size to the number of bytes written to buf (capacity
+ * bytes are available) and *done to nonzero when no more body bytes
+ * will be produced. CFW_ERROR_WOULDBLOCK pauses production without
+ * consuming bytes; any other non-OK status fails the request.
+ * CFW_OK with size == 0 and done == 0 is invalid. */
+typedef cfw_status_t (*cfw_http_async_body_source_fn)(
+    void *user, void *buf, size_t capacity, size_t *size, int *done);
+
+typedef enum cfw_http_async_body_mode {
+    /* Existing buffered body/body_size delivery (default). */
+    CFW_HTTP_ASYNC_BODY_BUFFERED = 0,
+    /* body_source supplies exactly body_size bytes; sends
+     * Content-Length. */
+    CFW_HTTP_ASYNC_BODY_CONTENT_LENGTH,
+    /* body_source supplies an unknown-length body; sends
+     * Transfer-Encoding: chunked. body_size must be zero. */
+    CFW_HTTP_ASYNC_BODY_CHUNKED
+} cfw_http_async_body_mode_t;
+
 typedef struct cfw_http_async_client cfw_http_async_client_t;
 
 typedef struct cfw_http_async_request {
@@ -188,6 +209,17 @@ typedef struct cfw_http_async_request {
                               const cfw_http_response_head_t *head,
                               const cfw_http_message_framing_t *framing);
     void *head_sink_user;
+    /* Streaming request body (ADR 0100), appended for ABI
+     * compatibility. When body_mode is CONTENT_LENGTH or CHUNKED,
+     * body_source is required, body must be NULL, and body_size is
+     * the declared total for CONTENT_LENGTH (must be 0 for CHUNKED).
+     * body_source and its user pointer must remain valid until done.
+     * Paused sources resume via cfw_http_async_source_resume; the
+     * request deadline still applies. Streaming requests are not
+     * eligible for the pooled stale-connection retry. */
+    cfw_http_async_body_source_fn body_source;
+    void *body_source_user;
+    cfw_http_async_body_mode_t body_mode;
 } cfw_http_async_request_t;
 
 /* Allocates a client. Returns CFW_ERROR_INVALID_ARGUMENT for NULL
@@ -237,6 +269,14 @@ CFW_API cfw_status_t cfw_http_async_run(cfw_http_async_client_t *client);
  * response buffer. Safe to call with no paused connections. Must be
  * called on the loop thread (same threading contract as step). */
 CFW_API void cfw_http_async_sink_resume(cfw_http_async_client_t *client);
+
+/* Resumes every connection whose body_source paused by returning
+ * CFW_ERROR_WOULDBLOCK (ADR 0100). Each paused connection retries its
+ * source once; sources that still cannot produce remain paused. Call
+ * whenever upstream body capacity or source data may have become
+ * available — typically each event-loop iteration. Safe to call with
+ * no paused sources. Must be called on the loop thread. */
+CFW_API void cfw_http_async_source_resume(cfw_http_async_client_t *client);
 
 /* Requests shutdown: prevents new performs and wakes a blocked
  * run()/step(). Idempotent; safe to call from a different thread

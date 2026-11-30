@@ -26,11 +26,12 @@ extern "C" {
  * writes the response back — the HTTP-aware counterpart to the L4
  * splice in cfw/proxy.h (ADR 0088).
  *
- * v1 scope: request bodies are buffered before forwarding and
- * response bodies are buffered before writing (bounded by the
- * configured caps); hop-by-hop headers are stripped both ways and
- * X-Forwarded-For is injected. True streaming, WebSocket/Upgrade
- * passthrough, and h2 on either leg are out of scope.
+ * v1 scope: request bodies stream through a bounded per-connection
+ * queue once the downstream head is parsed, response bodies stream
+ * through the async client's sink (ADR 0097/0100); hop-by-hop
+ * headers are stripped both ways and X-Forwarded-For is injected.
+ * WebSocket/Upgrade passthrough and h2 on either leg are out of
+ * scope.
  *
  * Lifecycle mirrors cfw_proxy:
  *
@@ -86,8 +87,10 @@ typedef struct cfw_http_proxy_options {
      * pooling, upstream connection budget). memset to zero first;
      * zero-valued fields select the async client defaults. */
     cfw_http_async_options_t client_options;
-    /* Maximum buffered downstream request-body bytes per
-     * connection; larger uploads fail 413. 0 selects 1 MiB. */
+    /* Maximum decoded downstream request-body bytes per connection;
+     * larger uploads fail 413. Streaming relay keeps only a bounded
+     * unread queue (64 KiB high-water), so this is a total-body cap,
+     * not a per-connection allocation bound. 0 selects 1 MiB. */
     uint64_t max_request_body_size;
     /* Per-connection downstream output queue cap in bytes; response
      * writes are sliced to fit. 0 selects 256 KiB. */

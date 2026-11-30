@@ -113,6 +113,155 @@ static size_t cfw_test_httpd_content_length(const char *buf, size_t len)
     return (size_t)-1;
 }
 
+/* Case-insensitive ASCII compare of buf[0,len) with lit. */
+static int cfw_test_httpd_ci_eq(const char *buf, size_t len,
+                                const char *lit)
+{
+    size_t i;
+    size_t n = strlen(lit);
+    if (len != n) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        unsigned char a = (unsigned char)buf[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (unsigned char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (unsigned char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* True when the request head in [buf, len) declares
+ * Transfer-Encoding: chunked. */
+static int cfw_test_httpd_request_chunked(const char *buf, size_t len)
+{
+    static const char needle[] = "transfer-encoding:";
+    size_t i;
+
+    for (i = 0; i + sizeof(needle) - 1 <= len; i++) {
+        size_t j;
+        int match = 1;
+        for (j = 0; j < sizeof(needle) - 1; j++) {
+            unsigned char c = (unsigned char)buf[i + j];
+            if (c >= 'A' && c <= 'Z') {
+                c = (unsigned char)(c - 'A' + 'a');
+            }
+            if (c != (unsigned char)needle[j]) {
+                match = 0;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        {
+            size_t v = i + sizeof(needle) - 1;
+            size_t eol = v;
+            while (eol < len && buf[eol] != '\r' && buf[eol] != '\n') {
+                eol++;
+            }
+            while (v < eol &&
+                   (buf[v] == ' ' || buf[v] == '\t')) {
+                v++;
+            }
+            if (v + 7 <= eol &&
+                cfw_test_httpd_ci_eq(buf + v, 7, "chunked")) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Returns 1 once the chunked body starting at `pos` (just after the
+ * head terminator) is complete through the terminal CRLF. Test
+ * requests use simple chunk-size lines without extensions and at most
+ * simple trailer lines. */
+static int cfw_test_httpd_chunked_done(const char *buf, size_t len,
+                                       size_t pos)
+{
+    for (;;) {
+        size_t eol = pos;
+        size_t p;
+        size_t chunk;
+        size_t body;
+        int any = 0;
+
+        while (eol + 1 < len &&
+               !(buf[eol] == '\r' && buf[eol + 1] == '\n')) {
+            eol++;
+        }
+        if (eol + 1 >= len) {
+            return 0;
+        }
+        p = pos;
+        chunk = 0;
+        while (p < eol) {
+            unsigned char c = (unsigned char)buf[p];
+            unsigned v;
+            if (c >= '0' && c <= '9') {
+                v = (unsigned)(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                v = (unsigned)(c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+                v = (unsigned)(c - 'A' + 10);
+            } else {
+                break;
+            }
+            if (chunk > (SIZE_MAX - v) / 16u) {
+                return 0;
+            }
+            chunk = chunk * 16u + v;
+            any = 1;
+            p++;
+        }
+        if (!any) {
+            return 0;
+        }
+        /* Skip an optional chunk extension to end of line. */
+        if (p < eol && buf[p] == ';') {
+            p = eol;
+        } else if (p != eol) {
+            return 0;
+        }
+        body = eol + 2u;
+        if (chunk == 0) {
+            /* Terminal chunk: optional trailer lines then an empty
+             * line. Tests use no trailers, but accept the general
+             * shape. */
+            size_t q = body;
+            for (;;) {
+                size_t te = q;
+                while (te + 1 < len &&
+                       !(buf[te] == '\r' && buf[te + 1] == '\n')) {
+                    te++;
+                }
+                if (te + 1 >= len) {
+                    return 0;
+                }
+                if (te == q) {
+                    return 1;
+                }
+                q = te + 2u;
+            }
+        }
+        if (chunk > len || body > len - chunk ||
+            body + chunk + 2u > len ||
+            buf[body + chunk] != '\r' ||
+            buf[body + chunk + 1u] != '\n') {
+            return 0;
+        }
+        pos = body + chunk + 2u;
+    }
+}
+
 /* Serves requests on one accepted conn until the peer closes, the
  * response script is exhausted, keep-alive mode ends, or `done`.
  * Returns 1 when the caller should exit its thread (hold mode). */
@@ -122,7 +271,9 @@ static int cfw_test_httpd_serve_conn(cfw_test_httpd_t *h, cfw_fd_t *conn)
         char buf[16384];
         size_t len = 0;
         size_t need = (size_t)-1;
+        size_t body_pos = 0;
         int head_done = 0;
+        int chunked = 0;
         int req_keep_alive = 0;
         int serve_next;
 
@@ -149,11 +300,17 @@ static int cfw_test_httpd_serve_conn(cfw_test_httpd_t *h, cfw_fd_t *conn)
                     size_t head_len = (size_t)(end - buf) + 4;
                     size_t cl =
                         cfw_test_httpd_content_length(buf, head_len);
+                    body_pos = head_len;
+                    chunked = cfw_test_httpd_request_chunked(buf,
+                                                             head_len);
                     need = head_len + (cl == (size_t)-1 ? 0 : cl);
                     head_done = 1;
                 }
             }
-            if (head_done && len >= need) {
+            if (head_done &&
+                (chunked ? cfw_test_httpd_chunked_done(buf, len,
+                                                       body_pos)
+                         : len >= need)) {
                 break;
             }
             if (len >= sizeof(buf)) {

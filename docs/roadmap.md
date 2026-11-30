@@ -254,8 +254,10 @@ Candidates, each gated on its own ADR and audit pass:
   backpressure on the async client, incremental relay with framing
   translation in the proxy). Upstream scheduling landed too:
   least-connections (ADR 0098) and reactive failure-based health
-  with cooldown (ADR 0099). Active L7 health probes and streaming
-  request bodies remain open (own ADRs).
+  with cooldown (ADR 0099). Request-body streaming landed too
+  (ADR 0100: pull-style `body_source` on the async client and
+  head-time dispatch with a bounded decoded-body queue in the
+  proxy). Active L7 health probes remain open (own ADR).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 

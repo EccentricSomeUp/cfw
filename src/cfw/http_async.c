@@ -118,6 +118,18 @@ typedef struct cfw_ha_conn {
     cfw_buffer_t sink_hold;
     int sink_paused;
 
+    /* Request-body source staging (ADR 0100): body_src holds one raw
+     * batch fetched from the source; body_pending holds the bytes
+     * ready to write (raw for Content-Length, chunk-encoded for
+     * chunked). Both are bounded by io_buffer_size plus framing
+     * overhead. */
+    cfw_buffer_t body_src;
+    cfw_buffer_t body_pending;
+    size_t body_pending_pos;
+    uint64_t body_produced;
+    int body_source_done;
+    int body_source_paused;
+
     /* Keep-alive pooling (ADR 0095). While IDLE the request snapshot
      * pointers may dangle, so the pool key is copied: remote address
      * value, owned host string, and the tls_ctx pointer identity. */
@@ -279,6 +291,8 @@ static void cfw_ha_conn_release(cfw_http_async_client_t *client,
     cfw_buffer_free(&conn->in);
     cfw_buffer_free(&conn->body_acc);
     cfw_buffer_free(&conn->sink_hold);
+    cfw_buffer_free(&conn->body_src);
+    cfw_buffer_free(&conn->body_pending);
     free(conn->idle_host);
     conn->idle_host = NULL;
     if (conn->reader_ready) {
@@ -407,6 +421,12 @@ static void cfw_ha_conn_reset_io(cfw_ha_conn_t *conn)
     cfw_buffer_clear(&conn->body_acc);
     cfw_buffer_clear(&conn->sink_hold);
     conn->sink_paused = 0;
+    cfw_buffer_clear(&conn->body_src);
+    cfw_buffer_clear(&conn->body_pending);
+    conn->body_pending_pos = 0;
+    conn->body_produced = 0;
+    conn->body_source_done = 0;
+    conn->body_source_paused = 0;
     if (conn->reader_ready) {
         cfw_http_head_reader_reset(&conn->reader);
     }
@@ -529,9 +549,16 @@ static void cfw_ha_conn_update_interest(cfw_http_async_client_t *client,
         }
         break;
     case CFW_HA_SENDING:
-        want = CFW_POLL_OUT;
-        if (conn->tls != NULL && cfw_tls_conn_want_read(conn->tls)) {
-            want |= CFW_POLL_IN;
+        if (conn->body_source_paused) {
+            /* Source backpressure (ADR 0100): wait for
+             * cfw_http_async_source_resume; the request deadline is
+             * still enforced by the step() sweep. */
+            want = 0;
+        } else {
+            want = CFW_POLL_OUT;
+            if (conn->tls != NULL && cfw_tls_conn_want_read(conn->tls)) {
+                want |= CFW_POLL_IN;
+            }
         }
         break;
     case CFW_HA_READING_HEAD:
@@ -644,6 +671,8 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
     cfw_strview_t host_value;
     cfw_strview_t ua_value;
     cfw_strview_t cl_value;
+    cfw_strview_t framing_name;
+    cfw_strview_t framing_value;
     cfw_strview_t conn_value;
     char ua_text[64];
     char cl_text[24];
@@ -681,14 +710,21 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
         cl_value.size = (size_t)cl_len;
     }
     {
-        cfw_strview_t hn, un, cn, xn;
+        cfw_strview_t hn, un, xn;
         cfw_strview_from_cstr(&hn, "host");
         cfw_strview_from_cstr(&un, "user-agent");
-        cfw_strview_from_cstr(&cn, "content-length");
         cfw_strview_from_cstr(&xn, "connection");
         cfw_strview_from_cstr(&conn_value,
                               conn->send_keep_alive ? "keep-alive"
                                                     : "close");
+        if (conn->req.body_source != NULL &&
+            conn->req.body_mode == CFW_HTTP_ASYNC_BODY_CHUNKED) {
+            cfw_strview_from_cstr(&framing_name, "transfer-encoding");
+            cfw_strview_from_cstr(&framing_value, "chunked");
+        } else {
+            cfw_strview_from_cstr(&framing_name, "content-length");
+            framing_value = cl_value;
+        }
         host_value.data = (const char *)authority.data;
         host_value.size = authority.size;
         headers_all[0].name = hn;
@@ -698,8 +734,8 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
         for (i = 0; i < conn->req.header_count; i++) {
             headers_all[2 + i] = conn->req.headers[i];
         }
-        headers_all[2 + conn->req.header_count].name = cn;
-        headers_all[2 + conn->req.header_count].value = cl_value;
+        headers_all[2 + conn->req.header_count].name = framing_name;
+        headers_all[2 + conn->req.header_count].value = framing_value;
         headers_all[3 + conn->req.header_count].name = xn;
         headers_all[3 + conn->req.header_count].value = conn_value;
     }
@@ -1112,10 +1148,135 @@ static cfw_status_t cfw_ha_body_step(cfw_http_async_client_t *client,
     return CFW_ERROR_INTERNAL;
 }
 
-/* Drives the request write: serialized head first, then the caller's
- * body buffer. Returns CFW_OK when everything was accepted, or
- * CFW_ERROR_WOULDBLOCK / an error. */
-static cfw_status_t cfw_ha_send_step(cfw_ha_conn_t *conn)
+/* Writes the encoded request-body batch without blocking. Returns
+ * CFW_OK with the batch fully consumed (the buffer is reset for the
+ * next fetch), CFW_ERROR_WOULDBLOCK, or a transport error. */
+static cfw_status_t cfw_ha_write_body_pending(cfw_ha_conn_t *conn)
+{
+    cfw_status_t st;
+    size_t done = 0;
+
+    while (conn->body_pending_pos < conn->body_pending.size) {
+        st = cfw_ha_transport_write(
+            conn,
+            (const char *)conn->body_pending.data + conn->body_pending_pos,
+            conn->body_pending.size - conn->body_pending_pos, &done);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            return CFW_ERROR_WOULDBLOCK;
+        }
+        if (st != CFW_OK) {
+            return st;
+        }
+        if (done == 0) {
+            return CFW_ERROR_IO;
+        }
+        conn->body_pending_pos += done;
+    }
+    conn->body_pending.size = 0;
+    conn->body_pending_pos = 0;
+    return CFW_OK;
+}
+
+/* Fetches one source batch and encodes it into body_pending. Returns
+ * CFW_OK when a batch was staged or the source signalled done,
+ * CFW_ERROR_WOULDBLOCK when the source paused, or an error. */
+static cfw_status_t cfw_ha_fetch_body_source(
+    cfw_http_async_client_t *client, cfw_ha_conn_t *conn)
+{
+    cfw_status_t st;
+    size_t produced = 0;
+    size_t capacity;
+    int done = 0;
+
+    if (conn->body_source_done) {
+        return CFW_OK;
+    }
+    cfw_buffer_clear(&conn->body_src);
+    st = cfw_buffer_reserve(&conn->body_src, client->io_buffer_size);
+    if (st != CFW_OK) {
+        return st;
+    }
+    capacity = conn->body_src.capacity;
+    if (capacity == 0 || conn->body_src.data == NULL) {
+        return CFW_ERROR_INTERNAL;
+    }
+    st = conn->req.body_source(conn->req.body_source_user,
+                               conn->body_src.data, capacity,
+                               &produced, &done);
+    if (st == CFW_ERROR_WOULDBLOCK) {
+        conn->body_source_paused = 1;
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    if (st != CFW_OK) {
+        return st;
+    }
+    if (produced > capacity || (produced == 0 && !done)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (conn->req.body_mode == CFW_HTTP_ASYNC_BODY_CONTENT_LENGTH) {
+        if (conn->body_produced > conn->req.body_size ||
+            produced > conn->req.body_size - conn->body_produced) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        conn->body_produced += (uint64_t)produced;
+    }
+
+    cfw_buffer_clear(&conn->body_pending);
+    conn->body_pending_pos = 0;
+    if (produced != 0) {
+        if (conn->req.body_mode == CFW_HTTP_ASYNC_BODY_CHUNKED) {
+            char hdr[24];
+            int n = snprintf(hdr, sizeof(hdr), "%zx\r\n", produced);
+            if (n <= 0 || (size_t)n >= sizeof(hdr)) {
+                return CFW_ERROR_INTERNAL;
+            }
+            st = cfw_buffer_reserve(&conn->body_pending,
+                                    produced + 32u);
+            if (st != CFW_OK) {
+                return st;
+            }
+            if (cfw_buffer_append(&conn->body_pending, hdr,
+                                  (size_t)n) != CFW_OK ||
+                cfw_buffer_append(&conn->body_pending, conn->body_src.data,
+                                  produced) != CFW_OK ||
+                cfw_buffer_append(&conn->body_pending, "\r\n", 2u) !=
+                    CFW_OK) {
+                return CFW_ERROR_NOMEM;
+            }
+        } else {
+            st = cfw_buffer_reserve(&conn->body_pending, produced);
+            if (st != CFW_OK) {
+                return st;
+            }
+            if (cfw_buffer_append(&conn->body_pending, conn->body_src.data,
+                                  produced) != CFW_OK) {
+                return CFW_ERROR_NOMEM;
+            }
+        }
+    }
+    if (done) {
+        if (conn->req.body_mode == CFW_HTTP_ASYNC_BODY_CONTENT_LENGTH &&
+            conn->body_produced != conn->req.body_size) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        if (conn->req.body_mode == CFW_HTTP_ASYNC_BODY_CHUNKED) {
+            static const char last[] = "0\r\n\r\n";
+            if (cfw_buffer_append(&conn->body_pending, last,
+                                  sizeof(last) - 1u) != CFW_OK) {
+                return CFW_ERROR_NOMEM;
+            }
+        }
+        conn->body_source_done = 1;
+    }
+    return CFW_OK;
+}
+
+/* Drives the request write: serialized head first, then either the
+ * caller's buffered body or batches pulled from body_source. Returns
+ * CFW_OK when everything was accepted, or CFW_ERROR_WOULDBLOCK / an
+ * error. */
+static cfw_status_t cfw_ha_send_step(cfw_http_async_client_t *client,
+                                     cfw_ha_conn_t *conn)
 {
     cfw_status_t st;
     size_t done = 0;
@@ -1135,23 +1296,50 @@ static cfw_status_t cfw_ha_send_step(cfw_ha_conn_t *conn)
         }
         conn->out_pos += done;
     }
-    while (conn->body_sent < conn->req.body_size) {
-        const char *p = (const char *)conn->req.body + conn->body_sent;
-        size_t left = conn->req.body_size - conn->body_sent;
 
-        st = cfw_ha_transport_write(conn, p, left, &done);
-        if (st == CFW_ERROR_WOULDBLOCK) {
-            return CFW_ERROR_WOULDBLOCK;
+    if (conn->req.body_source == NULL) {
+        while (conn->body_sent < conn->req.body_size) {
+            const char *p = (const char *)conn->req.body + conn->body_sent;
+            size_t left = conn->req.body_size - conn->body_sent;
+
+            st = cfw_ha_transport_write(conn, p, left, &done);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                return CFW_ERROR_WOULDBLOCK;
+            }
+            if (st != CFW_OK) {
+                return st;
+            }
+            if (done == 0) {
+                return CFW_ERROR_IO;
+            }
+            conn->body_sent += done;
         }
+        return CFW_OK;
+    }
+
+    if (conn->req.body_mode == CFW_HTTP_ASYNC_BODY_CONTENT_LENGTH &&
+        conn->req.body_size == 0) {
+        return CFW_OK;
+    }
+    if (conn->body_source_paused) {
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    for (;;) {
+        if (conn->body_pending_pos < conn->body_pending.size) {
+            st = cfw_ha_write_body_pending(conn);
+            if (st != CFW_OK) {
+                return st;
+            }
+            continue;
+        }
+        if (conn->body_source_done) {
+            return CFW_OK;
+        }
+        st = cfw_ha_fetch_body_source(client, conn);
         if (st != CFW_OK) {
             return st;
         }
-        if (done == 0) {
-            return CFW_ERROR_IO;
-        }
-        conn->body_sent += done;
     }
-    return CFW_OK;
 }
 
 /* Services one connection until it blocks, finishes, or the guard
@@ -1241,7 +1429,7 @@ static void cfw_ha_conn_service(cfw_http_async_client_t *client,
             conn->state = CFW_HA_SENDING;
             break;
         case CFW_HA_SENDING:
-            st = cfw_ha_send_step(conn);
+            st = cfw_ha_send_step(client, conn);
             if (st == CFW_ERROR_WOULDBLOCK) {
                 break;
             }
@@ -1493,7 +1681,7 @@ static void cfw_ha_conn_fail(cfw_http_async_client_t *client,
                              cfw_ha_conn_t *conn, cfw_status_t status)
 {
     if (conn->reused && !conn->retried && !conn->response_seen &&
-        conn->used) {
+        conn->req.body_source == NULL && conn->used) {
         cfw_ha_conn_reconnect(client, conn);
         return;
     }
@@ -1778,8 +1966,21 @@ cfw_status_t cfw_http_async_perform(
         cfw_http_method_name(request->method) == NULL) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
-    if (request->body_size != 0 && request->body == NULL) {
+    if (request->body_mode < CFW_HTTP_ASYNC_BODY_BUFFERED ||
+        request->body_mode > CFW_HTTP_ASYNC_BODY_CHUNKED) {
         return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (request->body_mode == CFW_HTTP_ASYNC_BODY_BUFFERED) {
+        if (request->body_source != NULL ||
+            (request->body_size != 0 && request->body == NULL)) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+    } else {
+        if (request->body_source == NULL || request->body != NULL ||
+            (request->body_mode == CFW_HTTP_ASYNC_BODY_CHUNKED &&
+             request->body_size != 0)) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
     }
     {
         cfw_duration_t zero = cfw_duration_zero();
@@ -1966,6 +2167,26 @@ void cfw_http_async_sink_resume(cfw_http_async_client_t *client)
         }
         cfw_buffer_clear(&conn->sink_hold);
         conn->sink_paused = 0;
+        cfw_ha_conn_service(client, conn);
+    }
+}
+
+void cfw_http_async_source_resume(cfw_http_async_client_t *client)
+{
+    size_t i;
+
+    if (client == NULL) {
+        return;
+    }
+    for (i = 0; i < client->max_connections; i++) {
+        cfw_ha_conn_t *conn = &client->conns[i];
+
+        if (!conn->used || !conn->body_source_paused ||
+            conn->state != CFW_HA_SENDING ||
+            conn->req.body_source == NULL) {
+            continue;
+        }
+        conn->body_source_paused = 0;
         cfw_ha_conn_service(client, conn);
     }
 }

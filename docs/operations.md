@@ -142,7 +142,7 @@ keeps userspace crypto and behaves identically.
   is already the framework's contract; do not hand the TLS
   connection's fd to other subsystems.
 
-## L7 reverse proxy (ADRs 0096–0099)
+## L7 reverse proxy (ADRs 0096–0100)
 
 `cfw_http_proxy_t` terminates downstream HTTP/1.1 and relays to a
 configured upstream table through a shared `cfw_http_async_client_t`.
@@ -161,12 +161,13 @@ Deploy it with `examples/http_proxy.c` as the reference.
   connections keyed by (remote, host, TLS context); pooled
   connections get one stale-connection retry. Downstream
   keep-alive is honoured automatically.
-- **Limits.** Request bodies are buffered up to
-  `options.max_request_body_size` (default 1 MiB, 413 beyond);
-  responses stream through `options.out_buffer_size` (default
-  256 KiB) of per-connection staging regardless of body size.
-  `options.max_connections`, `options.idle_timeout`, and
-  `options.step_quantum` bound the rest.
+- **Limits.** Request bodies relay incrementally through a bounded
+  64 KiB staging queue per connection; `max_request_body_size`
+  (default 1 MiB, 413 beyond) caps the *total decoded* body, not a
+  per-connection allocation. Responses stream through
+  `options.out_buffer_size` (default 256 KiB) of per-connection
+  staging regardless of body size. `options.max_connections`,
+  `options.idle_timeout`, and `options.step_quantum` bound the rest.
 - **TLS.** Downstream TLS termination uses `options.tls_ctx`
   (server role); per-upstream TLS uses `upstream.tls_ctx` (client
   role) and engages kTLS where available (ADR 0093).
