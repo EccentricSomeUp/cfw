@@ -4,9 +4,12 @@
 
 #include <cfw/http_proxy.h>
 
+#include "private/http_fields.h"
+
 #include <cfw/buffer.h>
 #include <cfw/fd.h>
 #include <cfw/http1_conn.h>
+#include <cfw/http2_client.h>
 #include <cfw/net.h>
 #include <cfw/pollset.h>
 #include <cfw/strview.h>
@@ -136,6 +139,10 @@ typedef struct cfw_hp_conn {
     int stream_done;
     int stream_chunked;
     int stream_close_delimit;
+    /* h2 upstreams can legally emit DATA on responses that forbid a
+     * body (HEAD, 1xx, 204, 304); discard it instead of serializing
+     * framing-less bytes downstream (ADR 0112). */
+    int stream_discard_body;
     size_t upstream_idx;
     /* Upgrade tunnel (ADR 0102): upgrade_proto is the owned copy of
      * the downstream Upgrade header value, kept alive until the
@@ -178,6 +185,9 @@ struct cfw_hp_upstream {
     struct cfw_http_proxy *owner;
     cfw_timepoint_t probe_deadline;
     int probe_inflight;
+    /* ADR 0112: nonzero routes this upstream's requests through the
+     * shared cfw_http2_client_t instead of the h1 async client. */
+    int use_h2;
 };
 
 struct cfw_http_proxy {
@@ -196,6 +206,9 @@ struct cfw_http_proxy {
     cfw_duration_t upstream_retry_cooldown;
     cfw_tls_ctx_t *tls_ctx;
     cfw_http_async_client_t *client;
+    /* Shared HTTP/2 upstream client (ADR 0112); NULL when no
+     * upstream sets use_http2. */
+    cfw_http2_client_t *client_h2;
     cfw_http_async_options_t client_options;
     uint64_t max_request_body_size;
     size_t out_buffer_size;
@@ -210,6 +223,30 @@ struct cfw_http_proxy {
     uint16_t port;
     cfw_hp_stop_flag_t stopping;
 };
+
+/* Wakes every paused upstream body source across both client
+ * protocols (ADR 0112): the h1 async client always exists; the h2
+ * client only when an upstream opted in. */
+static void cfw_hp_source_resume_all(cfw_http_proxy_t *proxy)
+{
+    if (proxy->client != NULL) {
+        cfw_http_async_source_resume(proxy->client);
+    }
+    if (proxy->client_h2 != NULL) {
+        cfw_http2_client_source_resume(proxy->client_h2);
+    }
+}
+
+/* Same for response-body sinks paused on downstream backpressure. */
+static void cfw_hp_sink_resume_all(cfw_http_proxy_t *proxy)
+{
+    if (proxy->client != NULL) {
+        cfw_http_async_sink_resume(proxy->client);
+    }
+    if (proxy->client_h2 != NULL) {
+        cfw_http2_client_sink_resume(proxy->client_h2);
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -304,6 +341,45 @@ static int cfw_hp_strip_response_header(const cfw_strview_t *name)
     return 0;
 }
 
+/* True when `name` appears as a comma-separated token in the header
+ * `value` (shared by the h1 block scan and the h2 HPACK scan). */
+static int cfw_hp_value_has_token(const cfw_strview_t *value,
+                                  const cfw_strview_t *name)
+{
+    size_t i = 0;
+    while (i < value->size) {
+        size_t start;
+        size_t end;
+        cfw_strview_t tok;
+        while (i < value->size &&
+               (value->data[i] == ' ' || value->data[i] == '\t')) {
+            i++;
+        }
+        start = i;
+        while (i < value->size && value->data[i] != ',') {
+            i++;
+        }
+        end = i;
+        while (end > start &&
+               (value->data[end - 1] == ' ' ||
+                value->data[end - 1] == '\t')) {
+            end--;
+        }
+        if (i < value->size) {
+            i++; /* consume comma */
+        }
+        if (end <= start) {
+            continue;
+        }
+        tok.data = value->data + start;
+        tok.size = end - start;
+        if (cfw_hp_sv_eq_nocase(&tok, name)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* True when `name` appears as a comma-separated token in any
  * Connection header value within the header `block`. */
 static int cfw_hp_is_connection_token(const cfw_strview_t *block,
@@ -314,40 +390,31 @@ static int cfw_hp_is_connection_token(const cfw_strview_t *block,
     cfw_http_header_t h;
     while (cfw_http_headers_next(block, &cursor, &h, &done) == CFW_OK &&
            !done) {
-        size_t i;
         if (!cfw_hp_name_is(&h.name, "connection")) {
             continue;
         }
-        i = 0;
-        while (i < h.value.size) {
-            size_t start;
-            size_t end;
-            cfw_strview_t tok;
-            while (i < h.value.size &&
-                   (h.value.data[i] == ' ' || h.value.data[i] == '\t')) {
-                i++;
-            }
-            start = i;
-            while (i < h.value.size && h.value.data[i] != ',') {
-                i++;
-            }
-            end = i;
-            while (end > start &&
-                   (h.value.data[end - 1] == ' ' ||
-                    h.value.data[end - 1] == '\t')) {
-                end--;
-            }
-            if (i < h.value.size) {
-                i++; /* consume comma */
-            }
-            if (end <= start) {
-                continue;
-            }
-            tok.data = h.value.data + start;
-            tok.size = end - start;
-            if (cfw_hp_sv_eq_nocase(&tok, name)) {
-                return 1;
-            }
+        if (cfw_hp_value_has_token(&h.value, name)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* h2 counterpart of cfw_hp_is_connection_token: scans the decoded
+ * HPACK field list for Connection tokens. RFC 9113 forbids
+ * connection-specific fields, but a nonconforming upstream could
+ * still emit them — the downstream head must not forward them. */
+static int cfw_hp_h2_is_connection_token(
+    const cfw_hpack_header_t *headers, size_t header_count,
+    const cfw_strview_t *name)
+{
+    size_t i;
+    for (i = 0; i < header_count; i++) {
+        if (!cfw_hp_name_is(&headers[i].name, "connection")) {
+            continue;
+        }
+        if (cfw_hp_value_has_token(&headers[i].value, name)) {
+            return 1;
         }
     }
     return 0;
@@ -448,6 +515,7 @@ static void cfw_hp_conn_clear_response(cfw_hp_conn_t *conn)
     conn->stream_done = 0;
     conn->stream_chunked = 0;
     conn->stream_close_delimit = 0;
+    conn->stream_discard_body = 0;
 }
 
 /* Frees everything a used connection owns, drops its pollset
@@ -493,6 +561,7 @@ static void cfw_hp_conn_release(cfw_hp_conn_t *conn)
     conn->stream_done = 0;
     conn->stream_chunked = 0;
     conn->stream_close_delimit = 0;
+    conn->stream_discard_body = 0;
     if (conn->used && conn->proxy != NULL) {
         conn->proxy->conn_count--;
     }
@@ -756,6 +825,7 @@ static cfw_status_t cfw_hp_build_head_only(cfw_hp_conn_t *conn,
     conn->stream_done = 0;
     conn->stream_chunked = 0;
     conn->stream_close_delimit = 0;
+    conn->stream_discard_body = 0;
     /* The conn may have auto-marked close_after_write (EV_ERROR or
      * non-keep-alive MESSAGE_DONE); flush() would close the fd as
      * soon as the queue drains — including while it is still empty
@@ -808,6 +878,7 @@ static cfw_status_t cfw_hp_on_head(void *user,
     conn->stream_done = 0;
     conn->stream_chunked = 0;
     conn->stream_close_delimit = 0;
+    conn->stream_discard_body = 0;
 
     if (cfw_hp_status_line(&conn->resp, &ver, head->status_code,
                            head->reason.size != 0
@@ -898,7 +969,7 @@ static cfw_status_t cfw_hp_on_body(void *user, const void *data,
     size_t need;
 
     if (conn->state == CFW_HP_ORPHAN || !conn->stream_active ||
-        size == 0) {
+        conn->stream_discard_body || size == 0) {
         return CFW_OK; /* discard */
     }
     /* Overhead bound for chunked framing: hex length + CRLF around
@@ -1029,6 +1100,193 @@ static void cfw_hp_on_done(void *user,
 }
 
 /* ------------------------------------------------------------------ */
+/* HTTP/2 upstream adapters (ADR 0112)                                  */
+/* ------------------------------------------------------------------ */
+
+/* h2 counterpart of cfw_hp_on_head: serializes the downstream
+ * response head from :status plus the decoded HPACK field list.
+ * h2 carries no reason phrase and no trustworthy content-length —
+ * upstream content-length is stripped whenever a body is possible
+ * and the downstream body is always chunked (HTTP/1.1) or
+ * close-delimited (HTTP/1.0), exactly like an unknown-length h1
+ * upstream response. */
+static cfw_status_t cfw_hp_on_head_h2(void *user, uint32_t status_code,
+                                      const cfw_hpack_header_t *headers,
+                                      size_t header_count)
+{
+    cfw_hp_conn_t *conn = user;
+    cfw_http_version_t ver = conn->req_version;
+    cfw_http_status_t status = (cfw_http_status_t)status_code;
+    int has_body;
+    int http11;
+    size_t i;
+
+    if (conn->state == CFW_HP_ORPHAN) {
+        return CFW_OK; /* downstream gone; discard */
+    }
+    cfw_buffer_clear(&conn->resp);
+    conn->resp_pos = 0;
+    conn->stream_active = 0;
+    conn->stream_done = 0;
+    conn->stream_chunked = 0;
+    conn->stream_close_delimit = 0;
+    conn->stream_discard_body = 0;
+
+    has_body = cfw_http_response_has_body(conn->method, status);
+    http11 = ver.major > 1 || (ver.major == 1 && ver.minor >= 1);
+    conn->stream_discard_body = !has_body;
+
+    if (cfw_hp_status_line(&conn->resp, &ver, status, NULL) !=
+        CFW_OK) {
+        return CFW_ERROR_NOMEM;
+    }
+    for (i = 0; i < header_count; i++) {
+        const cfw_strview_t *name = &headers[i].name;
+        const cfw_strview_t *value = &headers[i].value;
+        int strip;
+        /* HPACK can carry octets HTTP/1.1 field syntax forbids; fail
+         * the exchange rather than emit an ambiguous response head. */
+        if (!cfw_http_field_name_valid(name) ||
+            !cfw_http_field_value_valid(value->data, value->size)) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        if (cfw_hp_name_is(name, "content-length")) {
+            /* Re-synthesized below when a body streams; preserved
+             * as metadata for bodyless responses. */
+            strip = has_body ? 1 : 0;
+        } else if (cfw_hp_name_is(name, "transfer-encoding")) {
+            strip = 1;
+        } else {
+            strip = cfw_hp_strip_response_header(name) ||
+                    cfw_hp_h2_is_connection_token(headers, header_count,
+                                                  name);
+        }
+        if (strip) {
+            continue;
+        }
+        if (cfw_hp_buf_append_sv(&conn->resp, name) != CFW_OK ||
+            cfw_buffer_append(&conn->resp, ": ", 2u) != CFW_OK ||
+            cfw_hp_buf_append_sv(&conn->resp, value) != CFW_OK ||
+            cfw_buffer_append(&conn->resp, "\r\n", 2u) != CFW_OK) {
+            return CFW_ERROR_NOMEM;
+        }
+    }
+    if (has_body) {
+        if (http11) {
+            static const char te[] =
+                "transfer-encoding: chunked\r\n";
+            if (cfw_buffer_append(&conn->resp, te,
+                                  sizeof(te) - 1u) != CFW_OK) {
+                return CFW_ERROR_NOMEM;
+            }
+            conn->stream_chunked = 1;
+        } else {
+            static const char cc[] = "connection: close\r\n";
+            if (cfw_buffer_append(&conn->resp, cc,
+                                  sizeof(cc) - 1u) != CFW_OK) {
+                return CFW_ERROR_NOMEM;
+            }
+            conn->stream_close_delimit = 1;
+            conn->req_keep_alive = 0;
+        }
+    }
+    if (cfw_buffer_append(&conn->resp, "\r\n", 2u) != CFW_OK) {
+        return CFW_ERROR_NOMEM;
+    }
+    conn->stream_active = 1;
+    conn->state = CFW_HP_STREAMING;
+    cfw_hp_update_interest(conn->proxy, conn);
+    cfw_hp_service_write(conn);
+    return CFW_OK;
+}
+
+/* h2 counterpart of cfw_hp_on_done: identical completion semantics
+ * (in-flight accounting, ADR 0099 health, orphan release, 502 on
+ * transport failure, terminal framing) minus the ADR 0102 upgrade
+ * detach — h2 has no Upgrade mechanism, so conn->upgrade_proto was
+ * never forwarded and simply frees with the request staging. */
+static void cfw_hp_on_done_h2(void *user,
+                              const cfw_http2_client_result_t *res)
+{
+    cfw_hp_conn_t *conn = user;
+    uint32_t req_error = 0;
+    int req_drain = 0;
+
+    /* Same done-once accounting as the h1 path (ADR 0098). */
+    if (conn->proxy != NULL &&
+        conn->upstream_idx < conn->proxy->upstream_count &&
+        conn->proxy->upstreams[conn->upstream_idx].active > 0) {
+        conn->proxy->upstreams[conn->upstream_idx].active--;
+    }
+    if (conn->proxy != NULL &&
+        conn->upstream_idx < conn->proxy->upstream_count) {
+        struct cfw_hp_upstream *up =
+            &conn->proxy->upstreams[conn->upstream_idx];
+        if (res->status == CFW_OK) {
+            cfw_hp_upstream_note_success(up);
+        } else {
+            cfw_hp_upstream_note_failure(conn->proxy, up);
+        }
+    }
+
+    if (conn->state == CFW_HP_ORPHAN) {
+        cfw_hp_conn_release(conn);
+        return;
+    }
+
+    req_error = conn->req_body_error;
+    req_drain = conn->req_streaming && !conn->req_body_eof;
+    cfw_hp_conn_clear_request(conn);
+    conn->req_body_drain = req_drain;
+
+    if (res->status != CFW_OK) {
+        if (conn->stream_active) {
+            /* Response head already sent: an error status can no
+             * longer be signalled — close the downstream conn. */
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        if (cfw_hp_build_head_only(conn, req_error != 0 ? req_error : 502u,
+                                   &conn->req_version) == CFW_OK) {
+            conn->state = CFW_HP_WRITING;
+            cfw_hp_update_interest(conn->proxy, conn);
+        } else {
+            cfw_hp_conn_close(conn);
+        }
+        return;
+    }
+
+    if (!conn->stream_active) {
+        /* head_sink runs before done on every successful exchange;
+         * reaching here means the callback path was bypassed. */
+        cfw_hp_conn_close(conn);
+        return;
+    }
+    if (conn->stream_chunked) {
+        static const char last[] = "0\r\n\r\n";
+        if (cfw_buffer_append(&conn->resp, last,
+                              sizeof(last) - 1u) != CFW_OK) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+    }
+    conn->stream_done = 1;
+    cfw_hp_update_interest(conn->proxy, conn);
+    cfw_hp_service_write(conn);
+}
+
+/* Discards probe response bodies so they never accumulate toward
+ * max_body_size (same as a sink that always accepts). */
+static cfw_status_t cfw_hp_probe_sink(void *user, const void *data,
+                                      size_t size)
+{
+    (void)user;
+    (void)data;
+    (void)size;
+    return CFW_OK;
+}
+
+/* ------------------------------------------------------------------ */
 /* Streaming request-body relay (ADR 0100)                              */
 /* ------------------------------------------------------------------ */
 
@@ -1055,7 +1313,7 @@ static void cfw_hp_req_body_fail(cfw_hp_conn_t *conn, uint32_t code)
     conn->req_body_done = 1;
     conn->req_body_error = code;
     if (conn->proxy != NULL && conn->proxy->client != NULL) {
-        cfw_http_async_source_resume(conn->proxy->client);
+        cfw_hp_source_resume_all(conn->proxy);
     }
 }
 
@@ -1165,6 +1423,26 @@ static void cfw_hp_probe_done(void *user,
     }
 }
 
+/* h2 counterpart of cfw_hp_probe_done (ADR 0112): same health
+ * accounting, reading the status from the h2 result instead of the
+ * h1 response head. */
+static void cfw_hp_probe_done_h2(void *user,
+                                 const cfw_http2_client_result_t *res)
+{
+    struct cfw_hp_upstream *up = (struct cfw_hp_upstream *)user;
+    cfw_http_proxy_t *proxy = up->owner;
+
+    up->probe_inflight = 0;
+    if (proxy == NULL) {
+        return;
+    }
+    if (res->status == CFW_OK && res->status_code < 500) {
+        cfw_hp_upstream_note_success(up);
+    } else {
+        cfw_hp_upstream_note_failure(proxy, up);
+    }
+}
+
 /* Dispatches due probes through the shared async client. Called once
  * per step before the client pump so accepted probes start promptly;
  * deadlines are paced from dispatch so a hung probe cannot compress
@@ -1198,8 +1476,23 @@ static void cfw_hp_probes_tick(cfw_http_proxy_t *proxy)
         req.target = proxy->health_check_path;
         req.timeout = proxy->health_check_timeout;
         req.user = up;
-        req.done = cfw_hp_probe_done;
-        st = cfw_http_async_perform(proxy->client, &req);
+        if (up->use_h2) {
+            cfw_http2_client_request_t h2req;
+            memset(&h2req, 0, sizeof(h2req));
+            h2req.remote = &up->addr;
+            h2req.host = up->host;
+            h2req.tls_ctx = up->tls_ctx;
+            h2req.method = CFW_HTTP_METHOD_GET;
+            h2req.target = proxy->health_check_path;
+            h2req.timeout = proxy->health_check_timeout;
+            h2req.body_sink = cfw_hp_probe_sink;
+            h2req.user = up;
+            h2req.done = cfw_hp_probe_done_h2;
+            st = cfw_http2_client_perform(proxy->client_h2, &h2req);
+        } else {
+            req.done = cfw_hp_probe_done;
+            st = cfw_http_async_perform(proxy->client, &req);
+        }
         if (st != CFW_OK) {
             continue; /* deadline stays expired: retry next step */
         }
@@ -1278,10 +1571,59 @@ static void cfw_hp_dispatch(cfw_http_proxy_t *proxy, cfw_hp_conn_t *conn)
 {
     conn->upstream_idx = cfw_hp_pick_upstream(proxy);
     {
-    cfw_http_async_request_t req;
     cfw_status_t st;
     struct cfw_hp_upstream *up = &proxy->upstreams[conn->upstream_idx];
     cfw_span_t body_span;
+
+    if (up->use_h2) {
+        /* ADR 0112: same staged request through the multiplexed h2
+         * client. Staged headers are already free of every name the
+         * h2 client forbids; body framing needs no mode — h2 DATA
+         * frames carry no content-length/transfer-encoding. */
+        cfw_http2_client_request_t h2req;
+        memset(&h2req, 0, sizeof(h2req));
+        h2req.remote = &up->addr;
+        h2req.host = up->host;
+        h2req.tls_ctx = up->tls_ctx;
+        h2req.method = conn->method;
+        h2req.target = conn->target;
+        h2req.headers = conn->headers;
+        h2req.header_count = conn->header_count;
+        if (conn->req_streaming) {
+            h2req.body_source = cfw_hp_req_source;
+            h2req.body_source_user = conn;
+        } else if (conn->req_body.size != 0) {
+            st = cfw_buffer_span(&conn->req_body, &body_span);
+            if (st != CFW_OK) {
+                (void)cfw_hp_build_head_only(conn, 500,
+                                             &conn->req_version);
+                conn->state = CFW_HP_WRITING;
+                return;
+            }
+            h2req.body = body_span.data;
+            h2req.body_size = body_span.size;
+        }
+        h2req.user = conn;
+        h2req.done = cfw_hp_on_done_h2;
+        h2req.head_sink = cfw_hp_on_head_h2;
+        h2req.head_sink_user = conn;
+        h2req.body_sink = cfw_hp_on_body;
+        h2req.body_sink_user = conn;
+
+        st = cfw_http2_client_perform(proxy->client_h2, &h2req);
+        if (st != CFW_OK) {
+            (void)cfw_hp_build_head_only(conn, 502, &conn->req_version);
+            conn->state = CFW_HP_WRITING;
+            cfw_hp_conn_clear_request(conn);
+            return;
+        }
+        up->active++;
+        conn->state = CFW_HP_UPSTREAM;
+        return;
+    }
+
+    {
+    cfw_http_async_request_t req;
 
     memset(&req, 0, sizeof(req));
     req.remote = &up->addr;
@@ -1334,6 +1676,7 @@ static void cfw_hp_dispatch(cfw_http_proxy_t *proxy, cfw_hp_conn_t *conn)
     }
     proxy->upstreams[conn->upstream_idx].active++;
     conn->state = CFW_HP_UPSTREAM;
+    }
     }
 }
 
@@ -1409,7 +1752,7 @@ static void cfw_hp_service_request_body(cfw_hp_conn_t *conn)
             }
             conn->req_body_total += event.body.size;
             if (conn->proxy != NULL && conn->proxy->client != NULL) {
-                cfw_http_async_source_resume(conn->proxy->client);
+                cfw_hp_source_resume_all(conn->proxy);
             }
             break;
         case CFW_HTTP1_EV_MESSAGE_DONE:
@@ -1421,7 +1764,7 @@ static void cfw_hp_service_request_body(cfw_hp_conn_t *conn)
             conn->req_body_done = 1;
             conn->req_body_eof = 1;
             if (conn->proxy != NULL && conn->proxy->client != NULL) {
-                cfw_http_async_source_resume(conn->proxy->client);
+                cfw_hp_source_resume_all(conn->proxy);
             }
             return;
         case CFW_HTTP1_EV_ERROR:
@@ -2119,8 +2462,8 @@ static void cfw_hp_conn_orphan(cfw_hp_conn_t *conn)
      * nudge so the orphaned conn's discarding sink can accept it and
      * the request is not stalled until its deadline. */
     if (conn->proxy != NULL && conn->proxy->client != NULL) {
-        cfw_http_async_sink_resume(conn->proxy->client);
-        cfw_http_async_source_resume(conn->proxy->client);
+        cfw_hp_sink_resume_all(conn->proxy);
+        cfw_hp_source_resume_all(conn->proxy);
     }
 }
 
@@ -2495,6 +2838,7 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
         }
         strcpy(dst->host, u->host);
         dst->tls_ctx = u->tls_ctx;
+        dst->use_h2 = u->use_http2 != 0;
         dst->owner = proxy;
     }
 
@@ -2538,6 +2882,30 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
         goto fail;
     }
 
+    /* Shared h2 upstream client (ADR 0112), created only when an
+     * upstream opted in; options derive from client_options where
+     * the semantics match. */
+    for (i = 0; i < proxy->upstream_count; i++) {
+        if (proxy->upstreams[i].use_h2) {
+            cfw_http2_client_options_t h2opts;
+            memset(&h2opts, 0, sizeof(h2opts));
+            h2opts.max_connections = proxy->client_options.max_connections;
+            h2opts.max_pending = proxy->client_options.max_pending;
+            h2opts.max_head_size = proxy->client_options.max_head_size;
+            h2opts.max_body_size = proxy->client_options.max_body_size;
+            h2opts.connect_timeout =
+                proxy->client_options.connect_timeout;
+            h2opts.request_timeout =
+                proxy->client_options.request_timeout;
+            h2opts.idle_timeout = proxy->client_options.idle_timeout;
+            st = cfw_http2_client_create(&proxy->client_h2, &h2opts);
+            break;
+        }
+    }
+    if (st != CFW_OK) {
+        goto fail;
+    }
+
     /* Listener. */
     st = cfw_net_socket(options->ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM,
                         0, &proxy->listener);
@@ -2577,6 +2945,9 @@ cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
     return CFW_OK;
 
 fail:
+    if (proxy->client_h2 != NULL) {
+        cfw_http2_client_destroy(proxy->client_h2);
+    }
     if (proxy->client != NULL) {
         cfw_http_async_client_destroy(proxy->client);
     }
@@ -2613,9 +2984,12 @@ void cfw_http_proxy_destroy(cfw_http_proxy_t *proxy)
     if (proxy == NULL) {
         return;
     }
-    /* Destroy the client first: it abandons in-flight requests
+    /* Destroy the clients first: they abandon in-flight requests
      * without invoking done callbacks, so no conn staging is
      * touched afterwards. */
+    if (proxy->client_h2 != NULL) {
+        cfw_http2_client_destroy(proxy->client_h2);
+    }
     if (proxy->client != NULL) {
         cfw_http_async_client_destroy(proxy->client);
     }
@@ -2701,13 +3075,16 @@ cfw_status_t cfw_http_proxy_step(cfw_http_proxy_t *proxy,
         }
     }
     (void)cfw_http_async_step(proxy->client, &client_dl);
+    if (proxy->client_h2 != NULL) {
+        (void)cfw_http2_client_step(proxy->client_h2, &client_dl);
+    }
 
     /* Streaming relay (ADR 0097): upstream callbacks may have staged
      * response bytes, completed exchanges, or paused on sink
      * backpressure. Retry paused sinks first (capacity may have
      * freed), then drain every streaming conn's staged output. */
-    cfw_http_async_sink_resume(proxy->client);
-    cfw_http_async_source_resume(proxy->client);
+    cfw_hp_sink_resume_all(proxy);
+    cfw_hp_source_resume_all(proxy);
     /* Upstream consumption may have drained a paused request-body
      * queue; resume downstream reads for those conns. */
     for (i = 0; i < proxy->max_connections; i++) {
@@ -2867,7 +3244,7 @@ cfw_status_t cfw_http_proxy_step(cfw_http_proxy_t *proxy,
     }
     /* Downstream body events may have fed or completed a paused
      * upstream request source during this step. */
-    cfw_http_async_source_resume(proxy->client);
+    cfw_hp_source_resume_all(proxy);
     cfw_hp_reap_idle(proxy);
     return CFW_OK;
 }

@@ -12,6 +12,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- HTTP/2 upstreams for `cfw_http_proxy_t` (ADR 0112): per-upstream
+  `use_http2` selects the multiplexed h2 client, with HTTP/1.1 fallback
+  retained for existing upstreams. Proxies can now serve h2-only origins,
+  multiplex requests over shared upstream connections, stream request and
+  response bodies, and probe h2 upstream health; Upgrade tunnels continue
+  to require HTTP/1.1 upstreams.
 - TLS prior-knowledge HTTP/2 without ALPN (ADR 0110): with
   `cfw_server_options_t.http2` enabled, a TLS connection whose
   handshake completes with no ALPN result is no longer committed to

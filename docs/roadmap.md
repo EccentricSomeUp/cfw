@@ -217,10 +217,10 @@ Candidates, each gated on its own ADR and audit pass:
   server wiring (ALPN "h2" for TLS, prior-knowledge preface sniff
   and RFC 7540 §3.2 `Upgrade: h2c` for cleartext — ADR 0109).
   Remaining deferred items each need their own ADR: server push,
-  priority, trailer semantics, and h2 proxy upstreams
-  (the connection-level `cfw_http2_client_conn_t` and the
-  multiplexed event client `cfw_http2_client_t` both landed under
-  ADR 0111 phases A and B).
+  priority, and trailer semantics. HTTP/2 proxy upstreams are met
+  under ADR 0112; the connection-level `cfw_http2_client_conn_t`
+  and multiplexed event client `cfw_http2_client_t` landed under
+  ADR 0111 phases A and B.
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a
@@ -246,11 +246,8 @@ Candidates, each gated on its own ADR and audit pass:
 - Reverse proxy / upstream module — met at L4 (ADR 0088:
   `cfw/proxy.h`, protocol-agnostic TCP splice with round-robin
   upstreams, connect-failover, bounded arena memory, and
-  `connect_timeout`/`idle_timeout`). The roadmap's "built on
-  `cfw_http_client`" phrasing assumed an L7 proxy, but that client
-  is synchronous and cannot run inside the event loop; the
-  prerequisite landed as `cfw/http_async.h` (ADR 0094,
-  `cfw_http_async_client_t`). L7 reverse proxy landed as
+  `connect_timeout`/`idle_timeout`). The prerequisite landed as
+  `cfw/http_async.h` (ADR 0094, `cfw_http_async_client_t`). L7 reverse proxy landed as
   `cfw/http_proxy.h` (ADR 0096, `cfw_http_proxy_t`: round-robin
   upstreams, header rewriting, XFF, bounded buffering). Response
   streaming landed on top (ADR 0097: head/body sink callbacks with
@@ -266,6 +263,9 @@ Candidates, each gated on its own ADR and audit pass:
   Upgrade/WebSocket passthrough landed too (ADR 0102:
   `upgrade_protocol` detach on the async client plus a bidirectional
   splice tunnel in the proxy, cleartext or TLS on either leg).
+  HTTP/2 upstreams landed too (ADR 0112: per-upstream `use_http2`
+  multiplexing through the shared h2 client while retaining h1
+  upgrade support where required).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 

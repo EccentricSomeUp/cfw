@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 #include <cfw/cfw.h>
+#include <cfw/http2_conn.h>
 
 #include "test_harness.h"
 #include "test_httpd.h"
@@ -68,6 +69,7 @@ static int cfw_hp_test_exchange(cfw_http_proxy_t *proxy, cfw_fd_t *client,
     size_t req_off = 0;
     size_t len = 0;
     int spins;
+    int closed = 0;
 
     *resp_len = 0;
     for (spins = 0; spins < 2000; spins++) {
@@ -90,19 +92,24 @@ static int cfw_hp_test_exchange(cfw_http_proxy_t *proxy, cfw_fd_t *client,
             cfw_status_t st = cfw_net_recv(
                 client, resp + len,
                 len < resp_cap ? resp_cap - len : 0, &got);
-            if (st == CFW_ERROR_WOULDBLOCK || got == 0) {
+            if (st == CFW_ERROR_WOULDBLOCK) {
                 break;
             }
             if (st != CFW_OK) {
                 return 1;
+            }
+            if (got == 0) {
+                closed = 1;
+                break;
             }
             len += got;
             if (len >= resp_cap) {
                 return 1;
             }
         }
-        /* Completion: head + content-length satisfied, or EOF after
-         * some bytes (connection-close responses). */
+        /* Completion: head + content-length satisfied, terminal
+         * chunk for chunked responses, or EOF after some bytes
+         * (connection-close responses). */
         {
             const char *end = cfw_test_memmem(resp, len, "\r\n\r\n", 4);
             if (end != NULL) {
@@ -113,10 +120,13 @@ static int cfw_hp_test_exchange(cfw_http_proxy_t *proxy, cfw_fd_t *client,
                     *resp_len = len;
                     return 0;
                 }
-                if (cl == (size_t)-1) {
-                    /* No CL: complete only on EOF — detected when
-                     * recv returned 0 above; approximate by giving
-                     * the proxy a few more spins via head-only. */
+                if (cl == (size_t)-1 &&
+                    ((cfw_test_httpd_request_chunked(resp, head_len) &&
+                      cfw_test_memmem(resp, len, "0\r\n\r\n", 5) !=
+                          NULL) ||
+                     closed)) {
+                    *resp_len = len;
+                    return 0;
                 }
             }
         }
@@ -1213,6 +1223,418 @@ cleanup:
     return rc;
 }
 
+/* ------------------------------------------------------------------ */
+/* Scripted HTTP/2 upstream (ADR 0112)                                  */
+/* ------------------------------------------------------------------ */
+
+/* Minimal threaded h2 origin: accepts cleartext prior-knowledge h2c,
+ * serves scripted responses through cfw_http2_conn_t, and records
+ * request metadata for assertions. */
+typedef struct {
+    cfw_fd_t listener;
+    cfw_thread_t thread;
+    cfw_http2_conn_t h2;
+    int have_conn;
+    uint16_t port;
+    int accepts;
+    int requests; /* HEADERS events seen */
+    int failed;
+    int stopped;
+    atomic_int done;
+    const char *status; /* ":status" digits, e.g. "200" */
+    const char *body;
+    char last_path[256];
+    char last_method[16];
+    uint64_t req_body_bytes;
+} cfw_hp_h2_upstream_t;
+
+static void cfw_hp_h2_capture(cfw_hp_h2_upstream_t *u,
+                              const cfw_hpack_header_t *headers,
+                              size_t count)
+{
+    size_t i;
+    u->requests++;
+    for (i = 0; i < count; i++) {
+        cfw_strview_t name = headers[i].name;
+        if (name.size == 5 && memcmp(name.data, ":path", 5) == 0 &&
+            headers[i].value.size < sizeof(u->last_path)) {
+            memcpy(u->last_path, headers[i].value.data,
+                   headers[i].value.size);
+            u->last_path[headers[i].value.size] = '\0';
+        } else if (name.size == 7 &&
+                   memcmp(name.data, ":method", 7) == 0 &&
+                   headers[i].value.size < sizeof(u->last_method)) {
+            memcpy(u->last_method, headers[i].value.data,
+                   headers[i].value.size);
+            u->last_method[headers[i].value.size] = '\0';
+        }
+    }
+}
+
+static void cfw_hp_h2_respond(cfw_hp_h2_upstream_t *u, uint32_t sid)
+{
+    static const char ct_name[] = "content-type";
+    static const char ct_value[] = "text/plain";
+    static const char xh_name[] = "x-h2-upstream";
+    static const char xh_value[] = "yes";
+    cfw_hpack_header_t hdrs[2];
+    cfw_strview_t status;
+    size_t body_len;
+    size_t accepted = 0;
+    cfw_status_t st;
+
+    hdrs[0].name.data = ct_name;
+    hdrs[0].name.size = sizeof(ct_name) - 1u;
+    hdrs[0].value.data = ct_value;
+    hdrs[0].value.size = sizeof(ct_value) - 1u;
+    hdrs[1].name.data = xh_name;
+    hdrs[1].name.size = sizeof(xh_name) - 1u;
+    hdrs[1].value.data = xh_value;
+    hdrs[1].value.size = sizeof(xh_value) - 1u;
+    status.data = u->status;
+    status.size = strlen(u->status);
+    body_len = strlen(u->body);
+
+    st = cfw_http2_conn_send_response_headers(
+        &u->h2, sid, status, hdrs, 2, body_len == 0);
+    if (st != CFW_OK) {
+        u->failed = 1;
+        return;
+    }
+    if (body_len != 0) {
+        st = cfw_http2_conn_send_data(&u->h2, sid, u->body, body_len,
+                                      1, &accepted);
+        if (st != CFW_OK || accepted != body_len) {
+            u->failed = 1;
+        }
+    }
+}
+
+static int cfw_hp_h2_upstream_run(void *arg)
+{
+    cfw_hp_h2_upstream_t *u = (cfw_hp_h2_upstream_t *)arg;
+
+    for (;;) {
+        if (atomic_load_explicit(&u->done, memory_order_acquire) !=
+            0) {
+            return 0;
+        }
+        if (!u->have_conn) {
+            cfw_fd_t conn;
+            cfw_addr_t peer;
+            cfw_status_t st;
+            cfw_fd_init(&conn);
+            st = cfw_net_accept(&u->listener, &peer, &conn);
+            if (st == CFW_OK) {
+                cfw_http2_conn_options_t opts;
+                u->accepts++;
+                memset(&opts, 0, sizeof(opts));
+                opts.max_out_size = 1u << 20;
+                st = cfw_http2_conn_init(&u->h2, &conn, &opts);
+                if (st != CFW_OK) {
+                    u->failed = 1;
+                } else {
+                    u->have_conn = 1;
+                }
+            } else if (st != CFW_ERROR_WOULDBLOCK) {
+                u->failed = 1;
+            }
+        }
+        if (u->have_conn) {
+            int spins;
+            for (spins = 0; spins < 64; spins++) {
+                cfw_http2_event_t ev;
+                cfw_status_t st;
+                memset(&ev, 0, sizeof(ev));
+                st = cfw_http2_conn_next_event(&u->h2, &ev);
+                if (st == CFW_ERROR_WOULDBLOCK) {
+                    break;
+                }
+                if (st != CFW_OK) {
+                    u->failed = 1;
+                    break;
+                }
+                switch (ev.kind) {
+                case CFW_H2_EV_HEADERS:
+                    cfw_hp_h2_capture(u, ev.headers, ev.header_count);
+                    break;
+                case CFW_H2_EV_DATA:
+                    u->req_body_bytes += ev.data_size;
+                    break;
+                case CFW_H2_EV_STREAM_END:
+                    cfw_hp_h2_respond(u, ev.stream_id);
+                    break;
+                case CFW_H2_EV_STREAM_RESET:
+                case CFW_H2_EV_GOAWAY:
+                case CFW_H2_EV_SEND_WINDOW:
+                    break;
+                case CFW_H2_EV_ERROR:
+                default:
+                    u->failed = 1;
+                    break;
+                }
+                if (u->failed) {
+                    break;
+                }
+            }
+            (void)cfw_http2_conn_flush(&u->h2);
+            if (cfw_http2_conn_is_closed(&u->h2)) {
+                cfw_http2_conn_free(&u->h2);
+                u->have_conn = 0;
+            }
+        }
+        cfw_test_sleep_us(500);
+    }
+}
+
+static int cfw_hp_h2_upstream_start(cfw_hp_h2_upstream_t *u)
+{
+    cfw_addr_t addr;
+    cfw_addr_t local;
+    cfw_status_t st;
+
+    cfw_fd_init(&u->listener);
+    atomic_init(&u->done, 0);
+    u->have_conn = 0;
+    u->accepts = 0;
+    u->requests = 0;
+    u->failed = 0;
+    u->stopped = 0;
+    u->req_body_bytes = 0;
+    u->last_path[0] = '\0';
+    u->last_method[0] = '\0';
+
+    st = cfw_addr_resolve(&addr, "127.0.0.1", 0, CFW_ADDR_FAMILY_IPV4);
+    if (st != CFW_OK) {
+        return -1;
+    }
+    st = cfw_net_socket(AF_INET, SOCK_STREAM, 0, &u->listener);
+    if (st != CFW_OK ||
+        cfw_net_bind(&u->listener, &addr) != CFW_OK ||
+        cfw_net_listen(&u->listener, 8) != CFW_OK ||
+        cfw_net_local_addr(&u->listener, &local) != CFW_OK ||
+        cfw_addr_port(&local, &u->port) != CFW_OK) {
+        cfw_fd_close(&u->listener);
+        return -1;
+    }
+    if (cfw_thread_create(&u->thread, cfw_hp_h2_upstream_run, u) !=
+        CFW_OK) {
+        cfw_fd_close(&u->listener);
+        return -1;
+    }
+    return 0;
+}
+
+static void cfw_hp_h2_upstream_stop(cfw_hp_h2_upstream_t *u)
+{
+    int code = 0;
+    if (u->stopped) {
+        return;
+    }
+    atomic_store_explicit(&u->done, 1, memory_order_release);
+    (void)cfw_thread_join(&u->thread, &code);
+    if (u->have_conn) {
+        cfw_http2_conn_free(&u->h2);
+        u->have_conn = 0;
+    }
+    cfw_fd_close(&u->listener);
+    u->stopped = 1;
+}
+
+/* Creates a proxy whose single upstream is the h2 fixture. */
+static cfw_status_t cfw_hp_h2_proxy_create(cfw_http_proxy_t **out,
+                                           cfw_hp_h2_upstream_t *u)
+{
+    cfw_http_proxy_options_t opts;
+    cfw_http_proxy_upstream_t table[1];
+
+    memset(&opts, 0, sizeof(opts));
+    memset(table, 0, sizeof(table));
+    table[0].host = "127.0.0.1";
+    table[0].port = u->port;
+    table[0].tls_ctx = NULL;
+    table[0].use_http2 = 1;
+    opts.upstreams = table;
+    opts.upstream_count = 1;
+    return cfw_http_proxy_create(out, &opts);
+}
+
+/* GET through an h2 upstream: response head is re-serialized as
+ * HTTP/1.1 chunked, upstream sees :method/:path, and the connection
+ * is reused for a second request (multiplexing). */
+static int cfw_test_http_proxy_h2_upstream(void)
+{
+    cfw_hp_h2_upstream_t up;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t client;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    static const char *req1 =
+        "GET /h2path?q=1 HTTP/1.1\r\n"
+        "host: upstream.example\r\n"
+        "x-custom: fwd\r\n"
+        "\r\n";
+    static const char *req2 =
+        "GET /second HTTP/1.1\r\n"
+        "host: upstream.example\r\n"
+        "\r\n";
+
+    memset(&up, 0, sizeof(up));
+    up.status = "200";
+    up.body = "h2-body";
+    CFW_HP_ASSERT(cfw_hp_h2_upstream_start(&up) == 0);
+    CFW_HP_ASSERT(cfw_hp_h2_proxy_create(&proxy, &up) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &client) == CFW_OK);
+
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req1, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "200"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "x-h2-upstream: yes"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len,
+                                  "transfer-encoding: chunked"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "h2-body"));
+    /* Hop-by-hop/managed headers must not leak downstream. */
+    CFW_HP_ASSERT(!cfw_hp_test_has(resp, resp_len, "content-type:") ||
+                  cfw_hp_test_has(resp, resp_len,
+                                  "content-type: text/plain"));
+
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req2, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    /* Join before reading fixture state so the assertions do not race
+     * the upstream thread. */
+    cfw_hp_h2_upstream_stop(&up);
+    /* Both requests multiplexed over one upstream h2 connection. */
+    CFW_HP_ASSERT_EQ(up.requests, 2);
+    CFW_HP_ASSERT_EQ(up.accepts, 1);
+    CFW_HP_ASSERT(!up.failed);
+    CFW_HP_ASSERT(strcmp(up.last_path, "/second") == 0);
+    CFW_HP_ASSERT(strcmp(up.last_method, "GET") == 0);
+    rc = 0;
+cleanup:
+    cfw_fd_close(&client);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_h2_upstream_stop(&up);
+    return rc;
+}
+
+/* POST body through an h2 upstream: the pull-style request source
+ * feeds DATA frames; upstream counts the decoded bytes. */
+static int cfw_test_http_proxy_h2_post(void)
+{
+    cfw_hp_h2_upstream_t up;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_fd_t client;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    static const char body[] = "proxy-h2-upload-payload";
+    char req[512];
+    int n;
+
+    memset(&up, 0, sizeof(up));
+    up.status = "201";
+    up.body = "created";
+    CFW_HP_ASSERT(cfw_hp_h2_upstream_start(&up) == 0);
+    CFW_HP_ASSERT(cfw_hp_h2_proxy_create(&proxy, &up) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &client) == CFW_OK);
+
+    n = snprintf(req, sizeof(req),
+                 "POST /submit HTTP/1.1\r\n"
+                 "host: upstream.example\r\n"
+                 "content-length: %zu\r\n"
+                 "\r\n%s",
+                 sizeof(body) - 1u, body);
+    CFW_HP_ASSERT(n > 0 && (size_t)n < sizeof(req));
+
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    cfw_hp_h2_upstream_stop(&up);
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "201"));
+    CFW_HP_ASSERT(cfw_hp_test_has(resp, resp_len, "created"));
+    CFW_HP_ASSERT_EQ(up.requests, 1);
+    CFW_HP_ASSERT_EQ(up.req_body_bytes, sizeof(body) - 1u);
+    CFW_HP_ASSERT(strcmp(up.last_method, "POST") == 0);
+    CFW_HP_ASSERT(!up.failed);
+    rc = 0;
+cleanup:
+    cfw_fd_close(&client);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_h2_upstream_stop(&up);
+    return rc;
+}
+
+/* Mixed table: round-robin alternates h1 and h2 upstreams; each
+ * protocol path carries its share of requests. */
+static int cfw_test_http_proxy_mixed_protocols(void)
+{
+    cfw_hp_upstream_t h1up;
+    cfw_hp_h2_upstream_t h2up;
+    cfw_http_proxy_t *proxy = NULL;
+    cfw_http_proxy_options_t opts;
+    cfw_http_proxy_upstream_t table[2];
+    cfw_fd_t client;
+    int rc = 1;
+    char resp[8192];
+    size_t resp_len = 0;
+    static const char *req =
+        "GET /mix HTTP/1.1\r\n"
+        "host: upstream.example\r\n"
+        "\r\n";
+
+    memset(&h1up, 0, sizeof(h1up));
+    h1up.httpd.keep_alive = 0;
+    h1up.httpd.responses[0] =
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nh1";
+    h1up.httpd.response_count = 1;
+    memset(&h2up, 0, sizeof(h2up));
+    h2up.status = "200";
+    h2up.body = "h2";
+    CFW_HP_ASSERT(cfw_hp_upstream_start(&h1up, 0) == 0);
+    CFW_HP_ASSERT(cfw_hp_h2_upstream_start(&h2up) == 0);
+
+    memset(&opts, 0, sizeof(opts));
+    memset(table, 0, sizeof(table));
+    table[0].host = "127.0.0.1";
+    table[0].port = h1up.httpd.port;
+    table[0].use_http2 = 0;
+    table[1].host = "127.0.0.1";
+    table[1].port = h2up.port;
+    table[1].use_http2 = 1;
+    opts.upstreams = table;
+    opts.upstream_count = 2;
+    CFW_HP_ASSERT(cfw_http_proxy_create(&proxy, &opts) == CFW_OK);
+    CFW_HP_ASSERT(cfw_hp_test_connect(cfw_http_proxy_port(proxy),
+                                      &client) == CFW_OK);
+
+    /* Request 1 -> h1 upstream (round-robin cursor start). */
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    /* Request 2 -> h2 upstream on the same downstream conn. */
+    CFW_HP_ASSERT(cfw_hp_test_exchange(proxy, &client, req, resp,
+                                       sizeof(resp), &resp_len) == 0);
+    cfw_hp_h2_upstream_stop(&h2up);
+
+    CFW_HP_ASSERT_EQ(h1up.httpd.request_count, 1);
+    CFW_HP_ASSERT_EQ(h2up.requests, 1);
+    CFW_HP_ASSERT(!h2up.failed);
+    rc = 0;
+cleanup:
+    cfw_fd_close(&client);
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    cfw_hp_h2_upstream_stop(&h2up);
+    cfw_hp_upstream_stop(&h1up);
+    return rc;
+}
+
 #if CFW_HAVE_TLS
 static int cfw_test_http_proxy_tls_downstream(void);
 #endif
@@ -1238,6 +1660,10 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
      cfw_test_http_proxy_health_probe},
     {"http_proxy_upgrade_tunnel",
      cfw_test_http_proxy_upgrade_tunnel},
+    {"http_proxy_h2_upstream", cfw_test_http_proxy_h2_upstream},
+    {"http_proxy_h2_post", cfw_test_http_proxy_h2_post},
+    {"http_proxy_mixed_protocols",
+     cfw_test_http_proxy_mixed_protocols},
 #if CFW_HAVE_TLS
     {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
 #endif

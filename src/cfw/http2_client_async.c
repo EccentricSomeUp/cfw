@@ -5,6 +5,7 @@
 #include "private/platform_detect.h"
 
 #include <cfw/buffer.h>
+#include <cfw/checked_arithmetic.h>
 #include <cfw/fd.h>
 #include <cfw/net.h>
 #include <cfw/pollset.h>
@@ -787,15 +788,49 @@ static cfw_status_t cfw_h2cl_stream_store_headers(
 {
     size_t i;
     size_t head_bytes = 0;
+    size_t copy_bytes = 0;
+    size_t needed;
+    cfw_status_t st;
 
     for (i = 0; i < header_count; i++) {
+        size_t field_bytes;
         if (headers[i].name.size != 0 && headers[i].name.data[0] == ':') {
             continue;
         }
-        head_bytes += headers[i].name.size + headers[i].value.size + 2;
+        st = cfw_checked_add_size(headers[i].name.size,
+                                  headers[i].value.size, &field_bytes);
+        if (st != CFW_OK) {
+            return st;
+        }
+        st = cfw_checked_add_size(field_bytes, 2u, &field_bytes);
+        if (st != CFW_OK) {
+            return st;
+        }
+        st = cfw_checked_add_size(head_bytes, field_bytes, &head_bytes);
+        if (st != CFW_OK) {
+            return st;
+        }
+        st = cfw_checked_add_size(copy_bytes, headers[i].name.size,
+                                  &copy_bytes);
+        if (st != CFW_OK) {
+            return st;
+        }
+        st = cfw_checked_add_size(copy_bytes, headers[i].value.size,
+                                  &copy_bytes);
+        if (st != CFW_OK) {
+            return st;
+        }
     }
     if (head_bytes > client->max_head_size) {
         return CFW_ERROR_OVERFLOW;
+    }
+    st = cfw_checked_add_size(s->hdr_mem.size, copy_bytes, &needed);
+    if (st != CFW_OK) {
+        return st;
+    }
+    st = cfw_buffer_reserve(&s->hdr_mem, needed);
+    if (st != CFW_OK) {
+        return st;
     }
     for (i = 0; i < header_count; i++) {
         cfw_hpack_header_t *dst;

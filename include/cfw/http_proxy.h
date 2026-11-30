@@ -5,6 +5,7 @@
 
 #include <cfw/http1.h>
 #include <cfw/http1_conn.h>
+#include <cfw/http2_client.h>
 #include <cfw/http_async.h>
 #include <cfw/net.h>
 #include <cfw/pollset.h>
@@ -30,8 +31,9 @@ extern "C" {
  * queue once the downstream head is parsed, response bodies stream
  * through the async client's sink (ADR 0097/0100); hop-by-hop
  * headers are stripped both ways and X-Forwarded-For is injected.
- * WebSocket/Upgrade passthrough and h2 on either leg are out of
- * scope.
+ * Upstreams may speak HTTP/1.1 or HTTP/2 (ADR 0112,
+ * cfw_http_proxy_upstream_t.use_http2); the downstream leg remains
+ * HTTP/1.1 and Upgrade tunnels require an h1 upstream.
  *
  * Lifecycle mirrors cfw_proxy:
  *
@@ -62,6 +64,12 @@ typedef struct {
     /* Optional client-role cfw_tls_ctx_t enabling TLS to this
      * upstream; NULL selects cleartext. Must outlive the proxy. */
     cfw_tls_ctx_t *tls_ctx;
+    /* Nonzero selects HTTP/2 for this upstream (ADR 0112): requests
+     * are multiplexed through a shared cfw_http2_client_t — cleartext
+     * sends the prior-knowledge h2c preface; TLS sends the preface
+     * after the handshake (works with ALPN "h2" or no ALPN, not with
+     * ALPN-mandatory servers). Zero keeps HTTP/1.1. */
+    int use_http2;
 } cfw_http_proxy_upstream_t;
 
 typedef struct cfw_http_proxy_options {
@@ -85,7 +93,11 @@ typedef struct cfw_http_proxy_options {
     cfw_tls_ctx_t *tls_ctx;
     /* Options for the shared upstream async client (timeouts,
      * pooling, upstream connection budget). memset to zero first;
-     * zero-valued fields select the async client defaults. */
+     * zero-valued fields select the async client defaults. When any
+     * upstream sets use_http2, matching fields seed the shared
+     * cfw_http2_client_t options (max_pending, max_head_size,
+     * max_body_size, connect_timeout, request_timeout, idle_timeout,
+     * max_connections); h2-specific knobs keep client defaults. */
     cfw_http_async_options_t client_options;
     /* Maximum decoded downstream request-body bytes per connection;
      * larger uploads fail 413. Streaming relay keeps only a bounded
