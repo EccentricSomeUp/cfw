@@ -219,7 +219,10 @@ Candidates, each gated on its own ADR and audit pass:
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a
-  separate optional dependency decision.
+  separate optional dependency decision — met for the precompressed
+  path (ADR 0085: `cfw_static_options_t.precompressed`, br/gzip
+  negotiation with q=0 and wildcard handling, Content-Encoding + Vary);
+  dynamic compression remains open
 - HTTP/1.1 polish: HEAD/ETag consistency audit, resumable/ranged
   uploads, and connection-coalescing groundwork shared with HTTP/2.
 - Graceful reload: a documented drain + socket-handoff pattern (the

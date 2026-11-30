@@ -236,6 +236,7 @@ cfw_status_t cfw_static_mount_init(cfw_static_mount_t *mount,
     mount->slot_count = options->max_concurrent;
     mount->slot_stride = stride;
     mount->buffer_size = options->buffer_size;
+    mount->precompressed = options->precompressed != 0;
 
     for (i = 0; i < mount->slot_count; i++) {
         unsigned char *slot = mount->slots + i * stride;
@@ -745,6 +746,165 @@ static void cfw_static_plan(cfw_request_t *req, int64_t mtime,
     }
 }
 
+/* Accept-Encoding negotiation for precompressed variants (ADR 0085).
+ * The parse reduces each list element to accept/reject: token match
+ * (case-insensitive) plus an optional ";q=" parameter whose value is
+ * rejected only when it is numerically zero (q=0, q=0.0, ...). Bits
+ * record explicit accept and explicit reject so a "br;q=0" exclusion
+ * beats a later "*;q=1" wildcard, per RFC 9110 precedence. */
+#define CFW_STATIC_AE_BR 0x01u
+#define CFW_STATIC_AE_GZIP 0x02u
+#define CFW_STATIC_AE_STAR 0x04u
+#define CFW_STATIC_AE_REJ_BR 0x08u
+#define CFW_STATIC_AE_REJ_GZIP 0x10u
+#define CFW_STATIC_AE_REJ_STAR 0x20u
+
+static int cfw_static_ae_token_ieq(const unsigned char *tok,
+                                   size_t len, const char *word)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        if (!cfw_static_ieq((char)tok[i], word[i])) {
+            return 0;
+        }
+    }
+    return word[len] == '\0';
+}
+
+/* Scans one element's parameter section for a q parameter whose
+ * value is numerically zero. `p` points at the first ';' or ','
+ * after the token (or at end). Returns 1 when the element must be
+ * treated as rejected. */
+static int cfw_static_ae_qzero(const unsigned char *p,
+                               const unsigned char *end)
+{
+    while (p < end && *p == ';') {
+        const unsigned char *seg;
+        const unsigned char *seg_end;
+        const unsigned char *v;
+        const unsigned char *vend;
+        int saw_digit = 0;
+        int nonzero = 0;
+
+        p++; /* consume ';' */
+        seg = p;
+        while (p < end && *p != ';' && *p != ',') {
+            p++;
+        }
+        seg_end = p;
+        while (seg < seg_end && (*seg == ' ' || *seg == '\t')) {
+            seg++;
+        }
+        while (seg_end > seg &&
+               (seg_end[-1] == ' ' || seg_end[-1] == '\t')) {
+            seg_end--;
+        }
+        if ((size_t)(seg_end - seg) < 2 ||
+            !((seg[0] == 'q' || seg[0] == 'Q') && seg[1] == '=')) {
+            continue;
+        }
+        v = seg + 2;
+        while (v < seg_end && (*v == ' ' || *v == '\t')) {
+            v++;
+        }
+        vend = seg_end;
+        while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) {
+            vend--;
+        }
+        while (v < vend &&
+               ((*v >= '0' && *v <= '9') || *v == '.')) {
+            if (*v >= '1' && *v <= '9') {
+                nonzero = 1;
+            }
+            if (*v >= '0' && *v <= '9') {
+                saw_digit = 1;
+            }
+            v++;
+        }
+        /* Only a well-formed all-zero numeric value rejects; a
+         * malformed or nonzero q is treated as acceptable. */
+        if (saw_digit && !nonzero && v == vend) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static unsigned cfw_static_accept_encoding(const cfw_request_t *req)
+{
+    static const cfw_strview_t ae_name =
+        {(const char *)"Accept-Encoding", 15};
+    cfw_strview_t value;
+    const unsigned char *p;
+    const unsigned char *end;
+    unsigned bits = 0;
+
+    if (cfw_request_header(req, &ae_name, &value) != CFW_OK) {
+        return 0; /* No header: identity only. */
+    }
+    p = (const unsigned char *)value.data;
+    end = p + value.size;
+    while (p < end) {
+        const unsigned char *tok;
+        const unsigned char *tok_end;
+        int qzero;
+
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) {
+            p++;
+        }
+        if (p >= end) {
+            break;
+        }
+        tok = p;
+        while (p < end && *p != ',' && *p != ';') {
+            p++;
+        }
+        tok_end = p;
+        while (tok_end > tok &&
+               (tok_end[-1] == ' ' || tok_end[-1] == '\t')) {
+            tok_end--;
+        }
+        /* Skip the parameter section to the next element. */
+        qzero = cfw_static_ae_qzero(p, end);
+        while (p < end && *p != ',') {
+            p++;
+        }
+        if (p < end) {
+            p++; /* consume ',' */
+        }
+
+        if (cfw_static_ae_token_ieq(tok, (size_t)(tok_end - tok),
+                                    "br")) {
+            bits |= qzero ? CFW_STATIC_AE_REJ_BR : CFW_STATIC_AE_BR;
+        } else if (cfw_static_ae_token_ieq(tok,
+                                           (size_t)(tok_end - tok),
+                                           "gzip")) {
+            bits |= qzero ? CFW_STATIC_AE_REJ_GZIP
+                          : CFW_STATIC_AE_GZIP;
+        } else if (cfw_static_ae_token_ieq(tok,
+                                           (size_t)(tok_end - tok),
+                                           "*")) {
+            bits |= qzero ? CFW_STATIC_AE_REJ_STAR
+                          : CFW_STATIC_AE_STAR;
+        }
+    }
+    return bits;
+}
+
+static int cfw_static_enc_accepted(unsigned bits, unsigned have,
+                                   unsigned rej)
+{
+    if (bits & rej) {
+        return 0;
+    }
+    if (bits & have) {
+        return 1;
+    }
+    return (bits & CFW_STATIC_AE_STAR) != 0 &&
+           (bits & CFW_STATIC_AE_REJ_STAR) == 0;
+}
+
 cfw_status_t cfw_static_serve(cfw_request_t *req, cfw_response_t *res,
                               cfw_dispatch_next_t next,
                               cfw_dispatch_frame_t *frame, void *user)
@@ -862,9 +1022,56 @@ cfw_status_t cfw_static_serve(cfw_request_t *req, cfw_response_t *res,
         cfw_http_status_t http_status;
         cfw_strview_t etag;
         int serve_body;
+        const char *content_encoding = NULL;
+        unsigned ae_bits = 0;
 
         cfw_file_init(&file);
-        status = cfw_file_open_confined(&file, mount->root, rel);
+        /* Precompressed variant selection (ADR 0085): walk the
+         * server-preference list and serve the first .br/.gz sibling
+         * that opens; fall back to the identity file. */
+        if (mount->precompressed) {
+            /* suffix is the file extension; encoding is the
+             * Content-Encoding value ("gzip" files use ".gz"). */
+            static const struct {
+                const char *suffix;
+                size_t suffix_len;
+                const char *encoding;
+                unsigned have;
+                unsigned rej;
+            } encs[2] = {
+                {"br", 2, "br", CFW_STATIC_AE_BR, CFW_STATIC_AE_REJ_BR},
+                {"gz", 2, "gzip", CFW_STATIC_AE_GZIP,
+                 CFW_STATIC_AE_REJ_GZIP},
+            };
+            size_t ei;
+            size_t rl = strlen(rel);
+
+            ae_bits = cfw_static_accept_encoding(req);
+            for (ei = 0; ei < 2 && content_encoding == NULL; ei++) {
+                char vrel[CFW_STATIC_PATH_CAP];
+                if (!cfw_static_enc_accepted(ae_bits, encs[ei].have,
+                                             encs[ei].rej) ||
+                    rl + 1u + encs[ei].suffix_len >=
+                        sizeof(vrel)) {
+                    continue;
+                }
+                memcpy(vrel, rel, rl);
+                vrel[rl] = '.';
+                memcpy(vrel + rl + 1u, encs[ei].suffix,
+                       encs[ei].suffix_len);
+                vrel[rl + 1u + encs[ei].suffix_len] = '\0';
+                cfw_file_init(&file);
+                if (cfw_file_open_confined(&file, mount->root,
+                                           vrel) == CFW_OK) {
+                    content_encoding = encs[ei].encoding;
+                }
+            }
+        }
+        if (content_encoding == NULL) {
+            status = cfw_file_open_confined(&file, mount->root, rel);
+        } else {
+            status = CFW_OK;
+        }
         if (status != CFW_OK) {
             /* Missing file, or a directory without index.html. */
             cfw_static_respond(res, is_dir ? CFW_HTTP_STATUS_FORBIDDEN
@@ -941,6 +1148,22 @@ cfw_status_t cfw_static_serve(cfw_request_t *req, cfw_response_t *res,
             }
             if (cfw_static_header(res, "Accept-Ranges", "bytes", 5) !=
                 CFW_OK) {
+                goto header_error;
+            }
+            /* Representation metadata for precompressed variants
+             * (ADR 0085): Content-Encoding describes the selected
+             * variant; Vary goes on every validator-carrying response
+             * — compressed or identity — so caches key on
+             * Accept-Encoding. */
+            if (content_encoding != NULL &&
+                cfw_static_header(res, "Content-Encoding",
+                                  content_encoding,
+                                  strlen(content_encoding)) != CFW_OK) {
+                goto header_error;
+            }
+            if (mount->precompressed &&
+                cfw_static_header(res, "Vary", "Accept-Encoding", 15) !=
+                    CFW_OK) {
                 goto header_error;
             }
         }

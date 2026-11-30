@@ -70,6 +70,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   Content-Type-free requests pass). Policy strings are copied into
   dispatch storage at registration; violations flow through the
   dispatch error handler like any other response.
+- `cfw_static_options_t.precompressed` (ADR 0085): opt-in serving of
+  `.br`/`.gz` sibling files negotiated via `Accept-Encoding` — server
+  preference order (br, then gzip), q=0 exclusions and `*` wildcard
+  honored, `Content-Encoding` + `Vary: Accept-Encoding` emitted on
+  validator-carrying responses, identity fallback when no variant
+  exists. ETag/Last-Modified/Range operate on the variant file per
+  RFC 9110 representation semantics.
 - ADR 0083 / Phase 11 supply-chain verification: `scripts/cfw-sbom.sh`
   generates a deterministic CycloneDX 1.5 SBOM attached to every GitHub
   release; `SECURITY.md` publishes the private vulnerability-reporting

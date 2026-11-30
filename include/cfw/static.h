@@ -54,6 +54,11 @@ typedef struct cfw_static_options {
     size_t buffer_size;
     /* Arena for slot storage; must outlive the mount. */
     cfw_arena_t *arena;
+    /* Nonzero enables precompressed variant serving (ADR 0085): for
+     * GET/HEAD requests the mount negotiates Accept-Encoding and
+     * serves <path>.br or <path>.gz when present, emitting
+     * Content-Encoding and Vary: Accept-Encoding. 0 = identity only. */
+    int precompressed;
 } cfw_static_options_t;
 
 typedef struct cfw_static_mount {
@@ -65,6 +70,8 @@ typedef struct cfw_static_mount {
     size_t slot_stride;
     size_t buffer_size;
     int ready;
+    /* Mirrors options.precompressed (ADR 0085). */
+    int precompressed;
 } cfw_static_mount_t;
 
 CFW_API cfw_status_t cfw_static_mount_init(

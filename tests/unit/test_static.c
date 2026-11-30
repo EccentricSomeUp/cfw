@@ -1152,6 +1152,151 @@ static int test_static_etag_conditionals(void)
     return 0;
 }
 
+/* ADR 0085: precompressed variant serving. Builds its own document
+ * root so the identity/variant fixture set is self-contained. */
+static int test_static_precompressed(void)
+{
+    cfw_static_mount_t mount;
+    cfw_arena_t *arena;
+    cfw_static_options_t opts;
+    cfw_http_header_t hdrs[12];
+    cfw_http_header_t req_hdrs[2];
+    cfw_response_t res;
+    cfw_http_status_t status;
+    int nexted;
+    char body[256];
+    size_t len = 0;
+    const char *ce;
+    const char *vary;
+    const char *ct;
+    char path[512];
+
+    CFW_TEST_ASSERT_TRUE(cfw_test_mkdir(CFW_TEST_STATIC_ROOT) == 0 ||
+                         errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/hello.txt", CFW_TEST_STATIC_ROOT);
+    CFW_TEST_ASSERT_EQ(cfw_test_write_file(path,
+                                           "hello static world"),
+                       0);
+    snprintf(path, sizeof(path), "%s/hello.txt.br", CFW_TEST_STATIC_ROOT);
+    CFW_TEST_ASSERT_EQ(cfw_test_write_file(path, "BRVARIANT"), 0);
+    snprintf(path, sizeof(path), "%s/app.js", CFW_TEST_STATIC_ROOT);
+    CFW_TEST_ASSERT_EQ(cfw_test_write_file(path, "js-body"), 0);
+    snprintf(path, sizeof(path), "%s/app.js.gz", CFW_TEST_STATIC_ROOT);
+    CFW_TEST_ASSERT_EQ(cfw_test_write_file(path, "GZVARIANT"), 0);
+
+    arena = cfw_arena_create(4096);
+    CFW_TEST_ASSERT(arena != NULL);
+    memset(&opts, 0, sizeof(opts));
+    opts.root = CFW_TEST_STATIC_ROOT;
+    opts.url_prefix = "/static";
+    opts.max_concurrent = 4;
+    opts.buffer_size = 16;
+    opts.arena = arena;
+    opts.precompressed = 1;
+    CFW_TEST_ASSERT_EQ(cfw_static_mount_init(&mount, &opts), CFW_OK);
+
+    /* br preferred: hello.txt.br exists and is served with
+     * Content-Encoding: br, original Content-Type, and Vary. */
+    cfw_test_req_header(&req_hdrs[0], "Accept-Encoding", "gzip, br");
+    CFW_TEST_ASSERT_EQ(cfw_test_serve_ex(
+                           &mount, CFW_HTTP_METHOD_GET,
+                           "/static/hello.txt", req_hdrs, 1, &res,
+                           hdrs, 12, &status, &nexted),
+                       0);
+    CFW_TEST_ASSERT_EQ(status, CFW_HTTP_STATUS_OK);
+    ce = cfw_test_header(&res, "Content-Encoding");
+    CFW_TEST_ASSERT_TRUE(ce != NULL && strcmp(ce, "br") == 0);
+    vary = cfw_test_header(&res, "Vary");
+    CFW_TEST_ASSERT_TRUE(vary != NULL &&
+                         strstr(vary, "Accept-Encoding") != NULL);
+    ct = cfw_test_header(&res, "Content-Type");
+    CFW_TEST_ASSERT_TRUE(ct != NULL && strstr(ct, "text/plain") != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_test_pull_body(&res, body, sizeof(body),
+                                          &len),
+                       0);
+    CFW_TEST_ASSERT_EQ(len, strlen("BRVARIANT"));
+    CFW_TEST_ASSERT_EQ(memcmp(body, "BRVARIANT", len), 0);
+
+    /* app.js has only a .gz sibling: br is acceptable but absent, so
+     * gzip is served (server preference walks past missing files). */
+    CFW_TEST_ASSERT_EQ(cfw_test_serve_ex(
+                           &mount, CFW_HTTP_METHOD_GET, "/static/app.js",
+                           req_hdrs, 1, &res, hdrs, 12, &status,
+                           &nexted),
+                       0);
+    CFW_TEST_ASSERT_EQ(status, CFW_HTTP_STATUS_OK);
+    ce = cfw_test_header(&res, "Content-Encoding");
+    CFW_TEST_ASSERT_TRUE(ce != NULL && strcmp(ce, "gzip") == 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_pull_body(&res, body, sizeof(body),
+                                          &len),
+                       0);
+    CFW_TEST_ASSERT_EQ(memcmp(body, "GZVARIANT", len), 0);
+
+    /* q=0 exclusions: both encodings rejected -> identity, still
+     * carrying Vary. */
+    cfw_test_req_header(&req_hdrs[0], "Accept-Encoding",
+                        "br;q=0, gzip;q=0");
+    CFW_TEST_ASSERT_EQ(cfw_test_serve_ex(
+                           &mount, CFW_HTTP_METHOD_GET,
+                           "/static/hello.txt", req_hdrs, 1, &res,
+                           hdrs, 12, &status, &nexted),
+                       0);
+    CFW_TEST_ASSERT_EQ(status, CFW_HTTP_STATUS_OK);
+    CFW_TEST_ASSERT_TRUE(cfw_test_header(&res, "Content-Encoding") ==
+                         NULL);
+    CFW_TEST_ASSERT_TRUE(cfw_test_header(&res, "Vary") != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_test_pull_body(&res, body, sizeof(body),
+                                          &len),
+                       0);
+    CFW_TEST_ASSERT_EQ(memcmp(body, "hello static world", len), 0);
+
+    /* Wildcard: "*" accepts br for hello.txt; for app.js an explicit
+     * br;q=0 beats the wildcard and gzip is served. */
+    cfw_test_req_header(&req_hdrs[0], "Accept-Encoding", "*");
+    CFW_TEST_ASSERT_EQ(cfw_test_serve_ex(
+                           &mount, CFW_HTTP_METHOD_GET,
+                           "/static/hello.txt", req_hdrs, 1, &res,
+                           hdrs, 12, &status, &nexted),
+                       0);
+    ce = cfw_test_header(&res, "Content-Encoding");
+    CFW_TEST_ASSERT_TRUE(ce != NULL && strcmp(ce, "br") == 0);
+
+    cfw_test_req_header(&req_hdrs[0], "Accept-Encoding",
+                        "br;q=0, *;q=1");
+    CFW_TEST_ASSERT_EQ(cfw_test_serve_ex(
+                           &mount, CFW_HTTP_METHOD_GET, "/static/app.js",
+                           req_hdrs, 1, &res, hdrs, 12, &status,
+                           &nexted),
+                       0);
+    ce = cfw_test_header(&res, "Content-Encoding");
+    CFW_TEST_ASSERT_TRUE(ce != NULL && strcmp(ce, "gzip") == 0);
+
+    /* No Accept-Encoding header: identity with Vary still present. */
+    CFW_TEST_ASSERT_EQ(cfw_test_serve(&mount, CFW_HTTP_METHOD_GET,
+                                      "/static/hello.txt", &res, hdrs,
+                                      12, &status, &nexted),
+                       0);
+    CFW_TEST_ASSERT_EQ(status, CFW_HTTP_STATUS_OK);
+    CFW_TEST_ASSERT_TRUE(cfw_test_header(&res, "Content-Encoding") ==
+                         NULL);
+    CFW_TEST_ASSERT_TRUE(cfw_test_header(&res, "Vary") != NULL);
+
+    /* HEAD negotiates the same variant but emits no body stream. */
+    cfw_test_req_header(&req_hdrs[0], "Accept-Encoding", "br");
+    CFW_TEST_ASSERT_EQ(cfw_test_serve_ex(
+                           &mount, CFW_HTTP_METHOD_HEAD,
+                           "/static/hello.txt", req_hdrs, 1, &res,
+                           hdrs, 12, &status, &nexted),
+                       0);
+    CFW_TEST_ASSERT_EQ(status, CFW_HTTP_STATUS_OK);
+    ce = cfw_test_header(&res, "Content-Encoding");
+    CFW_TEST_ASSERT_TRUE(ce != NULL && strcmp(ce, "br") == 0);
+    CFW_TEST_ASSERT_TRUE(res.stream == NULL);
+
+    CFW_TEST_ASSERT_EQ(cfw_test_static_teardown(&mount, arena), 0);
+    return 0;
+}
+
 const cfw_test_case cfw_test_static_cases[] = {
     {"static_mount_init_validation",
      test_static_mount_init_validation},
@@ -1168,6 +1313,7 @@ const cfw_test_case cfw_test_static_cases[] = {
     {"static_range_requests", test_static_range_requests},
 #if CFW_PLATFORM_POSIX
     {"static_symlink_confinement", test_static_symlink_confinement},
+    {"static_precompressed", test_static_precompressed},
 #endif
     {NULL, NULL},
 };
