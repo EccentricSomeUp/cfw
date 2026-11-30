@@ -50,8 +50,8 @@ static cfw_status_t cfw_chaos_ok_handler(cfw_request_t *req,
     return CFW_OK;
 }
 
-static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections,
-                           int request_timeout_ms)
+static int cfw_chaos_setup_ex(cfw_chaos_srv *srv, size_t max_connections,
+                              int request_timeout_ms, int http2)
 {
     cfw_server_options_t options;
     cfw_dispatch_options_t doptions;
@@ -92,12 +92,19 @@ static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections,
     options.max_connections = max_connections;
     options.max_headers = 32;
     options.max_params = 16;
+    options.http2 = http2;
     /* keep_alive stays disabled (zero) — chaos conns are one-shot. */
     cfw_duration_from_millis(request_timeout_ms,
                              &options.request_timeout);
     CFW_TEST_ASSERT_EQ(cfw_server_init(&srv->server, &options), CFW_OK);
     CFW_TEST_ASSERT_TRUE(cfw_server_port(&srv->server) != 0);
     return 0;
+}
+
+static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections,
+                           int request_timeout_ms)
+{
+    return cfw_chaos_setup_ex(srv, max_connections, request_timeout_ms, 0);
 }
 
 static void cfw_chaos_teardown(cfw_chaos_srv *srv)
@@ -813,6 +820,81 @@ static int cfw_chaos_test_chunked_flood(void)
 }
 #endif
 
+/* Valid h2c upgrade followed by an abortive close during/after the
+ * 101 drain: the connection must be reaped and HTTP/1.1 service must
+ * continue (ADR 0109). */
+static int cfw_chaos_test_h2c_rst_after_upgrade(void)
+{
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
+                           &srv, &client,
+                           "GET /ok HTTP/1.1\r\n"
+                           "Host: chaos\r\n"
+                           "Upgrade: h2c\r\n"
+                           "Connection: Upgrade, HTTP2-Settings\r\n"
+                           "HTTP2-Settings: AAQAABAA\r\n"
+                           "\r\n"),
+                       0);
+    /* Let the server read the head, queue/drain the 101, and move the
+     * fd to the h2 app before the RST lands. */
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 30), 0);
+    cfw_chaos_rst(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+/* A client that pipelines the HTTP/2 preface before the 101 violates
+ * the upgrade ordering; the server must decline the upgrade and serve
+ * the request as ordinary HTTP/1.1 (ADR 0109). */
+static int cfw_chaos_test_h2c_early_preface_declined(void)
+{
+    static const char head[] =
+        "GET /ok HTTP/1.1\r\n"
+        "Host: chaos\r\n"
+        "Upgrade: h2c\r\n"
+        "Connection: Upgrade, HTTP2-Settings\r\n"
+        "HTTP2-Settings: AAQAABAA\r\n"
+        "\r\n";
+    static const unsigned char h2_tail[] = {
+        'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2',
+        '.', '0', '\r', '\n', '\r', '\n', 'S', 'M', '\r', '\n', '\r',
+        '\n',
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+    unsigned char packet[512];
+    size_t head_len = sizeof(head) - 1;
+    char response[8192];
+    intptr_t n;
+
+    CFW_TEST_ASSERT_TRUE(head_len + sizeof(h2_tail) <= sizeof(packet));
+    memcpy(packet, head, head_len);
+    memcpy(packet + head_len, h2_tail, sizeof(h2_tail));
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_send_all(&srv, &client, packet,
+                                          head_len + sizeof(h2_tail)),
+                       0);
+    n = cfw_chaos_recv(&srv, &client, response, sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_chaos_contains(response, (size_t)n,
+                                           "200 OK"));
+    CFW_TEST_ASSERT_TRUE(cfw_chaos_contains(response, (size_t)n,
+                                           "chaos-ok"));
+    CFW_TEST_ASSERT_FALSE(cfw_chaos_contains(response, (size_t)n,
+                                            "101"));
+    cfw_fd_close(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
 const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_rst_mid_request", cfw_chaos_test_rst_mid_request},
     {"chaos_dribble_head", cfw_chaos_test_dribble_head},
@@ -824,6 +906,10 @@ const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_dribble_body", cfw_chaos_test_dribble_body},
     {"chaos_slowloris", cfw_chaos_test_slowloris},
     {"chaos_rst_during_response", cfw_chaos_test_rst_during_response},
+    {"chaos_h2c_rst_after_upgrade",
+     cfw_chaos_test_h2c_rst_after_upgrade},
+    {"chaos_h2c_early_preface_declined",
+     cfw_chaos_test_h2c_early_preface_declined},
 #if CFW_PLATFORM_LINUX
     {"chaos_fd_reclaim", cfw_chaos_test_fd_reclaim},
 #endif
