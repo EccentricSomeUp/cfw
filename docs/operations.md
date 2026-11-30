@@ -104,3 +104,21 @@ until it lands, reload is stop-then-start: `cfw_server_stop` with a
 generous `drain_timeout`, start the new binary once old workers exit.
 Brief connection refusal is expected and should be absorbed by client
 retries and load-balancer health checks.
+
+## Resumable uploads (ADR 0087)
+
+RFC 9110 `Content-Range` lets a client resume an interrupted upload:
+the request carries `Content-Range: bytes <first>-<last>/<total>` (or
+`/*` when the total is unknown) alongside the chunk body, and the
+server replies 308 (resume from an offset), 201/204 (chunk accepted),
+or 416 (range not satisfiable).
+
+`cfw_http_content_range_parse` (`cfw/http.h`) validates the field
+value into `cfw_content_range_t` — syntax only; choosing the status
+and managing partial state is application logic. Combined with the
+ADR 0033 `upload_begin`/`upload_write`/`upload_end` streaming hooks,
+an upload endpoint can spool chunks to durable storage keyed by a
+client-supplied upload ID, reject overlaps with 409, and answer 308
+with a `Location` when the client's `first` does not match the stored
+offset. The framework deliberately ships no upload-state store —
+durability and retention are deployment concerns.

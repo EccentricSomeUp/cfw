@@ -227,8 +227,11 @@ Candidates, each gated on its own ADR and audit pass:
   consistent (HEAD mirrors GET framing and Content-Length decisions
   in `cfw_dispatch_response_head_format`; static ETag is
   per-representation including precompressed variants; covered by
-  existing tests). Resumable/ranged uploads and connection-coalescing
-  groundwork shared with HTTP/2 remain open.
+  existing tests). Resumable/ranged uploads — met for the framework
+  layer (ADR 0087: `cfw_http_content_range_parse` + operations-doc
+  pattern; upload-state storage stays application-side). The
+  connection-coalescing groundwork shared with HTTP/2 remains open,
+  deferred to the HTTP/2 ADR.
 - Graceful reload — met for SO_REUSEPORT platforms (ADR 0086:
   documented drain + new-worker-first orchestration in
   `docs/operations.md`; in-process drain already provided by

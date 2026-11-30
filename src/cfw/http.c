@@ -2115,3 +2115,157 @@ cfw_status_t cfw_http_date_format(int64_t unix_seconds, char *out,
     }
     return CFW_OK;
 }
+
+/* Content-Range parsing (ADR 0087). */
+
+static void cfw_http_cr_ows(const unsigned char **pp,
+                            const unsigned char *end)
+{
+    while (*pp < end &&
+           (**pp == ' ' || **pp == '\t')) {
+        (*pp)++;
+    }
+}
+
+static int cfw_http_cr_ieq(char a, char b)
+{
+    if (a >= 'A' && a <= 'Z') {
+        a = (char)(a + ('a' - 'A'));
+    }
+    return a == b;
+}
+
+/* Parses a canonical uint64 at *pp (digits only, no sign, no leading
+ * zeros beyond a single "0", no overflow) and advances *pp past the
+ * digits. Returns 1 on success. */
+static int cfw_http_cr_uint(const unsigned char **pp,
+                            const unsigned char *end, uint64_t *out)
+{
+    const unsigned char *p = *pp;
+    uint64_t result = 0;
+
+    if (p >= end || *p < '0' || *p > '9') {
+        return 0;
+    }
+    if (*p == '0' && p + 1 < end && p[1] >= '0' && p[1] <= '9') {
+        return 0; /* leading zero */
+    }
+    while (p < end && *p >= '0' && *p <= '9') {
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (result > (UINT64_MAX - digit) / 10) {
+            return 0;
+        }
+        result = result * 10 + digit;
+        p++;
+    }
+    *pp = p;
+    *out = result;
+    return 1;
+}
+
+cfw_status_t cfw_http_content_range_parse(const cfw_strview_t *value,
+                                          cfw_content_range_t *out)
+{
+    const unsigned char *p;
+    const unsigned char *end;
+    const unsigned char *unit_end;
+    uint64_t first;
+    uint64_t last;
+    uint64_t complete;
+
+    if (value == NULL || value->data == NULL || out == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    memset(out, 0, sizeof(*out));
+
+    p = (const unsigned char *)value->data;
+    end = p + value->size;
+    cfw_http_cr_ows(&p, end);
+    /* Trailing OWS is trimmed by requiring p == end at the bottom. */
+
+    /* Unit: "bytes" (case-insensitive) followed by mandatory OWS. */
+    if ((size_t)(end - p) < 5) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    unit_end = p + 5;
+    {
+        static const char unit[] = "bytes";
+        size_t i;
+        for (i = 0; i < 5; i++) {
+            if (!cfw_http_cr_ieq((char)p[i], unit[i])) {
+                return CFW_ERROR_INVALID_ARGUMENT;
+            }
+        }
+    }
+    p = unit_end;
+    {
+        const unsigned char *before = p;
+        cfw_http_cr_ows(&p, end);
+        if (p == before) {
+            return CFW_ERROR_INVALID_ARGUMENT; /* need the SP */
+        }
+    }
+    cfw_http_cr_ows(&p, end);
+
+    if (p < end && *p == '*') {
+        /* Unsatisfied form: asterisk range with complete length. */
+        p++;
+        cfw_http_cr_ows(&p, end);
+        if (p >= end || *p != '/') {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        p++;
+        cfw_http_cr_ows(&p, end);
+        if (!cfw_http_cr_uint(&p, end, &complete)) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        cfw_http_cr_ows(&p, end);
+        if (p != end) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        out->unsatisfied = 1;
+        out->complete = complete;
+        out->has_complete = 1;
+        return CFW_OK;
+    }
+
+    /* Range form: "bytes <first>-<last>/<len|*>". */
+    if (!cfw_http_cr_uint(&p, end, &first)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    cfw_http_cr_ows(&p, end);
+    if (p >= end || *p != '-') {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    p++;
+    cfw_http_cr_ows(&p, end);
+    if (!cfw_http_cr_uint(&p, end, &last)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (first > last) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    cfw_http_cr_ows(&p, end);
+    if (p >= end || *p != '/') {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    p++;
+    cfw_http_cr_ows(&p, end);
+    if (p < end && *p == '*') {
+        p++;
+        out->has_complete = 0;
+    } else {
+        if (!cfw_http_cr_uint(&p, end, &complete)) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        out->complete = complete;
+        out->has_complete = 1;
+    }
+    cfw_http_cr_ows(&p, end);
+    if (p != end) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    out->start = first;
+    out->end = last;
+    return CFW_OK;
+}

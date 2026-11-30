@@ -77,6 +77,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   validator-carrying responses, identity fallback when no variant
   exists. ETag/Last-Modified/Range operate on the variant file per
   RFC 9110 representation semantics.
+- `cfw_http_content_range_parse` + `cfw_content_range_t` (ADR 0087):
+  RFC 9110 Content-Range field parser for resumable/ranged uploads —
+  byte-range and asterisk (unsatisfied) forms, `*` complete-length,
+  canonical-decimal u64 with overflow rejection, case-insensitive
+  unit. Syntax only; resume semantics remain application logic,
+  documented in `docs/operations.md`.
 - ADR 0086 / Phase 12 graceful reload: documented the
   SO_REUSEPORT-based zero-downtime reload pattern in
   `docs/operations.md` (new-workers-first orchestration over

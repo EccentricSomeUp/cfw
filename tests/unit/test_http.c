@@ -1150,6 +1150,81 @@ static int test_http_request_head_format(void)
     return 0;
 }
 
+static int test_http_content_range_parse(void)
+{
+    cfw_content_range_t cr;
+    cfw_strview_t v;
+
+    /* Range form with explicit complete length. */
+    v = cfw_test_view("bytes 0-99/200");
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, &cr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cr.start, 0);
+    CFW_TEST_ASSERT_EQ(cr.end, 99);
+    CFW_TEST_ASSERT_EQ(cr.complete, 200);
+    CFW_TEST_ASSERT_EQ(cr.has_complete, 1);
+    CFW_TEST_ASSERT_EQ(cr.unsatisfied, 0);
+
+    /* Unknown total ("*") and case-insensitive unit. */
+    v = cfw_test_view("BYTES 5-7/*");
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, &cr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cr.start, 5);
+    CFW_TEST_ASSERT_EQ(cr.end, 7);
+    CFW_TEST_ASSERT_EQ(cr.has_complete, 0);
+    CFW_TEST_ASSERT_EQ(cr.unsatisfied, 0);
+
+    /* Unsatisfied (asterisk) form. */
+    v = cfw_test_view("bytes */1234");
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, &cr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cr.unsatisfied, 1);
+    CFW_TEST_ASSERT_EQ(cr.complete, 1234);
+    CFW_TEST_ASSERT_EQ(cr.has_complete, 1);
+
+    /* OWS tolerance: leading/trailing and around punctuation. */
+    v = cfw_test_view("  bytes 10 - 20 / 30  ");
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, &cr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cr.start, 10);
+    CFW_TEST_ASSERT_EQ(cr.end, 20);
+    CFW_TEST_ASSERT_EQ(cr.complete, 30);
+
+    /* UINT64_MAX boundary values parse. */
+    v = cfw_test_view("bytes 0-18446744073709551615/18446744073709551615");
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, &cr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cr.end, UINT64_MAX);
+    CFW_TEST_ASSERT_EQ(cr.complete, UINT64_MAX);
+
+    /* Malformed inputs all fail closed. */
+    {
+        static const char *bad[] = {
+            "", "bytes", "bytes ", "bytes 0-1", "bytes 0-1/",
+            "bytes 0-1/x", "bytes 0-1/2x", "bytes -1/2",
+            "bytes 1-0/2", "bytes 0/2", "items 0-1/2",
+            "bytes0-1/2", "bytes 0 - /2", "bytes */*",
+            "bytes 0-1/02", "bytes 007-9/10", "bytes 0-1/99999999999999999999",
+            "bytes 0-1/2 trailing",
+        };
+        size_t i;
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            v = cfw_test_view(bad[i]);
+            CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, &cr),
+                               CFW_ERROR_INVALID_ARGUMENT);
+        }
+    }
+
+    /* Edge accepts: single zero; the asterisk form with complete=0 is
+     * syntactically valid (semantic rejection is the app's job). */
+    v = cfw_test_view("bytes 0-0/1");
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, &cr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cr.start, 0);
+    CFW_TEST_ASSERT_EQ(cr.end, 0);
+
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(NULL, &cr),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    v = cfw_test_view("bytes 0-1/2");
+    CFW_TEST_ASSERT_EQ(cfw_http_content_range_parse(&v, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http_cases[] = {
     {"http_method_names_and_parse", test_http_method_names_and_parse},
     {"http_method_status_exhaustive",
@@ -1172,5 +1247,6 @@ const cfw_test_case cfw_test_http_cases[] = {
     {"http_response_head_parse", test_http_response_head_parse},
     {"http_response_framing", test_http_response_framing},
     {"http_request_head_format", test_http_request_head_format},
+    {"http_content_range_parse", test_http_content_range_parse},
     {NULL, NULL},
 };

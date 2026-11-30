@@ -350,6 +350,33 @@ CFW_API cfw_status_t cfw_http_date_parse(const cfw_strview_t *text,
 CFW_API cfw_status_t cfw_http_status_parse(uint32_t code,
                                            cfw_http_status_t *status);
 
+/* Parsed Content-Range field value (RFC 9110 section 14.4, ADR 0087).
+ * Two forms are recognized:
+ * - "bytes <first>-<last>/<complete-length>" — a byte range;
+ *   has_complete is 1 and complete holds the total, or the total was
+ *   "*" and has_complete is 0.
+ * - the unsatisfied form (asterisk range, e.g. "bytes * /<len>") —
+ *   unsatisfied is 1 and start/end/has_complete are meaningless.
+ * For the range form, first <= last is enforced; comparisons against
+ * the resource's actual size are the caller's job. */
+typedef struct cfw_content_range {
+    uint64_t start;      /* First byte position, inclusive. */
+    uint64_t end;        /* Last byte position, inclusive. */
+    uint64_t complete;   /* Complete representation length. */
+    int has_complete;    /* Nonzero when complete is a number. */
+    int unsatisfied;     /* Nonzero for the asterisk-range form. */
+} cfw_content_range_t;
+
+/* Parses a Content-Range field value. Returns CFW_OK and fills `out`
+ * (which must be non-NULL), or CFW_ERROR_INVALID_ARGUMENT for NULL
+ * arguments, non-bytes units, malformed numbers, first > last, or
+ * trailing garbage. Numbers must be canonical decimals: digits only,
+ * no sign, no leading zeros (a single "0" is allowed), and no
+ * uint64_t overflow. OWS around the value and single spaces inside
+ * the grammar are tolerated; anything else is rejected. */
+CFW_API cfw_status_t cfw_http_content_range_parse(
+    const cfw_strview_t *value, cfw_content_range_t *out);
+
 #ifdef __cplusplus
 }
 #endif
