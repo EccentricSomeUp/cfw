@@ -197,6 +197,29 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+  # Source-based coverage (Clang): builds the coverage preset, runs the
+  # full ctest suite under -fprofile-instr-generate, and reports
+  # line/region/branch coverage for src/cfw via llvm-cov. Reporting
+  # only — no thresholds yet; see docs/testing-roadmap.md.
+  coverage:
+    name: coverage report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install LLVM tools
+        run: sudo apt-get update && sudo apt-get install -y llvm
+
+      - name: Build, test, and report coverage
+        run: scripts/cfw-coverage.sh
+
+      - name: Upload coverage export
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-json
+          path: build/coverage/coverage.json
+          if-no-files-found: warn
+
   # TLS interop battery: drives the real openssl s_client against a
   # live cfw_example_tls_server — version negotiation, ALPN
   # selection, session resumption, CA/hostname verification, and

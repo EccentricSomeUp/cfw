@@ -80,8 +80,12 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   measure the fraction of injected bugs the suite kills. For critical
   infrastructure this answers "are the tests actually testing?" — a
   per-module kill-rate dashboard is far more honest than line coverage.
-- **Branch coverage gates.** `llvm-cov`/gcov report job with per-module
-  thresholds that ratchet upward over time.
+- **Branch coverage gates.** *Reporting landed:* the `coverage`
+  configure preset (Clang `-fprofile-instr-generate`),
+  `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a
+  per-file line/region/branch report plus a `coverage.json` artifact.
+  Remaining: ratchet thresholds per module once the baseline is
+  reviewed.
 - **Audit-catalog coverage matrix.** Each entry in
   `docs/security/audit-catalog.md` maps to named tests; a CI check flags
   audits with zero linked tests. Extends the existing audit culture into a

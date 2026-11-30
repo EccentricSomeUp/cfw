@@ -172,7 +172,10 @@ library's exported symbols against the latest release tag via
 `scripts/cfw-abi-check.sh`, and `tls-interop` runs
 `scripts/cfw-tls-interop.sh` — an `openssl s_client` battery against a
 live TLS server covering version negotiation, ALPN, resumption, and
-certificate verification.
+certificate verification. A `coverage` job builds the `coverage`
+preset (Clang source-based coverage), runs ctest under
+`-fprofile-instr-generate`, and emits an llvm-cov line/region/branch
+report; reproduce locally with `scripts/cfw-coverage.sh`.
 
 Aspirational directions for deepening the suite — fuzzing maturity,
 chaos/fault-injection testing, property-based and metamorphic oracles,

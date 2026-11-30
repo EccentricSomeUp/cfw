@@ -25,6 +25,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   before the connection closes its descriptor, letting session-layer
   transports (TLS) emit `close_notify` on graceful teardown. The TLS
   example server accepts optional ALPN and port arguments.
+- Source-based coverage reporting: new `coverage` configure preset
+  (Clang `-fprofile-instr-generate`), `scripts/cfw-coverage.sh`, and a
+  `coverage` CI job emitting per-file line/region/branch reports and a
+  `coverage.json` artifact.
 
 ### Fixed
 
