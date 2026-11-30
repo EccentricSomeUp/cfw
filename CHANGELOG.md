@@ -77,6 +77,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   validator-carrying responses, identity fallback when no variant
   exists. ETag/Last-Modified/Range operate on the variant file per
   RFC 9110 representation semantics.
+- ADR 0086 / Phase 12 graceful reload: documented the
+  SO_REUSEPORT-based zero-downtime reload pattern in
+  `docs/operations.md` (new-workers-first orchestration over
+  `cfw_server_stop` + `drain_timeout`); listener FD transfer for
+  non-REUSEPORT platforms is deferred to its own ADR.
 - ADR 0083 / Phase 11 supply-chain verification: `scripts/cfw-sbom.sh`
   generates a deterministic CycloneDX 1.5 SBOM attached to every GitHub
   release; `SECURITY.md` publishes the private vulnerability-reporting

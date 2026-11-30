@@ -223,11 +223,18 @@ Candidates, each gated on its own ADR and audit pass:
   path (ADR 0085: `cfw_static_options_t.precompressed`, br/gzip
   negotiation with q=0 and wildcard handling, Content-Encoding + Vary);
   dynamic compression remains open
-- HTTP/1.1 polish: HEAD/ETag consistency audit, resumable/ranged
-  uploads, and connection-coalescing groundwork shared with HTTP/2.
-- Graceful reload: a documented drain + socket-handoff pattern (the
-  nginx-style `cfw_server_drain` + listener transfer across worker
-  processes) on top of ADR 0056's multi-instance model.
+- HTTP/1.1 polish: HEAD/ETag consistency audit — audited and
+  consistent (HEAD mirrors GET framing and Content-Length decisions
+  in `cfw_dispatch_response_head_format`; static ETag is
+  per-representation including precompressed variants; covered by
+  existing tests). Resumable/ranged uploads and connection-coalescing
+  groundwork shared with HTTP/2 remain open.
+- Graceful reload — met for SO_REUSEPORT platforms (ADR 0086:
+  documented drain + new-worker-first orchestration in
+  `docs/operations.md`; in-process drain already provided by
+  `cfw_server_stop`/`drain_timeout`/`connection_count`). Listener FD
+  transfer for non-REUSEPORT platforms (Windows) is explicitly
+  deferred to its own ADR.
 - Reverse proxy / upstream module built on `cfw_http_client`: load
   balancing, health checks, and least-connection scheduling as opt-in
   middleware rather than core.

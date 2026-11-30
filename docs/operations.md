@@ -68,3 +68,39 @@ Every request can carry a correlation ID end-to-end:
   trust boundaries.
 - Log both values on every audit/access record; they are the join
   keys across logs, metrics annotations, and downstream traces.
+
+## Graceful reload and shutdown (ADR 0086)
+
+`cfw_server_stop` unregisters the listener and `cfw_server_run`
+continues serving in-flight connections until they finish or
+`drain_timeout` expires. Set `drain_timeout` to a nonzero value for
+any deployment that reloads or restarts — zero skips the drain
+phase entirely and `cfw_server_free` closes live connections.
+
+### Reload on SO_REUSEPORT platforms (Linux, BSD)
+
+Zero-downtime reload needs no socket handoff: ADR 0056 lets the new
+binary's workers bind the same port alongside the old ones, and the
+kernel distributes new connections across all listeners.
+
+1. Start the new workers (`cfw_server_init` + `cfw_server_run` on the
+   same address/port). They share the port via `SO_REUSEPORT`.
+2. Wait until every new worker passes its readiness checks — do not
+   proceed early or the reload becomes an outage window.
+3. Call `cfw_server_stop` on each old worker. Each drains until
+   `drain_timeout`; `cfw_server_connection_count` reports progress.
+4. Exit/reap old workers when their `run()` returns.
+
+Connections accepted by old workers during the overlap window drain
+normally — correctness does not depend on which worker accepted them.
+Size `drain_timeout` to the longest connection you are willing to
+keep alive across a reload (long-lived streams, WebSockets, SSE);
+requests exceeding it are cut when the deadline passes.
+
+### Platforms without SO_REUSEPORT (Windows)
+
+Listener FD transfer (`SCM_RIGHTS`/`WSADuplicateSocket`) is deferred;
+until it lands, reload is stop-then-start: `cfw_server_stop` with a
+generous `drain_timeout`, start the new binary once old workers exit.
+Brief connection refusal is expected and should be absorbed by client
+retries and load-balancer health checks.
