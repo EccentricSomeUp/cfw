@@ -306,6 +306,12 @@ if(CFW_BUILD_EXAMPLES)
     cfw_apply_strict_flags(cfw_example_http_proxy)
     cfw_apply_hardening_flags(cfw_example_http_proxy)
     cfw_apply_sanitizer_flags(cfw_example_http_proxy)
+
+    add_executable(cfw_example_catch_all_server examples/catch_all_server.c)
+    target_link_libraries(cfw_example_catch_all_server PRIVATE cfw)
+    cfw_apply_strict_flags(cfw_example_catch_all_server)
+    cfw_apply_hardening_flags(cfw_example_catch_all_server)
+    cfw_apply_sanitizer_flags(cfw_example_catch_all_server)
 endif()
 
 if(CFW_BUILD_TESTING)

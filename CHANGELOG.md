@@ -12,11 +12,29 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Differential HTTP/1.x parser oracle
+  (`tests/differential/http1_diff.py` + `diff-oracle` CI job): replays
+  `tests/fuzz/corpus` byte streams against the new
+  `cfw_example_catch_all_server` and a stdlib Python `http.server`
+  reference, failing on accept/reject divergences not allowlisted in
+  `tests/differential/known-divergences.txt`.
+- `examples/catch_all_server.c`: serves 200 "ok" to every parseable
+  request regardless of method or path; doubles as the cfw endpoint
+  for the differential oracle.
 - Audit-catalog coverage map (`tests/audit-map.txt` +
   `scripts/cfw-audit-check.sh` + `audit-map` CI job): every numbered
   audit in `docs/security/audit-catalog.md` must map to at least one
   resolving test-case, file, preset, or job reference, so "covered by"
   claims are mechanically enforced rather than asserted.
+
+### Fixed
+
+- HTTP/1.x server now rejects request versions outside the 1.x
+  family: `cfw_http_version_parse` accepted any `HTTP/DIGIT+.DIGIT+`
+  token, so `HTTP/2.0`, `HTTP/5.1`, etc. previously received a normal
+  200 response. Non-1.x majors now fail with a protocol error (400);
+  1.x minor bumps are still treated as HTTP/1.1 per RFC 9110 §2.5.
+  Found by the differential oracle.
 
 ## [1.6.0] - 2026-11-30
 

@@ -38,11 +38,16 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
 - **Per-target coverage reporting.** `-print_coverage` / `llvm-cov` over the
   corpus run to identify unreached parser states, then write targeted seeds
   for those states.
-- **Differential fuzzing — highest-value upgrade.** Run the same bytes
-  through `cfw` and a reference parser (h11, llhttp, Python `http.client`)
-  and flag divergent accept/reject decisions. For a smuggling-critical
-  codebase, divergence between two independent interpretations *is* a bug
-  candidate by definition.
+- **Differential fuzzing — highest-value upgrade.** *Wire-level oracle
+  landed:* `tests/differential/http1_diff.py` replays `tests/fuzz/corpus`
+  byte streams against `cfw_example_catch_all_server` (200 for every
+  parseable request) and a stdlib Python `http.server` reference,
+  failing `--enforce` on accept/reject divergences not in
+  `known-divergences.txt`; wired as the `diff-oracle` CI job. It caught
+  cfw accepting non-1.x request versions (fixed). Known limit: Python
+  never reads request bodies and ignores chunked TE, so body-level
+  divergence needs an h11/llhttp reference — that in-process variant
+  still requires a dependency ADR.
 - **Fuzz the transport seam.** TLS-adjacent state, ALPN negotiation results,
   SNI handling — currently TLS paths go through real OpenSSL, which caps
   fuzz throughput. Consider a deterministic fake-TLS transport backend for
@@ -145,9 +150,11 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
 - **HTTP/1.1 conformance battery** derived from RFC 9112 edge cases —
   essentially a written-down h1 spec. Cross-check against `nghttp2`/h2spec-
   style tooling wherever applicable.
-- **Differential server testing.** Replay identical client traffic against
-  `cfw` and a reference server (nginx, h2o, or a Python asyncio server) and
-  compare observable behavior on malformed inputs.
+- **Differential server testing.** *Partially landed:* the
+  `diff-oracle` CI job replays identical malformed-input traffic
+  against cfw and Python's `http.server` (see Fuzzing maturity). A
+  fuller version comparing response bytes against nginx/h2o remains
+  open.
 - **Real-traffic corpus.** Harvest anonymized HAR files / pcaps as fuzz
   seeds and replay fixtures. The gap between synthetic seeds and production
   traffic is where parser bugs live.

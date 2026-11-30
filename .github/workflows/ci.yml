@@ -227,6 +227,26 @@ jobs:
           path: build/coverage/coverage.json
           if-no-files-found: warn
 
+  # Differential parser oracle: replays fuzz-corpus byte streams
+  # against cfw_example_catch_all_server and a stdlib Python
+  # http.server reference, failing on any accept/reject divergence not
+  # in tests/differential/known-divergences.txt. Caught the non-1.x
+  # version leniency fixed in 5fdc420.
+  diff-oracle:
+    name: differential HTTP/1 oracle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure debug
+        run: cmake --preset debug
+
+      - name: Build catch-all server
+        run: cmake --build --preset debug --target cfw_example_catch_all_server
+
+      - name: Run differential oracle
+        run: python3 tests/differential/http1_diff.py --enforce --timeout 3
+
   # TLS interop battery: drives the real openssl s_client against a
   # live cfw_example_tls_server — version negotiation, ALPN
   # selection, session resumption, CA/hostname verification, and
