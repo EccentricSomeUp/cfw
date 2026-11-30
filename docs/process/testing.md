@@ -111,6 +111,34 @@ force the `epoll`, `kqueue` (against a stub `<sys/event.h>` on hosts
 without one), `poll`, and `none` backend selections so every `#if` branch
 in `pollset.c` is compiled on every host (ADR 0053).
 
+## Targeted test selection
+
+`cfw_unit_tests --filter TEXT` is a case-sensitive substring match
+against both the suite name and the case name (`tests/unit/test_main.c`),
+so a single token usually selects a whole suite:
+
+```sh
+./build/debug/tests/cfw_unit_tests --filter http2        # all http2_* suites
+./build/debug/tests/cfw_unit_tests --filter http_proxy   # one suite
+./build/debug/tests/cfw_integration_tests                # no filter support;
+                                                       # run whole binary
+```
+
+Use the change→test map below for quick local iteration; the full
+`ctest --preset <preset>` run remains the merge gate. Filters compose
+with the suite prefix shown in `--list` output.
+
+| Changed area | Quick filter(s) | Also run |
+| --- | --- | --- |
+| `src/cfw/http*.c`, `include/cfw/http*.h` | `http`, `http1`, `http2`, `hpack` | `cfw_security_tests`, `cfw_integration_tests` |
+| `src/cfw/http_proxy.c`, `http_async.c`, `http2_client*` | `http_proxy`, `http_async`, `http2_client` | `cfw_integration_tests` |
+| `src/cfw/server.c`, `dispatch.c`, `route.c`, `static.c` | `server`, `dispatch`, `route`, `static` | `cfw_integration_tests` |
+| `src/cfw/tls.c`, `ws*.c` | `tls`, `ws` | `debug-tls` preset, `cfw_integration_tests` |
+| `src/cfw/net.c`, `pollset.c`, `fd.c`, `thread.c`, `sync.c` | `net`, `pollset`, `fd`, `thread`, `sync` | `tsan` preset for concurrency changes |
+| `src/cfw/{buffer,span,strview,codec,checked_arithmetic}.c` | same-named suites | `sanitizers` preset |
+| Public headers / ABI | `version`, `cpp_consumer`, `install_smoke` | `shared` preset |
+| `tests/` harness only | affected suite filter | full `cfw_unit` once |
+
 A manual benchmark binary, `cfw_bench` (POSIX builds only, not a CTest
 case), measures single-connection keep-alive throughput against a live
 `cfw_server_t`: `./build/release/tests/cfw_bench [requests] [warmup]`.

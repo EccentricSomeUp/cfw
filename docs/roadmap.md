@@ -367,8 +367,12 @@ The "first" and "then" items from `docs/testing-roadmap.md`:
 - Audit-catalog→test matrix mapping every
   `docs/security/audit-catalog.md` entry to covering tests — met
   (`docs/security/audit-test-matrix.md`).
-- Targeted test selection: `quick`/`full` preset tiers and
-  change→test mapping so local runs scale with the diff.
+- Targeted test selection — met at the documentation level
+  (`docs/process/testing.md` "Targeted test selection": `--filter`
+  usage plus a change→test map so local runs scale with the diff;
+  preset tiers already exist as debug/release/sanitizers/tsan/
+  shared/debug-tls). Finer-grained per-module binaries remain a
+  possible future optimization.
 
 ### Phase 16: Verification depth
 
