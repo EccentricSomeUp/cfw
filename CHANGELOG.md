@@ -149,6 +149,20 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   and raise `CFW_H2_EV_SEND_WINDOW` events for retry). Sends are
   atomic against a full output queue and reject closed/unknown
   streams.
+- `cfw/http2_app.h`: HTTP/2 dispatch adapter (ADR 0089 Phase C) —
+  `cfw_http2_app_init`/`_step`/`_flush`/`_free` bind a
+  `cfw_http2_conn_t` to a `cfw_dispatch_t`, synthesizing
+  `cfw_http_request_head_t` + header/param scratch per stream so the
+  existing router/middleware/handler pipeline runs unchanged.
+  Request bodies accumulate under `max_body_size` (413 on overflow),
+  pseudo-headers map to the serialized request head, hop-by-hop
+  response headers are stripped, Content-Length is re-emitted with
+  the exact staged length, Date is appended when absent, HEAD
+  suppresses the body while keeping Content-Length, `res.stream`
+  bodies stream as DATA honoring flow control, and per-stream
+  `done`/`stream_begin`/`stream_end` callbacks expose lifecycle
+  events plus an audit-shaped result record (status, bytes, method,
+  target, route pattern, request id).
 - `cfw/http2_frame.h`: HTTP/2 frame codec (ADR 0089 Phase A) —
   `cfw_h2_frame_parse_header`/`_encode_header` round-trip the 9-octet
   frame header (24-bit length, type, flags, 31-bit stream id with
