@@ -157,8 +157,12 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
 ### Conformance and differential oracles
 
 - **HTTP/1.1 conformance battery** derived from RFC 9112 edge cases —
-  essentially a written-down h1 spec. Cross-check against `nghttp2`/h2spec-
-  style tooling wherever applicable.
+  essentially a written-down h1 spec. *Landed:*
+  `tests/unit/test_http1_conformance.c` encodes ~40 MUST-level cases
+  (request-target forms, version handling incl. the non-1.x rejection,
+  request-line and header-field syntax, message-length determination,
+  keep-alive semantics) as event-sequence assertions. Cross-check
+  against `nghttp2`/h2spec-style tooling remains open.
 - **Differential server testing.** *Partially landed:* the
   `diff-oracle` CI job replays identical malformed-input traffic
   against cfw and Python's `http.server` (see Fuzzing maturity). A

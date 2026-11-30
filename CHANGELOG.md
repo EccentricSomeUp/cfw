@@ -44,6 +44,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   and fails when req/s drops below `CFW_BENCH_MIN_RPS` (default 8000;
   5000 in CI for shared-runner headroom) — a catastrophe tripwire for
   order-of-magnitude throughput regressions.
+- HTTP/1.x conformance battery (`tests/unit/test_http1_conformance.c`):
+  ~40 table-driven RFC 9112 MUST-level cases asserting parser
+  event sequences — request-target forms, version handling
+  (including rejection of non-1.x request versions), request-line and
+  header-field syntax, message-length determination, and
+  keep-alive semantics.
 
 ### Fixed
 
