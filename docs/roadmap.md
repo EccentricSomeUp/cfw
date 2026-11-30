@@ -312,6 +312,113 @@ Candidates, each gated on its own ADR and audit pass:
   baseline numbers; comparable-server runs remain a per-hardware
   exercise).
 
+## The 2.0.0 line
+
+`v2.0.0` is planned as a MAJOR release per `docs/api-stability.md`: it
+permits breaking API/ABI changes (`CFW_ABI_VERSION` → 2,
+`SOVERSION` → 2) provided each break is justified by ADR and ships with
+changelog migration notes. The phases below close the remaining `1.x`
+tail, build the assurance infrastructure from `docs/testing-roadmap.md`,
+add verification depth, and select `2.0.0` feature scope from
+`docs/long-term-vision.md`. As with every phase, each item requires its
+own ADR and audit pass before implementation.
+
+### Phase 14: Close the 1.x tail
+
+Resolve every open Phase 12/13 item with an explicit ADR each — either
+implement or formally descope with rationale:
+
+- HTTP/2 server push — ADR decision; implement or record a formal
+  descope (RFC 9113 deprecates push in favor of early hints/`103`).
+- HTTP/2 stream priority — ADR decision; implement or formally descope
+  (RFC 9218 extensible priorities may supersede RFC 7540 priorities).
+- Dynamic response compression backend — ADR on dependency policy
+  (approved zlib-equivalent) versus an in-tree deflate implementation;
+  the precompressed path (ADR 0085) stays regardless.
+- Per-worker memory arenas and connection migration between workers —
+  the listener FD handoff prerequisite already landed (ADR 0107/0108).
+- Kernel splice (`splice(2)`/`sendfile` family) — evaluate whether the
+  remaining gap over the ADR 0090/0105 sendfile path justifies
+  implementation; otherwise record the decision.
+- Windows parity — IOCP pollset backend behind the existing platform
+  seam, and the Windows listener-FD transfer path deferred from the
+  ADR 0086 graceful-reload work; each needs its own ADR.
+- Connection-coalescing groundwork shared with HTTP/2, deferred from
+  Phase 12.
+
+### Phase 15: Assurance infrastructure
+
+The "first" and "then" items from `docs/testing-roadmap.md`:
+
+- Fuzz CI job with corpus merge across sanitizer presets and coverage
+  reporting on wire parsers.
+- Differential parser oracle comparing `cfw` HTTP/1.x/2 framing and
+  chunked decoding against a reference implementation (h11/llhttp or
+  equivalent).
+- Deterministic fake-TLS transport so the full HTTP+TLS path is
+  fuzzable without live OpenSSL dependencies.
+- Chaos suite extensions: packet drop/reorder, EAGAIN injection, and
+  TLS handshake/read/write failure legs.
+- TLS interop battery covering ALPN, resumption, kTLS engagement, and
+  error-path behavior across supported OpenSSL versions.
+- Mutation testing, branch-coverage gates, and the
+  audit-catalog→test matrix mapping every `docs/security/audit-catalog.md`
+  entry to covering tests.
+- Targeted test selection: `quick`/`full` preset tiers and
+  change→test mapping so local runs scale with the diff.
+
+### Phase 16: Verification depth
+
+The "mid-term" and differentiator items from `docs/testing-roadmap.md`:
+
+- Virtual clock + virtual network simulation harness making
+  concurrency, timeout, and shutdown logic deterministically testable
+  (long-term vision: "deterministic simulation testing").
+- Stateful event-sequence fuzzing of connection and server state
+  machines.
+- CBMC bounded model checking of the HTTP/1.1 parser, chunked decoder,
+  request-smuggling invariants, and WebSocket frame state machine —
+  the flagship "machine-checked wire parser" differentiator.
+- HTTP/1.1 conformance battery and differential server testing against
+  a reference server.
+- Real-traffic corpus harvested from recorded (anonymized) production
+  captures.
+- Soak/performance-budget gates wired into CI, flake management policy,
+  and ABI-drift tests plus cross-compile legs in the platform matrix.
+
+### Phase 17: 2.0.0 scope selection
+
+ADR-gated picks from `docs/long-term-vision.md`. Likely candidates:
+
+- RFC 9111 HTTP caching module (ETag/Last-Modified, `Vary`, `Age`,
+  validation/invalidation).
+- ACME client module (HTTPS + JSON issuance and renewal).
+- Capability tokens built on `cfw_signed` for request-scoped authority.
+- Opt-in memory-safety build modes (Clang `-fbounds-safety` /
+  Checked-C-compatible headers).
+- Agent-facing interfaces: machine-readable error catalog and
+  OpenAPI/AsyncAPI generation from the route table.
+- Safe language bindings (generated Rust/Go/Python thin bindings).
+- Supply-chain transparency extension: reproducible builds, signed
+  release artifacts, public audit ledger.
+- Embedded profile (`CFW_PROFILE=embedded`: no threads, static arena,
+  polling-only) and pluggable persistence contracts — evaluate against
+  the "secure core" boundary before committing.
+- QUIC/HTTP3, WASM middleware hosting, and eBPF hooks remain research
+  spikes unless an ADR commits them; each carries dependency and
+  sandboxing review obligations.
+
+### Phase 18: 2.0.0 release
+
+- Deprecation cleanup: removals permitted only in a major release, each
+  with a changelog migration note per `docs/api-stability.md`.
+- Full audit-catalog pass plus security review of every breaking change.
+- ABI review: bump `CFW_ABI_VERSION` to 2 and `SOVERSION` to 2, update
+  `docs/api-stability.md`, `docs/platform-matrix.md`, and all module
+  docs for changed contracts.
+- Release via `scripts/cfw-release.sh` only; changelog `## [2.0.0]`
+  section with migration guide for every removed or changed API.
+
 ### Long-horizon directions
 
 Test-suite depth beyond the current harness — differential fuzzing,
