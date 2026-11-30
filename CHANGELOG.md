@@ -37,6 +37,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `upstream_retry_cooldown` (default 30 s), refreshed by further
   failures. When every upstream is down the filter is bypassed so a
   fully degraded pool still serves.
+- `cfw_example_http_proxy`: runnable L7 reverse-proxy example —
+  cleartext downstream, `host:port` upstream arguments (TLS
+  upstreams via `upstream.tls_ctx`), upstream keep-alive pooling,
+  and a commented least-connections toggle.
 - `cfw/http_proxy.h`: L7 HTTP/1.1 reverse proxy (ADR 0096) —
   `cfw_http_proxy_t` accepts downstream HTTP/1.1 connections via
   `cfw_http1_conn_t`, forwards requests through a shared

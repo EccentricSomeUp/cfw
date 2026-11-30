@@ -297,6 +297,12 @@ if(CFW_BUILD_EXAMPLES)
     cfw_apply_strict_flags(cfw_example_tcp_echo)
     cfw_apply_hardening_flags(cfw_example_tcp_echo)
     cfw_apply_sanitizer_flags(cfw_example_tcp_echo)
+
+    add_executable(cfw_example_http_proxy examples/http_proxy.c)
+    target_link_libraries(cfw_example_http_proxy PRIVATE cfw)
+    cfw_apply_strict_flags(cfw_example_http_proxy)
+    cfw_apply_hardening_flags(cfw_example_http_proxy)
+    cfw_apply_sanitizer_flags(cfw_example_http_proxy)
 endif()
 
 if(CFW_BUILD_TESTING)
