@@ -195,6 +195,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `docs/operations.md` (new-workers-first orchestration over
   `cfw_server_stop` + `drain_timeout`); listener FD transfer for
   non-REUSEPORT platforms is deferred to its own ADR.
+- `cfw/config.h`: bounds-checked scalar parsing for argv/env-style
+  configuration — `cfw_config_u64`/`cfw_config_i64` enforce
+  whole-string decimal syntax with min/max range checks and
+  distinguish `CFW_ERROR_OVERFLOW` from `CFW_ERROR_INVALID_ARGUMENT`;
+  `cfw_config_bool` accepts 1/0/true/false/yes/no/on/off
+  case-insensitively.
 - ADR 0083 / Phase 11 supply-chain verification: `scripts/cfw-sbom.sh`
   generates a deterministic CycloneDX 1.5 SBOM attached to every GitHub
   release; `SECURITY.md` publishes the private vulnerability-reporting
