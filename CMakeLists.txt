@@ -85,6 +85,7 @@ set(CFW_SOURCES
     src/cfw/http1.c
     src/cfw/http1_conn.c
     src/cfw/http_client.c
+    src/cfw/http2_frame.c
     src/cfw/log.c
     src/cfw/metrics.c
     src/cfw/multipart.c
