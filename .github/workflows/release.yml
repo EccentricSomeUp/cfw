@@ -228,6 +228,9 @@ jobs:
 
       # gh is preinstalled on GitHub-hosted runners; using it directly
       # avoids a third-party release action in the supply chain.
+      - name: Generate SBOM
+        run: scripts/cfw-sbom.sh sbom.cdx.json
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -237,3 +240,5 @@ jobs:
             --title "${GITHUB_REF_NAME}" \
             --notes-file release-notes.md \
             --verify-tag
+          gh release upload "${GITHUB_REF_NAME}" sbom.cdx.json \
+            --repo "${{ github.repository }}" --clobber

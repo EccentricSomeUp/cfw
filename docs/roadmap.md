@@ -184,14 +184,22 @@ concern.
   met (`cfw_request_record_t.route_pattern` via `cfw_route_pattern()` +
   `cfw_dispatch_request_ex2`)
 
-### Phase 11: Supply chain and verification
+### Phase 11: Supply chain and verification — met (ADR 0083)
 
-- SBOM generation and build-provenance documentation for releases
-- Published vulnerability-reporting channel and supported-version policy
+- SBOM generation and build-provenance documentation for releases — met
+  (`scripts/cfw-sbom.sh` emits deterministic CycloneDX 1.5; the release
+  workflow attaches `sbom.cdx.json` to each GitHub release)
+- Published vulnerability-reporting channel and supported-version policy —
+  met (`SECURITY.md`: GitHub Security Advisories channel, 7-day ack /
+  30-day assessment targets, latest-minor + 6-month previous-minor
+  support window)
 - Optional mapping of `docs/security/audit-catalog.md` entries to a named
   external standard (for example a pinned OWASP ASVS version) with an
   explicit selected requirement subset, so verification claims cite a
-  standard rather than an informal checklist
+  standard rather than an informal checklist — met
+  (`docs/security/standards-mapping.md` pins OWASP ASVS 5.0.0, maps all
+  ten catalog audits to `v5.0.0-N.N.N` references, and marks
+  application-side chapters explicitly)
 
 ### Phase 12: Protocol breadth
 

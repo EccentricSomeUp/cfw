@@ -58,6 +58,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   W3C traceparent helpers, audit route-pattern field, ops docs.
 - ADR 0081 scopes the Phase 9 application-facing security primitives
   (session tokens, CSRF helpers, in-memory rate limiting).
+- ADR 0083 / Phase 11 supply-chain verification: `scripts/cfw-sbom.sh`
+  generates a deterministic CycloneDX 1.5 SBOM attached to every GitHub
+  release; `SECURITY.md` publishes the private vulnerability-reporting
+  channel (GitHub Security Advisories) and the supported-version
+  policy; `docs/security/standards-mapping.md` maps all ten audit
+  catalog entries to pinned OWASP ASVS 5.0.0 requirements.
 
 ## [1.2.0] - 2026-11-30
 

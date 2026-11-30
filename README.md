@@ -267,6 +267,8 @@ use the public prefix unless they are intentionally part of the stable API.
 - [Security process](docs/security/process.md)
 - [Threat model](docs/security/threat-model.md)
 - [Audit catalog](docs/security/audit-catalog.md)
+- [Audit-to-ASVS mapping](docs/security/standards-mapping.md)
+- [Security policy](SECURITY.md)
 - [Roadmap](docs/roadmap.md)
 - [Decision records](docs/decisions)
 

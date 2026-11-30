@@ -4,7 +4,8 @@
 
 This catalog defines recurring audit goals. Audits may be manual, automated, or
 both. Each audit should record scope, method, findings, severity, disposition,
-and verification evidence.
+and verification evidence. Each audit's coverage is mapped to OWASP ASVS
+5.0.0 requirements in `standards-mapping.md` (ADR 0083).
 
 ## 1. Memory safety audit
 
