@@ -13,6 +13,7 @@
  */
 
 #include "fuzz_support.h"
+#include "fuzz_mutate.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -30,4 +31,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     cfw_fuzz_http_one(data, size, &ctx);
     return 0;
+}
+
+size_t LLVMFuzzerCustomMutator(uint8_t *data, size_t size,
+                               size_t max_size, unsigned int seed)
+{
+    return cfw_fuzz_mutate(data, size, max_size, (uint64_t)seed,
+                           CFW_FUZZ_FAMILY_HTTP);
+}
+
+size_t LLVMFuzzerCustomCrossOver(const uint8_t *d1, size_t s1,
+                               const uint8_t *d2, size_t s2,
+                               uint8_t *out, size_t max_out,
+                               unsigned int seed)
+{
+    return cfw_fuzz_crossover(d1, s1, d2, s2, out, max_out,
+                              (uint64_t)seed, CFW_FUZZ_FAMILY_HTTP);
 }

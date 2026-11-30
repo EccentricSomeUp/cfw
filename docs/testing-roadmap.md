@@ -28,8 +28,12 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   per-family dictionaries (http, ws, uri, multipart, static) and
   `tests/fuzz/run.sh` wires them into `-dict=` runs under libFuzzer,
   with standalone-driver corpus replay on non-Clang toolchains.
-  Remaining: custom mutators that splice valid grammar fragments —
-  valid prefixes with mutated tails reach deeper parser states faster.
+  ~~Remaining: custom mutators that splice valid grammar fragments —
+  valid prefixes with mutated tails reach deeper parser states faster.~~
+  **Done (ADR 0104):** `tests/fuzz/fuzz_mutate.c` ships
+  `LLVMFuzzerCustomMutator`/`CustomCrossOver` for every parser target
+  (all but `crypto`), splicing per-family grammar fragments with
+  parent slices and havoc ops under a deterministic per-seed PRNG.
 - **Per-target coverage reporting.** `-print_coverage` / `llvm-cov` over the
   corpus run to identify unreached parser states, then write targeted seeds
   for those states.

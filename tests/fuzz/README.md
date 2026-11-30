@@ -49,5 +49,16 @@ cmake --preset fuzz && cmake --build --preset fuzz
 tests/fuzz/run.sh [build-dir] [seconds-per-target]
 ```
 
+## Custom mutators
+
+`fuzz_mutate.c` (ADR 0104) provides `LLVMFuzzerCustomMutator` /
+`LLVMFuzzerCustomCrossOver` for every parser target except `crypto`.
+Mutations splice per-family grammar fragments (request lines, headers,
+chunked tokens, WS frame headers, URI/query forms, multipart parts,
+traversal paths) with parent slices and classic havoc ops, so valid
+prefixes with mutated tails reach deep parser states quickly. The
+engine is deterministic per libFuzzer seed and stays within the
+caller's size cap; the standalone corpus driver ignores it.
+
 Crash artifacts land in `build/fuzz-artifacts/`; minimize and add
 them to `corpus/` as regression seeds.

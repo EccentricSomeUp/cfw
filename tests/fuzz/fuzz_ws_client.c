@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "fuzz_mutate.h"
+
 #define CFW_FUZZ_WSC_MAX_INPUT (32u * 1024u)
 #define CFW_FUZZ_WSC_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -313,4 +315,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     cfw_fd_close(&srv.listener);
     return 0;
+}
+
+size_t LLVMFuzzerCustomMutator(uint8_t *data, size_t size,
+                               size_t max_size, unsigned int seed)
+{
+    return cfw_fuzz_mutate(data, size, max_size, (uint64_t)seed,
+                           CFW_FUZZ_FAMILY_WS);
+}
+
+size_t LLVMFuzzerCustomCrossOver(const uint8_t *d1, size_t s1,
+                               const uint8_t *d2, size_t s2,
+                               uint8_t *out, size_t max_out,
+                               unsigned int seed)
+{
+    return cfw_fuzz_crossover(d1, s1, d2, s2, out, max_out,
+                              (uint64_t)seed, CFW_FUZZ_FAMILY_WS);
 }

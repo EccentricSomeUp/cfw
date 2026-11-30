@@ -12,6 +12,15 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Grammar-fragment custom mutators for the libFuzzer targets
+  (ADR 0104): `tests/fuzz/fuzz_mutate.c` implements
+  `LLVMFuzzerCustomMutator`/`LLVMFuzzerCustomCrossOver` for every
+  parser target except `crypto`, splicing per-family grammar
+  fragments (HTTP heads and chunked tokens, response heads, URI,
+  query, multipart, WebSocket frame/UTF-8 forms, static paths) with
+  parent slices and classic havoc ops under a deterministic
+  per-seed PRNG. Deeper parser states are reachable in fuzzing
+  wall-clock time; dictionaries and corpus replay are unchanged.
 - Bounds-checked argv/env configuration helpers (ADR 0103):
   `cfw_config_argv_find` locates `--name value`, `--name=value`, and
   bare-flag forms with exact matching and `--` termination;
