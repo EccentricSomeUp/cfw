@@ -51,10 +51,11 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
 
 - **Chaos integration suite.** *Landed (ADR 0106):* RST mid-request,
   dribble head, half-close, pipelined-then-abort, oversized heads,
-  garbage bytes, and connection-ceiling scenarios in
-  `tests/integration/test_chaos.c`, each with a liveness probe.
-  Remaining: drop packets, EAGAIN storms, slowloris bodies, dribble
-  bodies, and TLS-leg variants.
+  garbage bytes, connection-ceiling, dribble body, slowloris, and
+  RST-during-response scenarios in `tests/integration/test_chaos.c`,
+  each with a liveness probe. Remaining: drop packets (needs a
+  fault-injecting transport or netem), EAGAIN storms, and TLS-leg
+  variants.
 - **Resource-ceiling assertions as tests.** N concurrent connections,
   oversized heads, infinite chunked streams: assert peak RSS and fd count
   stay under documented bounds. The caps already exist; make the *bounds

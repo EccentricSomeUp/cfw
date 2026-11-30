@@ -20,7 +20,7 @@ compatible with the sanitizer presets.
 
 Add `tests/integration/test_chaos.c`, registered in the existing
 `cfw_integration_tests` binary alongside the HTTP client/pipeline/WS
-suites. Seven scenarios, all driven over real loopback TCP:
+suites. Ten scenarios, all driven over real loopback TCP:
 
 - `chaos_rst_mid_request` — partial POST body then abortive close
   (`SO_LINGER {1,0}` on POSIX; plain close elsewhere). The server
@@ -41,6 +41,15 @@ suites. Seven scenarios, all driven over real loopback TCP:
 - `chaos_connection_ceiling` — 12 simultaneous connects against
   `max_connections = 4`; excess conns are refused/dropped and the
   server still answers afterwards.
+- `chaos_dribble_body` — POST body delivered in 61-byte chunks with
+  event-loop steps interleaved; verifies body reassembly across
+  partial reads.
+- `chaos_slowloris` — head trickled past a 300 ms
+  `request_timeout`; the server must cut the conn (send-side EPIPE
+  or EOF/error status) and never answer 200, then keep serving.
+- `chaos_rst_during_response` — abortive close after the request is
+  processed but before/while the response is read; verifies the
+  write-side error path.
 
 Every scenario ends with a liveness probe (`cfw_chaos_expect_ok`):
 a fresh well-formed request must receive `200 OK` + body. The pass

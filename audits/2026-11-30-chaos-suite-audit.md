@@ -42,6 +42,9 @@
 - **Fixed during development:** nonblocking `connect()` left the
   handshake in flight; sends raced it. Switched to the unit-test
   pattern (blocking connect, restore nonblocking) for determinism.
+- **Fixed during development (slowloris):** a mid-dribble send
+  fails with EPIPE once the server enforces `request_timeout` —
+  treated as the desired cut-off signal rather than a test failure.
 - **Oversized-head semantics verified:** the incremental head
   reader returns `CFW_ERROR_INVALID_ARGUMENT` at `max_head_size`
   with no terminator, so the server closes without a response —

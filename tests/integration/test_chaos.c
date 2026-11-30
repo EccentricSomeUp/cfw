@@ -45,7 +45,8 @@ static cfw_status_t cfw_chaos_ok_handler(cfw_request_t *req,
     return CFW_OK;
 }
 
-static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections)
+static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections,
+                           int request_timeout_ms)
 {
     cfw_server_options_t options;
     cfw_dispatch_options_t doptions;
@@ -68,6 +69,11 @@ static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections)
                                               &pattern,
                                               cfw_chaos_ok_handler, NULL),
                        CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&srv->dispatch,
+                                              CFW_HTTP_METHOD_POST,
+                                              &pattern,
+                                              cfw_chaos_ok_handler, NULL),
+                       CFW_OK);
 
     memset(&options, 0, sizeof(options));
     options.host = "127.0.0.1";
@@ -81,10 +87,9 @@ static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections)
     options.max_connections = max_connections;
     options.max_headers = 32;
     options.max_params = 16;
-    /* Short request deadline so dribble/partial-input tests resolve
-     * quickly; keep_alive stays disabled (zero) — chaos conns are
-     * one-shot. */
-    cfw_duration_from_millis(5000, &options.request_timeout);
+    /* keep_alive stays disabled (zero) — chaos conns are one-shot. */
+    cfw_duration_from_millis(request_timeout_ms,
+                             &options.request_timeout);
     CFW_TEST_ASSERT_EQ(cfw_server_init(&srv->server, &options), CFW_OK);
     CFW_TEST_ASSERT_TRUE(cfw_server_port(&srv->server) != 0);
     return 0;
@@ -281,7 +286,7 @@ static int cfw_chaos_test_rst_mid_request(void)
     cfw_chaos_srv srv;
     cfw_fd_t client;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
     CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
                            &srv, &client,
@@ -312,7 +317,7 @@ static int cfw_chaos_test_dribble_head(void)
     intptr_t n;
     int rc = 1;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
     for (i = 0; i < sizeof(req) - 1; i++) {
         size_t sent = 0;
@@ -357,7 +362,7 @@ static int cfw_chaos_test_half_close(void)
     intptr_t n;
     int rc = 1;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
     CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
                            &srv, &client,
@@ -394,7 +399,7 @@ static int cfw_chaos_test_pipelined_then_rst(void)
     cfw_chaos_srv srv;
     cfw_fd_t client;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
     {
         static const char pipelined[] =
             "GET /ok HTTP/1.1\r\nHost: chaos\r\n\r\n"
@@ -426,7 +431,7 @@ static int cfw_chaos_test_oversized_head(void)
     intptr_t n;
     size_t i;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
     memset(big, 'A', sizeof(big) - 1);
     big[0] = 'G';
     memcpy(big + 1, "ET /ok HTTP/1.1\r\nHost: chaos\r\nX-Big: ",
@@ -469,7 +474,7 @@ static int cfw_chaos_test_garbage_bytes(void)
     intptr_t n;
     int rc = 1;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_send_all(&srv, &client, junk,
                                           sizeof(junk) - 1),
@@ -504,7 +509,7 @@ static int cfw_chaos_test_connection_ceiling(void)
     int i;
     int opened = 0;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 4), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 4, 5000), 0);
     for (i = 0; i < 12; i++) {
         if (cfw_chaos_connect(&srv, &clients[i]) == 0) {
             opened++;
@@ -523,6 +528,141 @@ static int cfw_chaos_test_connection_ceiling(void)
     return 0;
 }
 
+/* POST body delivered in small chunks with event-loop steps
+ * interleaved: the server must reassemble the body across partial
+ * reads and still produce a response. */
+static int cfw_chaos_test_dribble_body(void)
+{
+    static const char head[] =
+        "POST /ok HTTP/1.1\r\nHost: chaos\r\n"
+        "Content-Length: 2048\r\n\r\n";
+    static char body[2048];
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+    char response[8192];
+    size_t i;
+    intptr_t n;
+    int rc = 1;
+
+    memset(body, 'x', sizeof(body));
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(&srv, &client, head), 0);
+    for (i = 0; i < sizeof(body); i += 61) {
+        size_t chunk = sizeof(body) - i;
+        if (chunk > 61) {
+            chunk = 61;
+        }
+        CFW_TEST_ASSERT_EQ(
+            cfw_chaos_send_all(&srv, &client, body + i, chunk), 0);
+        if ((i & 255) == 0) {
+            cfw_chaos_pump(&srv, 2);
+        }
+    }
+    n = cfw_chaos_recv(&srv, &client, response,
+                       sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    if (cfw_chaos_contains(response, (size_t)n, "200 OK") &&
+        cfw_chaos_contains(response, (size_t)n, "chaos-ok")) {
+        rc = 0;
+    }
+    cfw_fd_close(&client);
+    cfw_chaos_teardown(&srv);
+    return rc;
+}
+
+/* Slowloris: a head that trickles in slower than the per-request
+ * deadline must be cut off — never answered 200 — while the server
+ * keeps serving other connections. */
+static int cfw_chaos_test_slowloris(void)
+{
+    static const char prefix[] =
+        "GET /ok HTTP/1.1\r\nHost: chaos\r\nX-Slow:";
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+    char response[8192];
+    intptr_t n;
+    int i;
+    int cut_off;
+
+    cut_off = 0;
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 300), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(&srv, &client, prefix), 0);
+    /* Trickle header bytes well past the 300 ms request deadline. The
+     * server may cut the conn mid-dribble — a send error is the
+     * desired outcome, not a test failure. */
+    for (i = 0; i < 40 && !cut_off; i++) {
+        size_t sent = 0;
+        cfw_status_t st;
+        int attempts = 0;
+        do {
+            st = cfw_net_send(&client, "a", 1, &sent);
+            if (st == CFW_OK) {
+                break;
+            }
+            if (st == CFW_ERROR_WOULDBLOCK && ++attempts < 500) {
+                cfw_chaos_step(&srv);
+                cfw_test_sleep_us(100);
+                continue;
+            }
+            cut_off = 1;
+            break;
+        } while (1);
+        if (cut_off) {
+            break;
+        }
+        cfw_chaos_pump(&srv, 1);
+        cfw_test_sleep_us(15000);
+    }
+    /* Give the deadline sweep a chance to fire, then check: the
+     * conn must be closed (EOF) or answered with an error status —
+     * never a 200 for an incomplete request. */
+    cfw_chaos_pump(&srv, 60);
+    n = cfw_chaos_recv(&srv, &client, response,
+                       sizeof(response) - 1);
+    if (cut_off) {
+        /* Send already failed — the conn is dead; nothing more to
+         * assert on this socket. */
+    } else {
+        CFW_TEST_ASSERT_TRUE(n >= 0);
+        if (n > 0) {
+            response[n] = '\0';
+            CFW_TEST_ASSERT_TRUE(
+                !cfw_chaos_contains(response, (size_t)n, "200 OK"));
+        }
+    }
+    cfw_fd_close(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+/* RST while the response may still be in flight: the server must
+ * survive the write-side error and keep serving. */
+static int cfw_chaos_test_rst_during_response(void)
+{
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
+                           &srv, &client,
+                           "GET /ok HTTP/1.1\r\n"
+                           "Host: chaos\r\n\r\n"),
+                       0);
+    /* Let the server process the request, then abort before (or
+     * while) the response is read. */
+    cfw_chaos_pump(&srv, 15);
+    cfw_chaos_rst(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 50), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
 const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_rst_mid_request", cfw_chaos_test_rst_mid_request},
     {"chaos_dribble_head", cfw_chaos_test_dribble_head},
@@ -531,5 +671,8 @@ const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_oversized_head", cfw_chaos_test_oversized_head},
     {"chaos_garbage_bytes", cfw_chaos_test_garbage_bytes},
     {"chaos_connection_ceiling", cfw_chaos_test_connection_ceiling},
+    {"chaos_dribble_body", cfw_chaos_test_dribble_body},
+    {"chaos_slowloris", cfw_chaos_test_slowloris},
+    {"chaos_rst_during_response", cfw_chaos_test_rst_during_response},
     {NULL, NULL},
 };
