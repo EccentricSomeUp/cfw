@@ -37,7 +37,9 @@ struct cfw_ratelimit {
 
 static cfw_rl_slot_t *cfw_rl_slot_at(cfw_ratelimit_t *rl, size_t index)
 {
-    return (cfw_rl_slot_t *)(rl->table + index * rl->stride);
+    /* table is calloc'd (max_align) and stride is a multiple of the
+     * slot alignment, so every slot is properly aligned. */
+    return (cfw_rl_slot_t *)(void *)(rl->table + index * rl->stride);
 }
 
 static unsigned char *cfw_rl_key_at(cfw_rl_slot_t *slot)
@@ -86,7 +88,14 @@ cfw_status_t cfw_ratelimit_create(const cfw_ratelimit_options_t *options,
 
     rl->capacity = options->capacity_entries;
     rl->max_key_size = options->max_key_size;
-    rl->stride = sizeof(cfw_rl_slot_t) + rl->max_key_size;
+    /* Stride must keep every slot aligned for cfw_rl_slot_t access;
+     * calloc returns max_align storage but an unaligned stride would
+     * misalign slots past index 0. */
+    rl->stride =
+        (sizeof(cfw_rl_slot_t) + rl->max_key_size +
+         (size_t)_Alignof(cfw_rl_slot_t) - 1u) /
+        (size_t)_Alignof(cfw_rl_slot_t) *
+        (size_t)_Alignof(cfw_rl_slot_t);
     if (rl->capacity > SIZE_MAX / rl->stride) {
         free(rl);
         return CFW_ERROR_OVERFLOW;
