@@ -19,6 +19,7 @@
 #include <cfw/error_response.h>
 #include <cfw/http1_conn.h>
 #include <cfw/log.h>
+#include <cfw/metrics.h>
 #include <cfw/max_align.h>
 #include <cfw/multipart.h>
 #include <cfw/net.h>

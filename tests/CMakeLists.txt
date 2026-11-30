@@ -71,6 +71,7 @@ add_executable(cfw_unit_tests
     fuzz/fuzz_support.c
     unit/test_log.c
     unit/test_main.c
+    unit/test_metrics.c
     unit/test_multipart.c
     unit/test_net.c
     unit/test_platform.c

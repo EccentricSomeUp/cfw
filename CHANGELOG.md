@@ -32,6 +32,15 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   the monotonic clock, and report `retry_after_ms` on denial.
   Per-instance semantics are documented: SO_REUSEPORT workers keep
   independent tables and no shared store is provided.
+- `cfw/metrics.h`: bounded-cardinality metrics registry (ADR 0082) —
+  `cfw_metrics_create`/`_register`/`_visit` manage counter, gauge,
+  and histogram instruments with validated compile-time-constant
+  names and a fixed capacity (no label API, no dynamic series);
+  `cfw_metrics_http_init`/`_observe` record ~15 fixed-series HTTP
+  instruments (per-method request counters, 4xx/5xx errors, duration
+  histogram, byte totals) intended for the audit hook.
+- ADR 0082 scopes Phase 10 observability: metrics registry,
+  W3C traceparent helpers, audit route-pattern field, ops docs.
 - ADR 0081 scopes the Phase 9 application-facing security primitives
   (session tokens, CSRF helpers, in-memory rate limiting).
 
