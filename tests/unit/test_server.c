@@ -4776,6 +4776,224 @@ static int test_server_tls_sendfile_file_body(void)
     return rc;
 }
 
+/* --- HTTP/2 over TLS (ADR 0089 Phase D, ADR 0110) --- */
+
+typedef struct cfw_test_tls_h2 {
+    cfw_test_server ts;
+    cfw_tls_ctx_t *sctx;
+    cfw_tls_ctx_t *cctx;
+    cfw_tls_conn_t *client;
+    cfw_fd_t raw;
+} cfw_test_tls_h2;
+
+static int cfw_test_tls_h2_setup(cfw_test_tls_h2 *t,
+                                 const char * const *sprotos,
+                                 const char * const *cprotos)
+{
+    cfw_server_options_t options;
+    cfw_dispatch_options_t doptions;
+    cfw_tls_ctx_options_t sopt;
+    cfw_tls_ctx_options_t copt;
+    char cert[512];
+    char key[512];
+    uint16_t port;
+
+    memset(t, 0, sizeof(*t));
+    memset(&sopt, 0, sizeof(sopt));
+    sopt.role = CFW_TLS_SERVER;
+    snprintf(cert, sizeof(cert), "%s/server.crt", CFW_TEST_TLS_DIR);
+    snprintf(key, sizeof(key), "%s/server.key", CFW_TEST_TLS_DIR);
+    sopt.cert_file = cert;
+    sopt.key_file = key;
+    sopt.alpn_protos = sprotos;
+    CFW_TEST_ASSERT_EQ(cfw_tls_ctx_create(&sopt, &t->sctx), CFW_OK);
+
+    memset(&copt, 0, sizeof(copt));
+    copt.role = CFW_TLS_CLIENT;
+    copt.alpn_protos = cprotos;
+    CFW_TEST_ASSERT_EQ(cfw_tls_ctx_create(&copt, &t->cctx), CFW_OK);
+
+    t->ts.arena = cfw_arena_create(32768);
+    CFW_TEST_ASSERT_TRUE(t->ts.arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&t->ts.router, t->ts.arena),
+                       CFW_OK);
+    memset(&doptions, 0, sizeof(doptions));
+    doptions.router = &t->ts.router;
+    doptions.handler = cfw_test_ok_handler;
+    doptions.max_middleware = 4;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&t->ts.dispatch, t->ts.arena,
+                                         &doptions),
+                       CFW_OK);
+    {
+        cfw_strview_t pattern;
+        cfw_strview_from_cstr(&pattern, "/hello");
+        CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(
+                               &t->ts.dispatch, CFW_HTTP_METHOD_GET,
+                               &pattern, cfw_test_ok_handler, NULL),
+                           CFW_OK);
+    }
+    memset(&options, 0, sizeof(options));
+    options.host = "127.0.0.1";
+    options.port = 0;
+    options.backlog = 16;
+    options.dispatch = &t->ts.dispatch;
+    options.http.max_head_size = 8192;
+    options.http.max_body_size = 65536;
+    options.http.max_pending_size = 65536;
+    options.max_out_size = 65536;
+    options.max_connections = 8;
+    options.max_headers = 32;
+    options.max_params = 16;
+    options.tls_ctx = t->sctx;
+    options.http2 = 1;
+    CFW_TEST_ASSERT_EQ(cfw_server_init(&t->ts.server, &options), CFW_OK);
+    port = cfw_server_port(&t->ts.server);
+    CFW_TEST_ASSERT_TRUE(port != 0);
+
+    cfw_fd_init(&t->raw);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&t->raw, port), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_tls_conn_create(t->cctx, cfw_fd_get(&t->raw),
+                                           &t->client),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_handshake(&t->ts.server, t->client),
+                       0);
+    return 0;
+}
+
+static void cfw_test_tls_h2_teardown(cfw_test_tls_h2 *t)
+{
+    if (t->client != NULL) {
+        cfw_tls_conn_destroy(t->client);
+    }
+    cfw_fd_close(&t->raw);
+    cfw_tls_ctx_destroy(t->sctx);
+    cfw_tls_ctx_destroy(t->cctx);
+    if (t->ts.arena != NULL) {
+        cfw_test_server_teardown(&t->ts);
+    }
+}
+
+/* Reads TLS plaintext until at least one full h2 frame header (9
+ * bytes) is buffered or the budget ends. Returns bytes accumulated
+ * (>0) or -1. */
+static intptr_t cfw_test_tls_read_frame(cfw_server_t *server,
+                                        cfw_tls_conn_t *client,
+                                        unsigned char *buffer,
+                                        size_t capacity)
+{
+    size_t got = 0;
+    int i;
+
+    for (i = 0; i < 4000 && got < 9; i++) {
+        size_t done = 0;
+        cfw_status_t st = cfw_tls_read(client, buffer + got,
+                                       capacity - got, &done);
+        if (st == CFW_OK) {
+            if (done == 0) {
+                break;
+            }
+            got += done;
+        } else if (st != CFW_ERROR_WOULDBLOCK) {
+            return -1;
+        }
+        if (!cfw_test_tls_step(server)) {
+            return -1;
+        }
+    }
+    return got > 0 ? (intptr_t)got : -1;
+}
+
+/* Sends the RFC 9113 client preface plus an empty SETTINGS frame. */
+static int cfw_test_tls_h2_send_preface(cfw_test_tls_h2 *t)
+{
+    static const unsigned char preface[24] =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    static const unsigned char settings[9] = {
+        0x00, 0x00, 0x00, CFW_H2_FRAME_SETTINGS,
+        0x00, 0x00, 0x00, 0x00, 0x00};
+    unsigned char packet[64];
+
+    memcpy(packet, preface, sizeof(preface));
+    memcpy(packet + sizeof(preface), settings, sizeof(settings));
+    return cfw_test_tls_write_all_len(
+        &t->ts.server, t->client, packet,
+        sizeof(preface) + sizeof(settings));
+}
+
+/* The server's first h2 frame must be its SETTINGS (queued at conn
+ * init, before the ACK for the client's SETTINGS). */
+static int cfw_test_tls_h2_expect_settings(cfw_test_tls_h2 *t)
+{
+    unsigned char buf[256];
+    intptr_t n;
+
+    n = cfw_test_tls_read_frame(&t->ts.server, t->client, buf,
+                                sizeof(buf));
+    CFW_TEST_ASSERT_TRUE(n >= 9);
+    CFW_TEST_ASSERT_EQ(buf[3], CFW_H2_FRAME_SETTINGS);
+    CFW_TEST_ASSERT_EQ(buf[4] & 0x01u, 0); /* not a SETTINGS ACK */
+    return 0;
+}
+
+/* TLS with no ALPN on either side: the client opens with the h2
+ * preface and the server must sniff it (ADR 0110). */
+static int test_server_tls_h2_prior_knowledge(void)
+{
+    cfw_test_tls_h2 t;
+    cfw_strview_t proto;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_h2_setup(&t, NULL, NULL), 0);
+    CFW_TEST_ASSERT_EQ(cfw_tls_conn_alpn(t.client, &proto), CFW_OK);
+    CFW_TEST_ASSERT_EQ(proto.size, 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_h2_send_preface(&t), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_h2_expect_settings(&t), 0);
+    cfw_test_tls_h2_teardown(&t);
+    return 0;
+}
+
+/* Same sniff with an HTTP/1.1 client: the consumed preface-candidate
+ * bytes must replay to the HTTP/1 reader unchanged (ADR 0110). */
+static int test_server_tls_h2_prior_knowledge_fallback(void)
+{
+    cfw_test_tls_h2 t;
+    char response[8192];
+    intptr_t n;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_h2_setup(&t, NULL, NULL), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_write_all(
+                           &t.ts.server, t.client,
+                           "GET /hello HTTP/1.1\r\n"
+                           "Host: t\r\n\r\n"),
+                       0);
+    n = cfw_test_tls_read_until(&t.ts.server, t.client, response,
+                                sizeof(response), "srv-ok");
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "HTTP/1.1 200 OK"));
+    cfw_test_tls_h2_teardown(&t);
+    return 0;
+}
+
+/* ALPN "h2" still selects HTTP/2 at handshake time, before any
+ * preface bytes arrive (ADR 0089 Phase D regression cover). */
+static int test_server_tls_h2_alpn(void)
+{
+    static const char * const sprotos[] = {"h2", "http/1.1", NULL};
+    static const char * const cprotos[] = {"h2", NULL};
+    cfw_test_tls_h2 t;
+    cfw_strview_t proto;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_h2_setup(&t, sprotos, cprotos), 0);
+    CFW_TEST_ASSERT_EQ(cfw_tls_conn_alpn(t.client, &proto), CFW_OK);
+    CFW_TEST_ASSERT_EQ(proto.size, 2);
+    CFW_TEST_ASSERT_EQ(memcmp(proto.data, "h2", 2), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_h2_send_preface(&t), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_tls_h2_expect_settings(&t), 0);
+    cfw_test_tls_h2_teardown(&t);
+    return 0;
+}
+
 #endif /* CFW_HAVE_TLS */
 
 
@@ -5894,6 +6112,11 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_tls_detect_mixed", test_server_tls_detect_mixed},
     {"server_tls_sendfile_file_body",
      test_server_tls_sendfile_file_body},
+    {"server_tls_h2_prior_knowledge",
+     test_server_tls_h2_prior_knowledge},
+    {"server_tls_h2_prior_knowledge_fallback",
+     test_server_tls_h2_prior_knowledge_fallback},
+    {"server_tls_h2_alpn", test_server_tls_h2_alpn},
 #endif
     {NULL, NULL},
 };

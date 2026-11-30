@@ -301,9 +301,11 @@ typedef struct cfw_server_options {
     /* HTTP/2 server support (ADR 0089 Phase D); zero disables and
      * preserves pure HTTP/1.x behavior. When nonzero, each accepted
      * connection negotiates its protocol once: TLS connections use
-     * the ALPN result ("h2" selects HTTP/2, anything else HTTP/1.x —
-     * configure "h2" in cfw_tls_ctx_options_t.alpn_protos to enable
-     * it), and cleartext connections are sniffed for the HTTP/2
+     * the ALPN result ("h2" selects HTTP/2, an explicit non-"h2"
+     * result selects HTTP/1.x, and an empty result falls through to
+     * the HTTP/2 preface sniff — ADR 0110; configure "h2" in
+     * cfw_tls_ctx_options_t.alpn_protos to enable it), and cleartext
+     * connections are sniffed for the HTTP/2
      * client preface (prior-knowledge h2c) or a valid HTTP/1.1
      * `Upgrade: h2c` request (ADR 0109). HTTP/2 requests run
      * the same dispatch pipeline via cfw_http2_app; per-request audit

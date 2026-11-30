@@ -12,6 +12,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- TLS prior-knowledge HTTP/2 without ALPN (ADR 0110): with
+  `cfw_server_options_t.http2` enabled, a TLS connection whose
+  handshake completes with no ALPN result is no longer committed to
+  HTTP/1.x — the server consumes up to the 24-byte client preface
+  through the TLS session and replays it to whichever protocol wins,
+  so prior-knowledge h2 over TLS now works when ALPN is unconfigured
+  or unsupported. Explicit non-"h2" ALPN results still select HTTP/1.x.
 - h2c HTTP/1.1 Upgrade support (ADR 0109): when `cfw_server_options_t.http2`
   is enabled, a valid `Upgrade: h2c` request now receives a
   `101 Switching Protocols` and continues as HTTP/2 stream 1, with the

@@ -228,6 +228,15 @@ struct cfw_server_conn {
     int h2c_upgrade;
     int h2c_switch;
     cfw_buffer_t h2c_settings;
+    /* TLS prior-knowledge sniff (ADR 0110): tls_sniff marks the
+     * post-handshake preface check for TLS conns whose ALPN result is
+     * empty; tls_prefix holds up to 24 consumed-but-uncommitted bytes
+     * replayed through conn->transport.read to whichever protocol
+     * wins the decision. */
+    int tls_sniff;
+    unsigned char tls_prefix[24];
+    size_t tls_prefix_len;
+    size_t tls_prefix_pos;
     cfw_server_t *server;
     intptr_t handle;
     cfw_server_conn_t *next;
@@ -410,18 +419,34 @@ static void cfw_server_update_listener(cfw_server_t *server)
 }
 
 /* TLS transport callbacks (ADR 0058): cfw_tls_read/cfw_tls_write
- * already match the cfw_http1_transport_t signature modulo the
- * leading conn pointer, so these are thin adapters. */
+ * match the cfw_http1_transport_t signature modulo the leading conn
+ * pointer, which also lets the read path replay bytes consumed by the
+ * ADR 0110 preface sniff before touching the TLS session. */
 static cfw_status_t cfw_server_tls_read(void *user, void *buf,
                                         size_t size, size_t *done)
 {
-    return cfw_tls_read((cfw_tls_conn_t *)user, buf, size, done);
+    cfw_server_conn_t *conn = user;
+    size_t avail = conn->tls_prefix_len - conn->tls_prefix_pos;
+
+    if (avail != 0) {
+        size_t n = avail < size ? avail : size;
+        memcpy(buf, conn->tls_prefix + conn->tls_prefix_pos, n);
+        conn->tls_prefix_pos += n;
+        if (conn->tls_prefix_pos == conn->tls_prefix_len) {
+            conn->tls_prefix_len = 0;
+            conn->tls_prefix_pos = 0;
+        }
+        *done = n;
+        return CFW_OK;
+    }
+    return cfw_tls_read(conn->tls, buf, size, done);
 }
 
 static cfw_status_t cfw_server_tls_write(void *user, const void *data,
                                          size_t size, size_t *done)
 {
-    return cfw_tls_write((cfw_tls_conn_t *)user, data, size, done);
+    cfw_server_conn_t *conn = user;
+    return cfw_tls_write(conn->tls, data, size, done);
 }
 
 /* Attaches a TLS session to an initialized connection (ADR 0058):
@@ -436,7 +461,7 @@ static cfw_status_t cfw_server_conn_attach_tls(cfw_server_t *server,
     if (st != CFW_OK) {
         return st;
     }
-    conn->transport.user = conn->tls;
+    conn->transport.user = conn;
     conn->transport.read = cfw_server_tls_read;
     conn->transport.write = cfw_server_tls_write;
     conn->http.transport = &conn->transport;
@@ -545,6 +570,9 @@ static cfw_status_t cfw_server_conn_start_h2(cfw_server_t *server,
     cfw_http1_conn_free(&conn->http);
     conn->proto_unknown = 0;
     conn->h2c_sniff = 0;
+    conn->tls_sniff = 0;
+    /* tls_prefix is left intact: the h2 conn reads the replayed
+     * preface bytes through conn->transport before live TLS data. */
     return CFW_OK;
 }
 
@@ -654,6 +682,48 @@ static int cfw_server_h2c_decide(cfw_server_t *server,
     }
     if (k < sizeof(buf)) {
         return 0; /* valid prefix so far; wait for the rest */
+    }
+    if (cfw_server_conn_start_h2(server, conn) != CFW_OK) {
+        conn->dead = 1;
+    }
+    return 1;
+}
+
+/* TLS prior-knowledge decision (ADR 0110): with http2 enabled and an
+ * empty ALPN result the client may still open with the h2 preface.
+ * TLS cannot peek, so up to 24 bytes are consumed into tls_prefix and
+ * replayed to whichever protocol wins through conn->transport.read.
+ * Returns 1 when the decision is final, 0 when more bytes are needed. */
+static int cfw_server_tls_preface_decide(cfw_server_t *server,
+                                         cfw_server_conn_t *conn)
+{
+    static const unsigned char preface[24] =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    cfw_status_t st;
+    size_t n;
+
+    while (conn->tls_prefix_len < sizeof(preface)) {
+        n = 0;
+        st = cfw_tls_read(conn->tls,
+                          conn->tls_prefix + conn->tls_prefix_len,
+                          sizeof(preface) - conn->tls_prefix_len, &n);
+        conn->tls_prefix_len += n;
+        if (conn->tls_prefix_len != 0 &&
+            memcmp(conn->tls_prefix, preface,
+                   conn->tls_prefix_len) != 0) {
+            /* Plain HTTP/1.x: the consumed bytes replay through the
+             * transport read ahead of any new TLS records. */
+            conn->tls_sniff = 0;
+            conn->proto_unknown = 0;
+            return 1;
+        }
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            return 0;
+        }
+        if (st != CFW_OK || n == 0) {
+            conn->dead = 1;
+            return 1;
+        }
     }
     if (cfw_server_conn_start_h2(server, conn) != CFW_OK) {
         conn->dead = 1;
@@ -2139,18 +2209,32 @@ static void cfw_server_service_conn(cfw_server_t *server,
      * the bytes — the peek above consumed nothing. */
     if (conn->proto_unknown) {
         if (conn->tls != NULL) {
-            /* Reaching here means the handshake completed (the gate
-             * above returns early otherwise): ALPN decides once. */
-            cfw_strview_t alpn;
-            memset(&alpn, 0, sizeof(alpn));
-            if (cfw_tls_conn_alpn(conn->tls, &alpn) == CFW_OK &&
-                alpn.size == 2 && alpn.data != NULL &&
-                alpn.data[0] == 'h' && alpn.data[1] == '2') {
-                if (cfw_server_conn_start_h2(server, conn) != CFW_OK) {
-                    conn->dead = 1;
+            if (!conn->tls_sniff) {
+                /* Reaching here means the handshake completed (the
+                 * gate above returns early otherwise): ALPN decides
+                 * once, except that an empty result stays undecided —
+                 * the client may still open with the h2 preface
+                 * (ADR 0110). */
+                cfw_strview_t alpn;
+                cfw_status_t ast;
+                memset(&alpn, 0, sizeof(alpn));
+                ast = cfw_tls_conn_alpn(conn->tls, &alpn);
+                if (ast == CFW_OK && alpn.size == 2 &&
+                    alpn.data != NULL && alpn.data[0] == 'h' &&
+                    alpn.data[1] == '2') {
+                    if (cfw_server_conn_start_h2(server, conn) !=
+                        CFW_OK) {
+                        conn->dead = 1;
+                    }
+                } else if (ast == CFW_OK && alpn.size == 0) {
+                    conn->tls_sniff = 1;
+                } else {
+                    conn->proto_unknown = 0;
                 }
-            } else {
-                conn->proto_unknown = 0;
+            }
+            if (conn->proto_unknown && conn->tls_sniff &&
+                (events & (CFW_POLL_IN | CFW_POLL_ERR | CFW_POLL_HUP))) {
+                (void)cfw_server_tls_preface_decide(server, conn);
             }
         } else if (conn->h2c_sniff) {
             if (events & (CFW_POLL_IN | CFW_POLL_ERR | CFW_POLL_HUP)) {
