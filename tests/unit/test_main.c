@@ -42,6 +42,7 @@ extern const cfw_test_case cfw_test_sync_cases[];
 extern const cfw_test_case cfw_test_thread_cases[];
 extern const cfw_test_case cfw_test_time_cases[];
 extern const cfw_test_case cfw_test_tls_cases[];
+extern const cfw_test_case cfw_test_trace_cases[];
 extern const cfw_test_case cfw_test_uri_cases[];
 extern const cfw_test_case cfw_test_validate_cases[];
 extern const cfw_test_case cfw_test_version_cases[];
@@ -90,6 +91,7 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"thread", cfw_test_thread_cases},
     {"time", cfw_test_time_cases},
     {"tls", cfw_test_tls_cases},
+    {"trace", cfw_test_trace_cases},
     {"uri", cfw_test_uri_cases},
     {"validate", cfw_test_validate_cases},
     {"version", cfw_test_version_cases},

@@ -39,6 +39,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `cfw_metrics_http_init`/`_observe` record ~15 fixed-series HTTP
   instruments (per-method request counters, 4xx/5xx errors, duration
   histogram, byte totals) intended for the audit hook.
+- `cfw/trace.h`: W3C Trace Context `traceparent` helpers (ADR 0082) —
+  `cfw_traceparent_parse`/`_format`/`_is_valid`/`_generate` validate,
+  render, and mint version-00 trace context for application-layer
+  propagation (pairs with `cfw_http_client` outbound headers and the
+  ADR 0079 request ID).
 - ADR 0082 scopes Phase 10 observability: metrics registry,
   W3C traceparent helpers, audit route-pattern field, ops docs.
 - ADR 0081 scopes the Phase 9 application-facing security primitives

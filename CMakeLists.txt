@@ -107,6 +107,7 @@ set(CFW_SOURCES
     src/cfw/thread.c
     src/cfw/time.c
     src/cfw/tls.c
+    src/cfw/trace.c
     src/cfw/uri.c
     src/cfw/validate.c
     src/cfw/version.c

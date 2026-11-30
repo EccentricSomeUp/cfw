@@ -91,6 +91,7 @@ add_executable(cfw_unit_tests
     unit/test_sync.c
     unit/test_thread.c
     unit/test_tls.c
+    unit/test_trace.c
     unit/test_uri.c
     unit/test_validate.c
     unit/test_ws.c
