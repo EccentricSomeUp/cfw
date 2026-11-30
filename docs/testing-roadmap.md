@@ -35,9 +35,12 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   `LLVMFuzzerCustomMutator`/`CustomCrossOver` for every parser target
   (all but `crypto`), splicing per-family grammar fragments with
   parent slices and havoc ops under a deterministic per-seed PRNG.
-- **Per-target coverage reporting.** `-print_coverage` / `llvm-cov` over the
-  corpus run to identify unreached parser states, then write targeted seeds
-  for those states.
+- **Per-target coverage reporting.** *Landed:* `scripts/cfw-fuzz-coverage.sh`
+  replays the corpus through every libFuzzer target with
+  `-runs=0 -print_coverage=1` and reports per-target src/cfw
+  function/edge coverage (`VERBOSE=1` lists uncovered functions);
+  wired as the `fuzz-coverage` CI job with a text artifact. Remaining:
+  triage the uncovered lists into targeted seeds.
 - **Differential fuzzing — highest-value upgrade.** *Wire-level oracle
   landed:* `tests/differential/http1_diff.py` replays `tests/fuzz/corpus`
   byte streams against `cfw_example_catch_all_server` (200 for every

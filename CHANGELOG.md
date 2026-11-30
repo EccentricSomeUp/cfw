@@ -21,6 +21,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 - `examples/catch_all_server.c`: serves 200 "ok" to every parseable
   request regardless of method or path; doubles as the cfw endpoint
   for the differential oracle.
+- `scripts/cfw-fuzz-coverage.sh` + `fuzz-coverage` CI job: replays the
+  seed corpus through every libFuzzer target with
+  `-print_coverage=1` and reports per-target src/cfw function/edge
+  coverage, identifying parser states the corpus does not reach.
+- `scripts/cfw-test-map.sh`: maps changed paths to the narrowest
+  suggested test commands (unit filters, security/integration
+  binaries, fuzz replay, differential oracle) for inner-loop
+  verification.
 - Audit-catalog coverage map (`tests/audit-map.txt` +
   `scripts/cfw-audit-check.sh` + `audit-map` CI job): every numbered
   audit in `docs/security/audit-catalog.md` must map to at least one

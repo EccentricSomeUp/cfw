@@ -174,6 +174,35 @@ jobs:
           if [ -n "$dict" ]; then args="$args -dict=$dict"; fi
           ./build/fuzz/tests/cfw_fuzz_${{ matrix.target }} $args tests/fuzz/corpus
 
+  # Per-target corpus coverage (testing roadmap): replays the seed
+  # corpus through every libFuzzer target with -print_coverage=1 and
+  # reports which src/cfw functions/edges each target reaches.
+  # Reporting only — no thresholds; VERBOSE=1 lists uncovered funcs.
+  fuzz-coverage:
+    name: fuzz corpus coverage
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure fuzz preset
+        run: cmake --preset fuzz
+
+      - name: Build all fuzz targets
+        run: cmake --build --preset fuzz
+
+      - name: Report per-target corpus coverage
+        run: scripts/cfw-fuzz-coverage.sh build/fuzz | tee build/fuzz-coverage.txt
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-coverage
+          path: build/fuzz-coverage.txt
+          if-no-files-found: warn
+
   # Windows corpus replay (ADR 0077): no libFuzzer on MSVC, so the fuzz
   # preset builds the standalone driver binaries; this job replays the
   # seed corpus through every target under ASan.
