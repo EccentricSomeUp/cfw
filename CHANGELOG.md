@@ -12,6 +12,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `cfw/http_proxy.h`: L7 HTTP/1.1 reverse proxy (ADR 0096) —
+  `cfw_http_proxy_t` accepts downstream HTTP/1.1 connections via
+  `cfw_http1_conn_t`, forwards requests through a shared
+  `cfw_http_async_client_t` to a round-robin upstream table
+  (cleartext or TLS per upstream), rewrites hop-by-hop headers both
+  ways, injects `X-Forwarded-For`, and relays responses with
+  backpressure-bounded writes. Request bodies are buffered up to
+  `max_request_body_size` (413 beyond); responses are buffered up to
+  the async client's `max_body_size`. Upstream failures yield 502.
+  v1 scope: no streaming bodies, no Upgrade/WebSocket passthrough,
+  HTTP/1.1 only on both legs.
 - Opt-in keep-alive pooling for `cfw_http_async_client_t` (ADR 0095):
   `options.keep_alive` sends `Connection: keep-alive` and returns
   cleanly completed connections to a bounded idle pool

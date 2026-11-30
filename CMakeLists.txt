@@ -90,6 +90,7 @@ set(CFW_SOURCES
     src/cfw/http1_conn.c
     src/cfw/http_async.c
     src/cfw/http_client.c
+    src/cfw/http_proxy.c
     src/cfw/http2_app.c
     src/cfw/http2_conn.c
     src/cfw/http2_frame.c

@@ -1,0 +1,1353 @@
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+
+#include "private/platform_detect.h"
+
+#include <cfw/http_proxy.h>
+
+#include <cfw/buffer.h>
+#include <cfw/fd.h>
+#include <cfw/http1_conn.h>
+#include <cfw/net.h>
+#include <cfw/pollset.h>
+#include <cfw/strview.h>
+#include <cfw/time.h>
+
+#if CFW_PLATFORM_WINDOWS
+    #include <winsock2.h>
+#else
+    #include <sys/socket.h>
+#endif
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Same pattern as cfw_atomic_int in cfw/server.h: std::atomic<int> is
+ * layout-compatible for C++ consumers. */
+#ifdef __cplusplus
+    #include <atomic>
+    typedef std::atomic<int> cfw_hp_stop_flag_t;
+#else
+    #include <stdatomic.h>
+    typedef atomic_int cfw_hp_stop_flag_t;
+#endif
+
+#define CFW_HP_MAX_EVENTS 128u
+#define CFW_HP_DEFAULT_MAX_CONNECTIONS 128u
+#define CFW_HP_DEFAULT_MAX_REQUEST_BODY (1024u * 1024u)
+#define CFW_HP_DEFAULT_OUT_BUFFER (256u * 1024u)
+#define CFW_HP_DEFAULT_HEAD_SIZE 16384u
+#define CFW_HP_DEFAULT_PENDING_SIZE (256u * 1024u)
+#define CFW_HP_DEFAULT_IDLE_TIMEOUT_MS 30000LL
+#define CFW_HP_DEFAULT_STEP_QUANTUM_MS 10LL
+#define CFW_HP_MAX_UPSTREAMS 64u
+#define CFW_HP_LISTENER_TOKEN ((void *)(intptr_t)1)
+#define CFW_HP_CONN_TOKEN ((void *)(intptr_t)2)
+
+typedef enum {
+    CFW_HP_FREE = 0,
+    /* Waiting for / consuming request events; no upstream request. */
+    CFW_HP_READING,
+    /* Request forwarded; waiting for the async done callback. */
+    CFW_HP_UPSTREAM,
+    /* Downstream conn died while upstream was in flight; the slot is
+     * retained only so the done callback can release staging. */
+    CFW_HP_ORPHAN,
+    /* Response buffered; draining the output queue. */
+    CFW_HP_WRITING,
+    /* Response fully accepted for write; close after drain. */
+    CFW_HP_DONE_CLOSE
+} cfw_hp_state_t;
+
+typedef struct cfw_hp_conn {
+    cfw_http_proxy_t *proxy;
+    cfw_http1_conn_t http;
+    cfw_hp_state_t state;
+    int used;
+    intptr_t poll_handle;
+    int poll_registered;
+    cfw_addr_t peer;
+    char peer_text[48];
+    int have_peer_text;
+    int req_keep_alive;
+    cfw_timepoint_t last_active;
+    /* Request staging, valid from HEAD until the done callback. */
+    cfw_http_method_t method;
+    cfw_http_version_t req_version;
+    int head_staged;
+    char *target;
+    cfw_http_header_t *headers;
+    size_t header_count;
+    char *hdr_mem;
+    size_t hdr_mem_size;
+    cfw_buffer_t req_body;
+    /* Response: serialized head + body, drained from resp_pos. */
+    cfw_buffer_t resp;
+    size_t resp_pos;
+    size_t upstream_idx;
+} cfw_hp_conn_t;
+
+struct cfw_hp_upstream {
+    cfw_addr_t addr;
+    char *host;
+    cfw_tls_ctx_t *tls_ctx;
+};
+
+struct cfw_http_proxy {
+    cfw_pollset_t *pollset;
+    cfw_fd_t listener;
+    int listening;
+    int listener_registered;
+    cfw_hp_conn_t *conns;
+    size_t max_connections;
+    size_t conn_count;
+    struct cfw_hp_upstream *upstreams;
+    size_t upstream_count;
+    size_t next_upstream;
+    cfw_http_async_client_t *client;
+    cfw_http_async_options_t client_options;
+    uint64_t max_request_body_size;
+    size_t out_buffer_size;
+    cfw_http1_server_options_t http_opts;
+    cfw_duration_t idle_timeout;
+    cfw_duration_t step_quantum;
+    uint16_t port;
+    cfw_hp_stop_flag_t stopping;
+};
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+/* Case-insensitive strview == C-string compare. */
+static int cfw_hp_name_is(const cfw_strview_t *sv, const char *lit)
+{
+    size_t i;
+    size_t n = strlen(lit);
+    if (sv->size != n || sv->data == NULL) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        unsigned char a = (unsigned char)sv->data[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (unsigned char)(a - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Case-insensitive strview == strview compare. */
+static int cfw_hp_sv_eq_nocase(const cfw_strview_t *a,
+                               const cfw_strview_t *b)
+{
+    size_t i;
+    if (a->size != b->size) {
+        return 0;
+    }
+    if (a->size == 0) {
+        return 1;
+    }
+    if (a->data == NULL || b->data == NULL) {
+        return 0;
+    }
+    for (i = 0; i < a->size; i++) {
+        unsigned char x = (unsigned char)a->data[i];
+        unsigned char y = (unsigned char)b->data[i];
+        if (x >= 'A' && x <= 'Z') {
+            x = (unsigned char)(x - 'A' + 'a');
+        }
+        if (y >= 'A' && y <= 'Z') {
+            y = (unsigned char)(y - 'A' + 'a');
+        }
+        if (x != y) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Hop-by-hop + framework-managed headers stripped from forwarded
+ * requests (same managed set the async client enforces, plus
+ * X-Forwarded-For which is synthesized). */
+static int cfw_hp_strip_request_header(const cfw_strview_t *name)
+{
+    static const char *const names[] = {
+        "host", "user-agent", "content-length", "connection",
+        "keep-alive", "proxy-connection", "proxy-authenticate",
+        "proxy-authorization", "transfer-encoding", "upgrade",
+        "te", "trailer", "expect", "x-forwarded-for",
+    };
+    size_t i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (cfw_hp_name_is(name, names[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Hop-by-hop headers stripped from proxied responses.
+ * content-length and host are handled separately. */
+static int cfw_hp_strip_response_header(const cfw_strview_t *name)
+{
+    static const char *const names[] = {
+        "connection", "keep-alive", "proxy-authenticate",
+        "proxy-authorization", "transfer-encoding", "upgrade",
+        "te", "trailer",
+    };
+    size_t i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (cfw_hp_name_is(name, names[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* True when `name` appears as a comma-separated token in any
+ * Connection header value within the header `block`. */
+static int cfw_hp_is_connection_token(const cfw_strview_t *block,
+                                      const cfw_strview_t *name)
+{
+    size_t cursor = 0;
+    int done = 0;
+    cfw_http_header_t h;
+    while (cfw_http_headers_next(block, &cursor, &h, &done) == CFW_OK &&
+           !done) {
+        size_t i;
+        if (!cfw_hp_name_is(&h.name, "connection")) {
+            continue;
+        }
+        i = 0;
+        while (i < h.value.size) {
+            size_t start;
+            size_t end;
+            cfw_strview_t tok;
+            while (i < h.value.size &&
+                   (h.value.data[i] == ' ' || h.value.data[i] == '\t')) {
+                i++;
+            }
+            start = i;
+            while (i < h.value.size && h.value.data[i] != ',') {
+                i++;
+            }
+            end = i;
+            while (end > start &&
+                   (h.value.data[end - 1] == ' ' ||
+                    h.value.data[end - 1] == '\t')) {
+                end--;
+            }
+            if (i < h.value.size) {
+                i++; /* consume comma */
+            }
+            if (end <= start) {
+                continue;
+            }
+            tok.data = h.value.data + start;
+            tok.size = end - start;
+            if (cfw_hp_sv_eq_nocase(&tok, name)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Connection staging lifecycle                                         */
+/* ------------------------------------------------------------------ */
+
+static void cfw_hp_conn_clear_request(cfw_hp_conn_t *conn)
+{
+    free(conn->target);
+    conn->target = NULL;
+    free(conn->headers);
+    conn->headers = NULL;
+    conn->header_count = 0;
+    free(conn->hdr_mem);
+    conn->hdr_mem = NULL;
+    conn->hdr_mem_size = 0;
+    conn->head_staged = 0;
+    cfw_buffer_clear(&conn->req_body);
+}
+
+static void cfw_hp_conn_clear_response(cfw_hp_conn_t *conn)
+{
+    cfw_buffer_clear(&conn->resp);
+    conn->resp_pos = 0;
+}
+
+/* Frees everything a used connection owns, drops its pollset
+ * registration, and returns the slot to the free list. Per-slot
+ * buffers stay allocated for reuse; they are freed at destroy. */
+static void cfw_hp_conn_release(cfw_hp_conn_t *conn)
+{
+    if (conn->proxy != NULL && conn->poll_registered) {
+        (void)cfw_pollset_remove(conn->proxy->pollset,
+                                 conn->poll_handle);
+        conn->poll_registered = 0;
+    }
+    cfw_http1_conn_free(&conn->http);
+    free(conn->target);
+    conn->target = NULL;
+    free(conn->headers);
+    conn->headers = NULL;
+    conn->header_count = 0;
+    free(conn->hdr_mem);
+    conn->hdr_mem = NULL;
+    conn->hdr_mem_size = 0;
+    conn->head_staged = 0;
+    conn->req_keep_alive = 0;
+    conn->have_peer_text = 0;
+    cfw_buffer_clear(&conn->req_body);
+    cfw_buffer_clear(&conn->resp);
+    conn->resp_pos = 0;
+    if (conn->used && conn->proxy != NULL) {
+        conn->proxy->conn_count--;
+    }
+    conn->state = CFW_HP_FREE;
+    conn->used = 0;
+}
+
+static void cfw_hp_conn_close(cfw_hp_conn_t *conn)
+{
+    cfw_hp_conn_release(conn);
+}
+
+static cfw_hp_conn_t *cfw_hp_conn_alloc(cfw_http_proxy_t *proxy)
+{
+    size_t i;
+    for (i = 0; i < proxy->max_connections; i++) {
+        if (!proxy->conns[i].used) {
+            return &proxy->conns[i];
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Request staging: copy + filter the downstream request head           */
+/* ------------------------------------------------------------------ */
+
+static cfw_status_t cfw_hp_stage_request(cfw_hp_conn_t *conn,
+                                         const cfw_http1_event_t *event)
+{
+    const cfw_http_request_head_t *head = &event->head;
+    const cfw_http_request_line_t *line = &head->request_line;
+    size_t cursor = 0;
+    int done = 0;
+    cfw_http_header_t h;
+    size_t count = 0;
+    size_t mem_size = 0;
+    cfw_strview_t xff_value = {0};
+    int have_xff = 0;
+    size_t pos;
+    size_t idx;
+
+    conn->method = line->method;
+    conn->req_version = line->version;
+
+    conn->target = malloc(line->target.size + 1u);
+    if (conn->target == NULL) {
+        return CFW_ERROR_NOMEM;
+    }
+    memcpy(conn->target, line->target.data, line->target.size);
+    conn->target[line->target.size] = '\0';
+
+    /* Pass 1: count kept headers, measure backing storage, capture
+     * any existing X-Forwarded-For value. */
+    while (cfw_http_headers_next(&head->headers, &cursor, &h, &done) ==
+               CFW_OK &&
+           !done) {
+        if (cfw_hp_name_is(&h.name, "x-forwarded-for")) {
+            xff_value = h.value;
+            have_xff = 1;
+            continue;
+        }
+        if (cfw_hp_strip_request_header(&h.name) ||
+            cfw_hp_is_connection_token(&head->headers, &h.name)) {
+            continue;
+        }
+        if (h.name.size > SIZE_MAX - h.value.size - 2u ||
+            mem_size > SIZE_MAX - h.name.size - h.value.size - 2u) {
+            return CFW_ERROR_OVERFLOW;
+        }
+        count++;
+        mem_size += h.name.size + h.value.size + 2u;
+    }
+
+    /* Synthesized X-Forwarded-For appended last: existing value +
+     * ", " + peer, or the peer address alone. */
+    {
+        const char *peer = conn->have_peer_text ? conn->peer_text : "";
+        size_t peer_len = strlen(peer);
+        size_t xff_len = peer_len + (have_xff ? xff_value.size + 2u : 0u);
+        if (15u > SIZE_MAX - xff_len ||
+            mem_size > SIZE_MAX - 15u - xff_len - 1u) {
+            return CFW_ERROR_OVERFLOW;
+        }
+        mem_size += 15u + xff_len + 1u;
+        count++;
+    }
+
+    conn->header_count = count;
+    conn->hdr_mem_size = mem_size;
+    if (count != 0) {
+        conn->headers = calloc(count, sizeof(*conn->headers));
+        conn->hdr_mem = malloc(mem_size);
+        if (conn->headers == NULL || conn->hdr_mem == NULL) {
+            return CFW_ERROR_NOMEM;
+        }
+    }
+
+    /* Pass 2: copy kept headers, then the synthesized XFF. */
+    pos = 0;
+    idx = 0;
+    cursor = 0;
+    done = 0;
+    while (cfw_http_headers_next(&head->headers, &cursor, &h, &done) ==
+               CFW_OK &&
+           !done) {
+        char *name_dst;
+        char *val_dst;
+        if (cfw_hp_name_is(&h.name, "x-forwarded-for") ||
+            cfw_hp_strip_request_header(&h.name) ||
+            cfw_hp_is_connection_token(&head->headers, &h.name)) {
+            continue;
+        }
+        name_dst = conn->hdr_mem + pos;
+        memcpy(name_dst, h.name.data, h.name.size);
+        pos += h.name.size;
+        val_dst = conn->hdr_mem + pos;
+        memcpy(val_dst, h.value.data, h.value.size);
+        pos += h.value.size;
+        conn->headers[idx].name.data = name_dst;
+        conn->headers[idx].name.size = h.name.size;
+        conn->headers[idx].value.data = val_dst;
+        conn->headers[idx].value.size = h.value.size;
+        idx++;
+    }
+    {
+        static const char xff_name[] = "x-forwarded-for";
+        const char *peer = conn->have_peer_text ? conn->peer_text : "";
+        char *name_dst = conn->hdr_mem + pos;
+        char *val_dst;
+        memcpy(name_dst, xff_name, sizeof(xff_name) - 1u);
+        pos += sizeof(xff_name) - 1u;
+        val_dst = conn->hdr_mem + pos;
+        if (have_xff) {
+            memcpy(val_dst, xff_value.data, xff_value.size);
+            pos += xff_value.size;
+            memcpy(conn->hdr_mem + pos, ", ", 2u);
+            pos += 2u;
+        }
+        memcpy(conn->hdr_mem + pos, peer, strlen(peer));
+        pos += strlen(peer);
+        conn->headers[idx].name.data = name_dst;
+        conn->headers[idx].name.size = sizeof(xff_name) - 1u;
+        conn->headers[idx].value.data = val_dst;
+        conn->headers[idx].value.size = pos - (size_t)(val_dst -
+                                                    conn->hdr_mem);
+        idx++;
+    }
+    conn->head_staged = 1;
+    return CFW_OK;
+}
+
+static void cfw_hp_update_interest(cfw_http_proxy_t *proxy,
+                                   cfw_hp_conn_t *conn);
+
+/* ------------------------------------------------------------------ */
+/* Response serialization                                               */
+/* ------------------------------------------------------------------ */
+
+static cfw_status_t cfw_hp_buf_append_sv(cfw_buffer_t *buf,
+                                         const cfw_strview_t *sv)
+{
+    if (sv->size == 0) {
+        return CFW_OK;
+    }
+    return cfw_buffer_append(buf, sv->data, sv->size);
+}
+
+/* Writes "HTTP/x.y NNN reason\r\n" for an arbitrary status code. */
+static cfw_status_t cfw_hp_status_line(cfw_buffer_t *buf,
+                                       const cfw_http_version_t *ver,
+                                       uint32_t code,
+                                       const cfw_strview_t *reason)
+{
+    char line[64];
+    int n = snprintf(line, sizeof(line), "HTTP/%u.%u %03u ",
+                     (unsigned)ver->major, (unsigned)ver->minor,
+                     (unsigned)code);
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        return CFW_ERROR_OVERFLOW;
+    }
+    if (cfw_buffer_append(buf, line, (size_t)n) != CFW_OK) {
+        return CFW_ERROR_NOMEM;
+    }
+    if (reason != NULL &&
+        cfw_buffer_append(buf, reason->data, reason->size) != CFW_OK) {
+        return CFW_ERROR_NOMEM;
+    }
+    return cfw_buffer_append(buf, "\r\n", 2u);
+}
+
+static cfw_status_t cfw_hp_build_head_only(cfw_hp_conn_t *conn,
+                                           uint32_t code,
+                                           const cfw_http_version_t *ver)
+{
+    static const char tail[] =
+        "content-length: 0\r\nconnection: close\r\n\r\n";
+    cfw_buffer_clear(&conn->resp);
+    conn->resp_pos = 0;
+    /* The conn may have auto-marked close_after_write (EV_ERROR or
+     * non-keep-alive MESSAGE_DONE); flush() would close the fd as
+     * soon as the queue drains — including while it is still empty
+     * before the first slice is queued. Clearing it here is safe:
+     * req_keep_alive == 0 makes service_write close after the
+     * response is fully written. */
+    conn->http.close_after_write = 0;
+    if (cfw_hp_status_line(&conn->resp, ver, code, NULL) != CFW_OK ||
+        cfw_buffer_append(&conn->resp, tail, sizeof(tail) - 1u) !=
+            CFW_OK) {
+        return CFW_ERROR_NOMEM;
+    }
+    conn->req_keep_alive = 0;
+    return CFW_OK;
+}
+
+static int cfw_hp_response_has_body(cfw_http_method_t method,
+                                    uint32_t code)
+{
+    cfw_http_status_t st;
+    if (method == CFW_HTTP_METHOD_HEAD) {
+        return 0;
+    }
+    if (cfw_http_status_parse(code, &st) == CFW_OK) {
+        return cfw_http_response_has_body(method, st);
+    }
+    /* Unknown codes: assume a body unless 1xx. */
+    return !(code >= 100 && code < 200);
+}
+
+/* Serializes the upstream response into conn->resp (done callback;
+ * result views are valid only for this call). */
+static void cfw_hp_on_done(void *user,
+                           const cfw_http_async_result_t *res)
+{
+    cfw_hp_conn_t *conn = user;
+    cfw_http_version_t ver = conn->req_version;
+    cfw_http_method_t method = conn->method;
+
+    if (conn->state == CFW_HP_ORPHAN) {
+        /* Downstream conn already gone; just release the slot. */
+        cfw_hp_conn_release(conn);
+        return;
+    }
+
+    cfw_hp_conn_clear_request(conn);
+
+    if (res->status != CFW_OK) {
+        if (cfw_hp_build_head_only(conn, 502, &ver) == CFW_OK) {
+            conn->state = CFW_HP_WRITING;
+            cfw_hp_update_interest(conn->proxy, conn);
+        } else {
+            cfw_hp_conn_close(conn);
+        }
+        return;
+    }
+
+    {
+        const cfw_http_response_head_t *head = &res->head;
+        int has_body = cfw_hp_response_has_body(method,
+                                                head->status_code);
+        size_t cursor = 0;
+        int done = 0;
+        cfw_http_header_t h;
+        cfw_buffer_clear(&conn->resp);
+        conn->resp_pos = 0;
+
+        if (cfw_hp_status_line(&conn->resp, &ver, head->status_code,
+                               head->reason.size != 0
+                                   ? &head->reason
+                                   : NULL) != CFW_OK) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        while (cfw_http_headers_next(&head->headers, &cursor, &h,
+                                     &done) == CFW_OK &&
+               !done) {
+            int strip;
+            if (cfw_hp_name_is(&h.name, "content-length")) {
+                /* Synthesized below when the response has a body;
+                 * preserved as metadata for bodyless responses. */
+                strip = has_body ? 1 : 0;
+            } else {
+                strip = cfw_hp_strip_response_header(&h.name) ||
+                        cfw_hp_is_connection_token(&head->headers,
+                                                   &h.name);
+            }
+            if (strip) {
+                continue;
+            }
+            if (cfw_hp_buf_append_sv(&conn->resp, &h.name) != CFW_OK ||
+                cfw_buffer_append(&conn->resp, ": ", 2u) != CFW_OK ||
+                cfw_hp_buf_append_sv(&conn->resp, &h.value) !=
+                    CFW_OK ||
+                cfw_buffer_append(&conn->resp, "\r\n", 2u) != CFW_OK) {
+                cfw_hp_conn_close(conn);
+                return;
+            }
+        }
+        if (has_body) {
+            char cl[48];
+            int n = snprintf(cl, sizeof(cl), "content-length: %llu\r\n",
+                             (unsigned long long)res->body_bytes);
+            if (n < 0 || (size_t)n >= sizeof(cl) ||
+                cfw_buffer_append(&conn->resp, cl, (size_t)n) !=
+                    CFW_OK) {
+                cfw_hp_conn_close(conn);
+                return;
+            }
+        }
+        if (cfw_buffer_append(&conn->resp, "\r\n", 2u) != CFW_OK ||
+            (res->body.size != 0 &&
+             cfw_buffer_append(&conn->resp, res->body.data,
+                               res->body.size) != CFW_OK)) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        conn->state = CFW_HP_WRITING;
+        cfw_hp_update_interest(conn->proxy, conn);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Upstream request dispatch                                            */
+/* ------------------------------------------------------------------ */
+
+static void cfw_hp_dispatch(cfw_http_proxy_t *proxy, cfw_hp_conn_t *conn)
+{
+    /* Round-robin is per request, not per connection: a keep-alive
+     * downstream conn may see its requests land on different
+     * upstreams. */
+    conn->upstream_idx = proxy->next_upstream;
+    proxy->next_upstream =
+        (proxy->next_upstream + 1u) % proxy->upstream_count;
+    {
+    cfw_http_async_request_t req;
+    cfw_status_t st;
+    struct cfw_hp_upstream *up = &proxy->upstreams[conn->upstream_idx];
+    cfw_span_t body_span;
+
+    memset(&req, 0, sizeof(req));
+    req.remote = &up->addr;
+    req.host = up->host;
+    req.tls_ctx = up->tls_ctx;
+    req.method = conn->method;
+    req.target = conn->target;
+    req.headers = conn->headers;
+    req.header_count = conn->header_count;
+    if (conn->req_body.size != 0) {
+        st = cfw_buffer_span(&conn->req_body, &body_span);
+        if (st != CFW_OK) {
+            (void)cfw_hp_build_head_only(conn, 500, &conn->req_version);
+            conn->state = CFW_HP_WRITING;
+            return;
+        }
+        req.body = body_span.data;
+        req.body_size = body_span.size;
+    }
+    req.user = conn;
+    req.done = cfw_hp_on_done;
+
+    st = cfw_http_async_perform(proxy->client, &req);
+    if (st != CFW_OK) {
+        /* Queue full or rejected: treat as upstream failure. */
+        (void)cfw_hp_build_head_only(conn, 502, &conn->req_version);
+        conn->state = CFW_HP_WRITING;
+        cfw_hp_conn_clear_request(conn);
+        return;
+    }
+    conn->state = CFW_HP_UPSTREAM;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Downstream event servicing                                           */
+/* ------------------------------------------------------------------ */
+
+/* Services request events until WOULDBLOCK, message completion (which
+ * dispatches upstream), or a terminal state. */
+static void cfw_hp_service_read(cfw_http_proxy_t *proxy,
+                                cfw_hp_conn_t *conn)
+{
+    cfw_http1_event_t event;
+    cfw_status_t st;
+    /* Must drain every event the parser can produce from buffered
+     * input: stopping early while server.pending still holds bytes
+     * would stall the conn — the socket is drained so no POLL_IN
+     * fires again until the peer sends more. The cap is far above
+     * what max_pending_size can produce. */
+    int guard = 0;
+
+    while (conn->state == CFW_HP_READING && guard++ < 65536) {
+        st = cfw_http1_conn_next_event(&conn->http, &event);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            return;
+        }
+        if (st != CFW_OK) {
+            /* CFW_ERROR_IO or protocol failure: drop the conn. If an
+             * upstream request were in flight we would be in
+             * CFW_HP_UPSTREAM and never get here. */
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        switch (event.kind) {
+        case CFW_HTTP1_EV_HEAD:
+            /* A pipelined HEAD while a previous request is still
+             * open cannot happen: MESSAGE_DONE precedes the next
+             * HEAD. Stage the new request. */
+            cfw_hp_conn_clear_request(conn);
+            if (cfw_hp_stage_request(conn, &event) != CFW_OK) {
+                (void)cfw_hp_build_head_only(conn, 400,
+                                             &conn->req_version);
+                conn->state = CFW_HP_WRITING;
+                return;
+            }
+            break;
+        case CFW_HTTP1_EV_BODY:
+            if ((uint64_t)conn->req_body.size + event.body.size >
+                proxy->max_request_body_size) {
+                (void)cfw_hp_build_head_only(conn, 413,
+                                             &conn->req_version);
+                conn->state = CFW_HP_WRITING;
+                return;
+            }
+            if (cfw_buffer_append(&conn->req_body, event.body.data,
+                                  event.body.size) != CFW_OK) {
+                (void)cfw_hp_build_head_only(conn, 413,
+                                             &conn->req_version);
+                conn->state = CFW_HP_WRITING;
+                return;
+            }
+            break;
+        case CFW_HTTP1_EV_MESSAGE_DONE:
+            conn->req_keep_alive = conn->http.server.keep_alive;
+            /* The conn auto-marks close_after_write on non-keep-alive;
+             * clear it so sliced writes cannot close early — we close
+             * ourselves when the response finishes. */
+            conn->http.close_after_write = 0;
+            cfw_hp_dispatch(proxy, conn);
+            return;
+        case CFW_HTTP1_EV_ERROR: {
+            uint32_t code = event.error_kind ==
+                                    CFW_HTTP1_ERR_BODY_TOO_LARGE
+                                ? 413u
+                                : 400u;
+            conn->req_version.major = 1;
+            conn->req_version.minor = 1;
+            (void)cfw_hp_build_head_only(conn, code, &conn->req_version);
+            conn->state = CFW_HP_WRITING;
+            /* The conn marked close_after_write on EV_ERROR; the
+             * small response drains in one flush and closes. */
+            return;
+        }
+        }
+    }
+}
+
+/* Drains the response buffer through the conn output queue. */
+static void cfw_hp_service_write(cfw_hp_conn_t *conn)
+{
+    cfw_status_t st;
+    for (;;) {
+        st = cfw_http1_conn_flush(&conn->http);
+        if (st == CFW_ERROR_IO) {
+            cfw_hp_conn_close(conn);
+            return;
+        }
+        if (conn->resp_pos >= conn->resp.size &&
+            cfw_http1_conn_pending_out(&conn->http) == 0) {
+            /* Response fully written. */
+            if (!conn->req_keep_alive ||
+                cfw_http1_conn_is_closed(&conn->http)) {
+                cfw_hp_conn_close(conn);
+            } else {
+                cfw_hp_conn_clear_request(conn);
+                cfw_hp_conn_clear_response(conn);
+                conn->state = CFW_HP_READING;
+            }
+            return;
+        }
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            return; /* wait for POLL_OUT */
+        }
+        /* Queue is empty; stage the next slice. */
+        {
+            size_t pending = cfw_http1_conn_pending_out(&conn->http);
+            size_t free_bytes;
+            size_t n;
+            if (pending >= conn->http.max_out_size) {
+                return;
+            }
+            free_bytes = conn->http.max_out_size - pending;
+            n = conn->resp.size - conn->resp_pos;
+            if (n > free_bytes) {
+                n = free_bytes;
+            }
+            if (n == 0) {
+                return;
+            }
+            if (cfw_http1_conn_queue(&conn->http,
+                                     conn->resp.data + conn->resp_pos,
+                                     n) != CFW_OK) {
+                cfw_hp_conn_close(conn);
+                return;
+            }
+            conn->resp_pos += n;
+        }
+    }
+}
+
+/* Recomputes and applies the pollset interest for a connection. */
+static void cfw_hp_update_interest(cfw_http_proxy_t *proxy,
+                                   cfw_hp_conn_t *conn)
+{
+    uint32_t events = 0;
+    cfw_status_t st;
+
+    if (!conn->used || conn->proxy == NULL) {
+        return;
+    }
+    if (conn->state == CFW_HP_READING &&
+        cfw_fd_valid(&conn->http.fd)) {
+        events = CFW_POLL_IN;
+    } else if ((conn->state == CFW_HP_WRITING ||
+                conn->state == CFW_HP_DONE_CLOSE) &&
+               cfw_fd_valid(&conn->http.fd)) {
+        events = CFW_POLL_OUT;
+    } else {
+        events = 0;
+    }
+    if (conn->poll_registered) {
+        st = cfw_pollset_modify(proxy->pollset, conn->poll_handle,
+                                events, CFW_HP_CONN_TOKEN);
+        if (st != CFW_OK && events == 0) {
+            (void)cfw_pollset_remove(proxy->pollset,
+                                     conn->poll_handle);
+            conn->poll_registered = 0;
+        }
+        return;
+    }
+    if (events == 0 || !cfw_fd_valid(&conn->http.fd)) {
+        return;
+    }
+    conn->poll_handle = cfw_fd_get(&conn->http.fd);
+    st = cfw_pollset_add(proxy->pollset, conn->poll_handle, events,
+                         CFW_HP_CONN_TOKEN);
+    if (st == CFW_OK) {
+        conn->poll_registered = 1;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Accept                                                                */
+/* ------------------------------------------------------------------ */
+
+static void cfw_hp_accept(cfw_http_proxy_t *proxy)
+{
+    int guard = 0;
+    while (guard++ < 64) {
+        cfw_fd_t client_fd;
+        cfw_addr_t peer;
+        cfw_hp_conn_t *conn;
+        cfw_http1_conn_options_t copts;
+        cfw_status_t st;
+
+        cfw_fd_init(&client_fd);
+        st = cfw_net_accept(&proxy->listener, &peer, &client_fd);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            return;
+        }
+        if (st != CFW_OK) {
+            return;
+        }
+        conn = cfw_hp_conn_alloc(proxy);
+        if (conn == NULL) {
+            cfw_fd_close(&client_fd);
+            return;
+        }
+        memset(&conn->http, 0, sizeof(conn->http));
+        cfw_fd_init(&conn->http.fd);
+        memset(&copts, 0, sizeof(copts));
+        copts.http = proxy->http_opts;
+        copts.http.max_body_size = proxy->max_request_body_size;
+        copts.max_out_size = proxy->out_buffer_size;
+        st = cfw_http1_conn_init(&conn->http, &client_fd, &copts);
+        if (st != CFW_OK) {
+            /* Ownership of client_fd stays with the caller on
+             * failure — close it. */
+            cfw_fd_close(&client_fd);
+            cfw_hp_conn_clear_request(conn);
+            conn->used = 0;
+            continue;
+        }
+        conn->used = 1;
+        conn->state = CFW_HP_READING;
+        conn->peer = peer;
+        if (cfw_addr_to_str(&peer, conn->peer_text,
+                            sizeof(conn->peer_text)) == CFW_OK) {
+            conn->have_peer_text = 1;
+            if (cfw_addr_is_ipv6(&peer)) {
+                /* Bracket IPv6 literals for XFF readability. */
+                size_t l = strlen(conn->peer_text);
+                if (l + 3u < sizeof(conn->peer_text)) {
+                    memmove(conn->peer_text + 1, conn->peer_text, l + 1u);
+                    conn->peer_text[0] = '[';
+                    conn->peer_text[l + 1] = ']';
+                    conn->peer_text[l + 2] = '\0';
+                }
+            }
+        }
+        if (cfw_time_now(&conn->last_active) != CFW_OK) {
+            conn->last_active = (cfw_timepoint_t){0};
+        }
+        proxy->conn_count++;
+        conn->proxy = proxy;
+        cfw_hp_service_read(proxy, conn);
+        cfw_hp_update_interest(proxy, conn);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                            */
+/* ------------------------------------------------------------------ */
+
+static void cfw_hp_free_conns(cfw_http_proxy_t *proxy)
+{
+    size_t i;
+    if (proxy->conns == NULL) {
+        return;
+    }
+    for (i = 0; i < proxy->max_connections; i++) {
+        cfw_hp_conn_t *conn = &proxy->conns[i];
+        if (conn->used) {
+            cfw_http1_conn_free(&conn->http);
+        }
+        free(conn->target);
+        free(conn->headers);
+        free(conn->hdr_mem);
+        cfw_buffer_free(&conn->req_body);
+        cfw_buffer_free(&conn->resp);
+    }
+    free(proxy->conns);
+    proxy->conns = NULL;
+}
+
+cfw_status_t cfw_http_proxy_create(cfw_http_proxy_t **out,
+                                    const cfw_http_proxy_options_t *options)
+{
+    cfw_http_proxy_t *proxy;
+    cfw_addr_t addr;
+    cfw_addr_family_t fam;
+    cfw_status_t st;
+    size_t i;
+
+    if (out == NULL || options == NULL ||
+        options->upstreams == NULL || options->upstream_count == 0 ||
+        options->upstream_count > CFW_HP_MAX_UPSTREAMS ||
+        (options->ipv6 != 0 && options->ipv6 != 1)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+
+    proxy = calloc(1, sizeof(*proxy));
+    if (proxy == NULL) {
+        return CFW_ERROR_NOMEM;
+    }
+    atomic_init(&proxy->stopping, 0);
+    proxy->max_connections = options->max_connections != 0
+                                 ? options->max_connections
+                                 : CFW_HP_DEFAULT_MAX_CONNECTIONS;
+    if (proxy->max_connections > 65536) {
+        free(proxy);
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    proxy->upstream_count = options->upstream_count;
+    proxy->max_request_body_size =
+        options->max_request_body_size != 0
+            ? options->max_request_body_size
+            : CFW_HP_DEFAULT_MAX_REQUEST_BODY;
+    proxy->out_buffer_size = options->out_buffer_size != 0
+                                 ? options->out_buffer_size
+                                 : CFW_HP_DEFAULT_OUT_BUFFER;
+    proxy->http_opts = options->http;
+    if (proxy->http_opts.max_head_size == 0) {
+        proxy->http_opts.max_head_size = CFW_HP_DEFAULT_HEAD_SIZE;
+    }
+    if (proxy->http_opts.max_pending_size == 0) {
+        proxy->http_opts.max_pending_size =
+            CFW_HP_DEFAULT_PENDING_SIZE;
+    }
+    proxy->idle_timeout = options->idle_timeout;
+    if (proxy->idle_timeout.nanoseconds == 0 &&
+        cfw_duration_from_millis(CFW_HP_DEFAULT_IDLE_TIMEOUT_MS,
+                                 &proxy->idle_timeout) != CFW_OK) {
+        free(proxy);
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    proxy->step_quantum = options->step_quantum;
+    if (proxy->step_quantum.nanoseconds == 0 &&
+        cfw_duration_from_millis(CFW_HP_DEFAULT_STEP_QUANTUM_MS,
+                                 &proxy->step_quantum) != CFW_OK) {
+        free(proxy);
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    proxy->client_options = options->client_options;
+
+    st = cfw_pollset_create(&proxy->pollset);
+    if (st != CFW_OK) {
+        free(proxy);
+        return st;
+    }
+
+    /* Upstreams: resolve once, keep an owned copy of the authority
+     * string (the async client requires it to outlive each request). */
+    proxy->upstreams = calloc(proxy->upstream_count,
+                              sizeof(*proxy->upstreams));
+    if (proxy->upstreams == NULL) {
+        st = CFW_ERROR_NOMEM;
+        goto fail;
+    }
+    for (i = 0; i < proxy->upstream_count; i++) {
+        const cfw_http_proxy_upstream_t *u = &options->upstreams[i];
+        struct cfw_hp_upstream *dst = &proxy->upstreams[i];
+        if (u->host == NULL || u->host[0] == '\0' || u->port == 0) {
+            st = CFW_ERROR_INVALID_ARGUMENT;
+            goto fail;
+        }
+        st = cfw_addr_resolve(&dst->addr, u->host, u->port,
+                              CFW_ADDR_FAMILY_IPV4);
+        if (st != CFW_OK) {
+            st = cfw_addr_resolve(&dst->addr, u->host, u->port,
+                                  CFW_ADDR_FAMILY_IPV6);
+        }
+        if (st != CFW_OK) {
+            goto fail;
+        }
+        dst->host = malloc(strlen(u->host) + 1u);
+        if (dst->host == NULL) {
+            st = CFW_ERROR_NOMEM;
+            goto fail;
+        }
+        strcpy(dst->host, u->host);
+        dst->tls_ctx = u->tls_ctx;
+    }
+
+    /* Downstream connection slots with per-conn buffers. */
+    proxy->conns = calloc(proxy->max_connections, sizeof(*proxy->conns));
+    if (proxy->conns == NULL) {
+        st = CFW_ERROR_NOMEM;
+        goto fail;
+    }
+    for (i = 0; i < proxy->max_connections; i++) {
+        cfw_hp_conn_t *conn = &proxy->conns[i];
+        cfw_fd_init(&conn->http.fd);
+        if (cfw_buffer_init(&conn->req_body) != CFW_OK ||
+            cfw_buffer_init(&conn->resp) != CFW_OK) {
+            st = CFW_ERROR_NOMEM;
+            goto fail;
+        }
+    }
+    proxy->conn_count = 0;
+
+    /* Shared upstream client. */
+    st = cfw_http_async_client_create(&proxy->client,
+                                      &proxy->client_options);
+    if (st != CFW_OK) {
+        goto fail;
+    }
+
+    /* Listener. */
+    st = cfw_net_socket(options->ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM,
+                        0, &proxy->listener);
+    if (st != CFW_OK) {
+        goto fail;
+    }
+    if (options->host != NULL && options->host[0] != '\0') {
+        fam = options->ipv6 ? CFW_ADDR_FAMILY_IPV6
+                           : CFW_ADDR_FAMILY_IPV4;
+        st = cfw_addr_resolve(&addr, options->host, options->port,
+                              fam);
+    } else {
+        st = cfw_addr_any(options->port, options->ipv6, &addr);
+    }
+    if (st != CFW_OK ||
+        cfw_net_bind(&proxy->listener, &addr) != CFW_OK ||
+        cfw_net_listen(&proxy->listener, 128) != CFW_OK) {
+        st = CFW_ERROR_IO;
+        goto fail;
+    }
+    {
+        cfw_addr_t bound;
+        if (cfw_net_local_addr(&proxy->listener, &bound) == CFW_OK) {
+            uint16_t p = 0;
+            if (cfw_addr_port(&bound, &p) == CFW_OK) {
+                proxy->port = p;
+            }
+        }
+    }
+    proxy->listening = 1;
+    if (cfw_pollset_add(proxy->pollset, cfw_fd_get(&proxy->listener),
+                        CFW_POLL_IN, CFW_HP_LISTENER_TOKEN) == CFW_OK) {
+        proxy->listener_registered = 1;
+    }
+
+    *out = proxy;
+    return CFW_OK;
+
+fail:
+    if (proxy->client != NULL) {
+        cfw_http_async_client_destroy(proxy->client);
+    }
+    if (proxy->conns != NULL) {
+        for (i = 0; i < proxy->max_connections; i++) {
+            cfw_buffer_free(&proxy->conns[i].req_body);
+            cfw_buffer_free(&proxy->conns[i].resp);
+        }
+        free(proxy->conns);
+    }
+    if (proxy->upstreams != NULL) {
+        for (i = 0; i < proxy->upstream_count; i++) {
+            free(proxy->upstreams[i].host);
+        }
+        free(proxy->upstreams);
+    }
+    if (proxy->pollset != NULL) {
+        cfw_pollset_destroy(proxy->pollset);
+    }
+    cfw_fd_close(&proxy->listener);
+    free(proxy);
+    return st;
+}
+
+void cfw_http_proxy_destroy(cfw_http_proxy_t *proxy)
+{
+    size_t i;
+    if (proxy == NULL) {
+        return;
+    }
+    /* Destroy the client first: it abandons in-flight requests
+     * without invoking done callbacks, so no conn staging is
+     * touched afterwards. */
+    if (proxy->client != NULL) {
+        cfw_http_async_client_destroy(proxy->client);
+    }
+    cfw_fd_close(&proxy->listener);
+    if (proxy->pollset != NULL) {
+        cfw_pollset_destroy(proxy->pollset);
+    }
+    cfw_hp_free_conns(proxy);
+    if (proxy->upstreams != NULL) {
+        for (i = 0; i < proxy->upstream_count; i++) {
+            free(proxy->upstreams[i].host);
+        }
+        free(proxy->upstreams);
+    }
+    free(proxy);
+}
+
+/* Sweeps downstream connections idle past idle_timeout. Only
+ * pre-dispatch states are eligible; in-flight upstream work is
+ * bounded by the client's own request_timeout. */
+static void cfw_hp_reap_idle(cfw_http_proxy_t *proxy)
+{
+    cfw_timepoint_t now;
+    size_t i;
+    if (cfw_time_now(&now) != CFW_OK) {
+        return;
+    }
+    for (i = 0; i < proxy->max_connections; i++) {
+        cfw_hp_conn_t *conn = &proxy->conns[i];
+        cfw_timepoint_t deadline;
+        int expired = 0;
+        if (!conn->used ||
+            (conn->state != CFW_HP_READING)) {
+            continue;
+        }
+        if (cfw_timepoint_add(&conn->last_active, &proxy->idle_timeout,
+                              &deadline) != CFW_OK ||
+            cfw_deadline_expired(&deadline, &expired) != CFW_OK ||
+            !expired) {
+            continue;
+        }
+        cfw_hp_conn_close(conn);
+    }
+}
+
+cfw_status_t cfw_http_proxy_step(cfw_http_proxy_t *proxy,
+                                 const cfw_timepoint_t *wait_deadline)
+{
+    cfw_timepoint_t now;
+    cfw_timepoint_t qend;
+    cfw_timepoint_t client_dl;
+    cfw_timepoint_t downstream_dl;
+    cfw_poll_event_t events[CFW_HP_MAX_EVENTS];
+    size_t count = 0;
+    size_t i;
+    cfw_status_t st;
+
+    if (proxy == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (cfw_time_now(&now) != CFW_OK) {
+        return CFW_ERROR_IO;
+    }
+    if (cfw_timepoint_add(&now, &proxy->step_quantum, &qend) !=
+        CFW_OK) {
+        return CFW_ERROR_IO;
+    }
+
+    /* Pump upstream for up to one quantum; upstream readiness wakes
+     * this wait early. */
+    client_dl = qend;
+    if (wait_deadline != NULL) {
+        cfw_duration_t diff;
+        if (cfw_timepoint_diff(wait_deadline, &client_dl, &diff) ==
+                CFW_OK &&
+            diff.nanoseconds < 0) {
+            client_dl = *wait_deadline;
+        }
+    }
+    (void)cfw_http_async_step(proxy->client, &client_dl);
+
+    cfw_hp_reap_idle(proxy);
+
+    /* Wait on downstream readiness for up to one quantum (or the
+     * caller's earlier deadline). */
+    downstream_dl = qend;
+    if (wait_deadline != NULL) {
+        cfw_duration_t diff;
+        if (cfw_timepoint_diff(wait_deadline, &downstream_dl, &diff) ==
+                CFW_OK &&
+            diff.nanoseconds < 0) {
+            downstream_dl = *wait_deadline;
+        }
+    }
+    st = cfw_pollset_wait(proxy->pollset, &downstream_dl, events,
+                          CFW_HP_MAX_EVENTS, &count);
+    if (st != CFW_OK && st != CFW_ERROR_TIMEOUT) {
+        return st;
+    }
+
+    /* Listener first so accepts are prompt. */
+    for (i = 0; i < count; i++) {
+        if (events[i].token == CFW_HP_LISTENER_TOKEN) {
+            if (!atomic_load_explicit(&proxy->stopping,
+                                      memory_order_acquire)) {
+                cfw_hp_accept(proxy);
+            }
+        }
+    }
+    for (i = 0; i < count; i++) {
+        cfw_hp_conn_t *conn;
+        if (events[i].token != CFW_HP_CONN_TOKEN) {
+            continue;
+        }
+        /* Recover the conn from its poll handle: conns are a fixed
+         * array; find by stored handle. */
+        intptr_t handle = events[i].handle;
+        size_t j;
+        conn = NULL;
+        for (j = 0; j < proxy->max_connections; j++) {
+            if (proxy->conns[j].used && proxy->conns[j].poll_registered &&
+                proxy->conns[j].poll_handle == handle) {
+                conn = &proxy->conns[j];
+                break;
+            }
+        }
+        if (conn == NULL) {
+            continue;
+        }
+        if (events[i].events & (CFW_POLL_ERR | CFW_POLL_HUP)) {
+            /* ERR/HUP are implicit readiness; the service functions
+             * surface the real error via recv/send. */
+        }
+        if (conn->state == CFW_HP_READING) {
+            if (events[i].events &
+                (CFW_POLL_IN | CFW_POLL_ERR | CFW_POLL_HUP)) {
+                (void)cfw_time_now(&conn->last_active);
+                cfw_hp_service_read(proxy, conn);
+            }
+        } else if (conn->state == CFW_HP_WRITING ||
+                   conn->state == CFW_HP_DONE_CLOSE) {
+            if (events[i].events &
+                (CFW_POLL_OUT | CFW_POLL_ERR | CFW_POLL_HUP)) {
+                (void)cfw_time_now(&conn->last_active);
+                cfw_hp_service_write(conn);
+            }
+        }
+        cfw_hp_update_interest(proxy, conn);
+    }
+    cfw_hp_reap_idle(proxy);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_http_proxy_run(cfw_http_proxy_t *proxy)
+{
+    cfw_timepoint_t deadline;
+    cfw_status_t st;
+    if (proxy == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    for (;;) {
+        if (cfw_time_now(&deadline) != CFW_OK) {
+            return CFW_ERROR_IO;
+        }
+        if (cfw_timepoint_add(&deadline,
+                              &(cfw_duration_t){100000000LL},
+                              &deadline) != CFW_OK) {
+            return CFW_ERROR_IO;
+        }
+        st = cfw_http_proxy_step(proxy, &deadline);
+        if (st != CFW_OK) {
+            return st;
+        }
+        if (atomic_load_explicit(&proxy->stopping,
+                                 memory_order_acquire)) {
+            return CFW_OK;
+        }
+    }
+}
+
+void cfw_http_proxy_stop(cfw_http_proxy_t *proxy)
+{
+    if (proxy == NULL) {
+        return;
+    }
+    atomic_store_explicit(&proxy->stopping, 1, memory_order_release);
+    /* The pollset wait is bounded by step_quantum, so no explicit
+     * wake channel is needed (same trade-off as cfw_proxy). */
+}
+
+int cfw_http_proxy_is_stopping(const cfw_http_proxy_t *proxy)
+{
+    return proxy != NULL &&
+           atomic_load_explicit(&proxy->stopping,
+                                memory_order_acquire) != 0;
+}
+
+size_t cfw_http_proxy_connection_count(const cfw_http_proxy_t *proxy)
+{
+    return proxy != NULL ? proxy->conn_count : 0;
+}
+
+uint16_t cfw_http_proxy_port(const cfw_http_proxy_t *proxy)
+{
+    return proxy != NULL ? proxy->port : 0;
+}

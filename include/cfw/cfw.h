@@ -16,6 +16,7 @@
 #include <cfw/http_async.h>
 #include <cfw/http1.h>
 #include <cfw/http_client.h>
+#include <cfw/http_proxy.h>
 #include <cfw/dispatch.h>
 #include <cfw/error_response.h>
 #include <cfw/http1_conn.h>
