@@ -25,10 +25,10 @@ extern "C" {
  * protocol-agnostic: HTTP, WebSocket, TLS passthrough, and arbitrary
  * TCP all work unchanged.
  *
- * This is deliberately NOT an HTTP-aware (L7) proxy: cfw_http_client
- * is synchronous and cannot run inside the event loop, so header
- * rewriting, path routing, and response buffering are out of scope
- * until an asynchronous client exists.
+ * This is deliberately NOT an HTTP-aware (L7) proxy: header
+ * rewriting, path routing, and response buffering are out of scope;
+ * they are unblocked by the asynchronous client in cfw/http_async.h
+ * (ADR 0094) but require their own module and ADR.
  *
  * Lifecycle mirrors cfw_server:
  *

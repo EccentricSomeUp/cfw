@@ -73,6 +73,7 @@ add_executable(cfw_unit_tests
     unit/test_hpack.c
     unit/test_http2_app.c
     unit/test_http2_conn.c
+    unit/test_http_async.c
     fuzz/fuzz_support.c
     unit/test_log.c
     unit/test_main.c

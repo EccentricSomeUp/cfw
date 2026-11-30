@@ -439,7 +439,17 @@ static cfw_status_t cfw_metrics_renderf(cfw_buffer_t *out,
     int n;
 
     va_start(ap, fmt);
+    /* Format strings are call-site literals checked by review; MSVC
+     * has no -Wformat-nonliteral equivalent and does not understand
+     * GCC diagnostic pragmas (same pattern as cfw_log). */
+#if !defined(_MSC_VER)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
     n = vsnprintf(line, sizeof(line), fmt, ap);
+#if !defined(_MSC_VER)
+#pragma GCC diagnostic pop
+#endif
     va_end(ap);
     if (n < 0 || (size_t)n >= sizeof(line)) {
         /* Names are capped at 128 chars and values at int64 width, so

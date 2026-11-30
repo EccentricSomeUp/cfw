@@ -1,0 +1,218 @@
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+
+#ifndef CFW_HTTP_ASYNC_H
+#define CFW_HTTP_ASYNC_H
+
+#include <cfw/http.h>
+#include <cfw/net.h>
+#include <cfw/pollset.h>
+#include <cfw/status.h>
+#include <cfw/time.h>
+#include <cfw/tls.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Asynchronous HTTP/1.1 client (ADR 0094). cfw_http_async_client_t is
+ * an event-driven counterpart to the synchronous cfw_http_client:
+ * requests are queued with cfw_http_async_perform and driven by
+ * cfw_http_async_step / cfw_http_async_run on the caller's thread,
+ * completing through a per-request done callback. It exists so HTTP
+ * client work can run inside cfw event loops — the missing piece
+ * behind L7 proxying, an h2 client, ACME issuance, and agent-facing
+ * HTTP tooling.
+ *
+ * Model (mirrors cfw_proxy / cfw_server):
+ *
+ *     cfw_http_async_client_t *client;
+ *     cfw_http_async_client_create(&client, &opts);
+ *     cfw_http_async_perform(client, &req);   // enqueue, nonblocking
+ *     cfw_http_async_run(client);             // until cfw_http_async_client_stop
+ *     cfw_http_async_client_destroy(client);
+ *
+ * Each request opens its own connection: nonblocking connect, optional
+ * TLS handshake (client-role cfw_tls_ctx_t through the same transport
+ * seam as the server, ADR 0058), request write, response read. There
+ * is NO keep-alive pooling, redirect following, or retry in v1 —
+ * `Connection: close` is always sent and the socket closes after the
+ * response. Pooling is planned as a follow-up; redirects/retries stay
+ * application concerns.
+ *
+ * Memory is bounded at create: at most max_connections sockets each
+ * holding io_buffer_size read staging plus serialized-head and
+ * (optionally accumulated) body buffers, and at most max_pending
+ * queued requests.
+ *
+ * Threading: perform/step/run/count queries are single-threaded on
+ * the loop thread. cfw_http_async_client_stop is the supported
+ * cross-thread shutdown path (same contract as cfw_proxy_stop).
+ * cfw_http_async_client_destroy must not race step/run.
+ *
+ * DNS: `remote` must already be resolved (cfw_addr_resolve is a
+ * blocking call — resolve at init, never inside the loop).
+ */
+
+typedef struct cfw_http_async_options {
+    /* Maximum simultaneous upstream connections; each owns its I/O
+     * buffers. 0 selects 32. */
+    size_t max_connections;
+    /* Maximum queued (not yet connected) requests; perform fails
+     * CFW_ERROR_OVERFLOW beyond it. 0 selects 256. */
+    size_t max_pending;
+    /* Per-connection socket read/write quantum in bytes; also bounds
+     * the serialized request head staging. 0 selects 16384. */
+    size_t io_buffer_size;
+    /* Maximum accepted response-head size in bytes; 0 selects 65536.
+     * Exceeding it fails the request CFW_ERROR_OVERFLOW. */
+    size_t max_head_size;
+    /* Maximum cumulative decoded response-body size in bytes; 0
+     * selects 4 MiB. Exceeding it fails the request
+     * CFW_ERROR_OVERFLOW — for both sink and buffered delivery. */
+    uint64_t max_body_size;
+    /* Deadline for the TCP connect (and TLS handshake when no
+     * per-request timeout overrides); 0 selects 5 seconds. */
+    cfw_duration_t connect_timeout;
+    /* Default per-request deadline covering connect, handshake,
+     * write, and read; 0 selects 30 seconds. A request may override
+     * with its own timeout field. */
+    cfw_duration_t request_timeout;
+} cfw_http_async_options_t;
+
+/* Completion record delivered to the request's done callback. All
+ * views (head fields, body) point into client-owned storage and are
+ * valid ONLY for the duration of the callback — copy anything that
+ * must outlive it. */
+typedef struct cfw_http_async_result {
+    /* CFW_OK when a complete response was received (check
+     * head.status_code for the HTTP status — any code is "success"
+     * here, matching the synchronous client). Otherwise the failure:
+     * CFW_ERROR_IO transport/protocol failure, CFW_ERROR_TIMEOUT
+     * deadline expiry, CFW_ERROR_OVERFLOW head/body cap,
+     * CFW_ERROR_INVALID_ARGUMENT malformed response, CFW_ERROR_NOMEM. */
+    cfw_status_t status;
+    /* Parsed response head; meaningful only when status == CFW_OK. */
+    cfw_http_response_head_t head;
+    /* Accumulated decoded body when the request supplied no
+     * body_sink; empty otherwise. Valid only during the callback. */
+    cfw_strview_t body;
+    /* Total decoded body bytes delivered (to sink or buffer). */
+    uint64_t body_bytes;
+} cfw_http_async_result_t;
+
+typedef void (*cfw_http_async_done_fn)(void *user,
+                                       const cfw_http_async_result_t *result);
+
+typedef struct cfw_http_async_client cfw_http_async_client_t;
+
+typedef struct cfw_http_async_request {
+    /* Resolved connect target including port (cfw_addr_resolve output
+     * or cfw_addr_from_str). Required. */
+    const cfw_addr_t *remote;
+    /* Optional authority name for the generated Host header and TLS
+     * SNI. When NULL the numeric address text is used for Host and no
+     * SNI is sent. Need not be the DNS name `remote` resolved from —
+     * it is a presentation/routing hint only. */
+    const char *host;
+    /* Optional client-role cfw_tls_ctx_t enabling TLS on this
+     * request. NULL is cleartext. Must be client-role; a server-role
+     * ctx will stall the handshake until the request times out. */
+    cfw_tls_ctx_t *tls_ctx;
+    /* HTTP method; must be a known cfw_http_method_t value. */
+    cfw_http_method_t method;
+    /* Request target in origin-form ("/path?query") or absolute-form.
+     * Required; validated like the synchronous client. */
+    const char *target;
+    /* Additional request headers. The framework-managed headers
+     * (Host, User-Agent, Content-Length, Connection, and the other
+     * framing/routing headers rejected by the synchronous client)
+     * are generated; supplying them fails perform with
+     * CFW_ERROR_INVALID_ARGUMENT. */
+    const cfw_http_header_t *headers;
+    size_t header_count;
+    /* Optional request body; body_size bytes are sent verbatim with
+     * a generated Content-Length. Caller must keep it valid until
+     * the done callback fires. NULL only when body_size == 0. */
+    const void *body;
+    size_t body_size;
+    /* Per-request deadline override covering the whole exchange;
+     * zero selects the client default request_timeout. */
+    cfw_duration_t timeout;
+    /* Optional streaming response-body sink (same contract as the
+     * synchronous client): invoked on the loop thread with decoded
+     * chunks; must return CFW_OK to continue, any other status aborts
+     * the request with that status. When NULL the body accumulates
+     * (bounded by max_body_size) into result.body. */
+    cfw_status_t (*body_sink)(void *user, const void *data,
+                              size_t size);
+    void *body_sink_user;
+    /* Caller context passed to the done callback. */
+    void *user;
+    /* Completion callback; invoked exactly once per accepted request,
+     * on the loop thread, before the connection slot is released.
+     * Requests abandoned by destroy never invoke it. Required. */
+    cfw_http_async_done_fn done;
+} cfw_http_async_request_t;
+
+/* Allocates a client. Returns CFW_ERROR_INVALID_ARGUMENT for NULL
+ * out-param or out-of-range options, CFW_ERROR_NOMEM on allocation
+ * failure, CFW_ERROR_UNAVAILABLE without a poll backend. */
+CFW_API cfw_status_t cfw_http_async_client_create(
+    cfw_http_async_client_t **client, const cfw_http_async_options_t *options);
+
+/* Releases the client and all connection/queue state. In-flight and
+ * pending requests are abandoned WITHOUT their done callbacks —
+ * call only when no callbacks are still needed (typically after
+ * cfw_http_async_run returned or on the loop thread). NULL-safe. */
+CFW_API void cfw_http_async_client_destroy(cfw_http_async_client_t *client);
+
+/* Enqueues a request. Nonblocking: the request starts on a later
+ * step/run iteration once a connection slot frees. Copies the
+ * request struct by value; every pointer field must stay valid
+ * until the done callback fires. Returns CFW_ERROR_INVALID_ARGUMENT
+ * for malformed requests (missing remote/target/done, forbidden
+ * managed header names, bad method), CFW_ERROR_OVERFLOW when the
+ * pending queue is full, CFW_ERROR_UNAVAILABLE after stop. */
+CFW_API cfw_status_t cfw_http_async_perform(
+    cfw_http_async_client_t *client, const cfw_http_async_request_t *request);
+
+/* One event-loop iteration: waits for readiness up to wait_deadline
+ * (additionally capped at ~100 ms so cfw_http_async_client_stop is
+ * observed promptly, and at the earliest pending request deadline so
+ * expiries fire on time), services ready connections, fails expired
+ * requests, and pulls queued requests onto free slots. Safe to call
+ * after stop — it keeps servicing in-flight work so callers can
+ * drain manually. */
+CFW_API cfw_status_t cfw_http_async_step(
+    cfw_http_async_client_t *client, const cfw_timepoint_t *wait_deadline);
+
+/* Blocks in step() until cfw_http_async_client_stop is called, then
+ * returns CFW_OK — in-flight requests are NOT drained (their done
+ * callbacks will not fire; destroy releases them). For graceful
+ * shutdown, stop new performs, keep stepping until the count
+ * queries reach zero, then destroy. */
+CFW_API cfw_status_t cfw_http_async_run(cfw_http_async_client_t *client);
+
+/* Requests shutdown: prevents new performs and wakes a blocked
+ * run()/step(). Idempotent; safe to call from a different thread
+ * than the loop. */
+CFW_API void cfw_http_async_client_stop(cfw_http_async_client_t *client);
+
+CFW_API int cfw_http_async_client_is_stopping(const cfw_http_async_client_t *client);
+
+/* Number of requests with a live connection (connecting through
+ * final response byte). */
+CFW_API size_t cfw_http_async_client_active(const cfw_http_async_client_t *client);
+
+/* Number of accepted requests still waiting for a connection slot. */
+CFW_API size_t cfw_http_async_client_pending(const cfw_http_async_client_t *client);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CFW_HTTP_ASYNC_H */

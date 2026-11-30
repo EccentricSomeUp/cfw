@@ -12,6 +12,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `cfw/http_async.h`: event-driven asynchronous HTTP/1.1 client
+  (ADR 0094) — `cfw_http_async_perform` enqueues requests driven by
+  `cfw_http_async_step`/`cfw_http_async_run` on the caller's event
+  loop, completing through a per-request done callback. Cleartext and
+  TLS upstreams (client-role `cfw_tls_ctx_t` through the existing
+  transport seam), streamed or buffered response bodies bounded by
+  `max_body_size`, per-request and connect deadlines, bounded
+  connection and pending-queue pools allocated at create. No
+  keep-alive pooling, redirects, or retries in v1 — each request owns
+  one connection with `Connection: close`. This is the missing piece
+  behind L7 proxying and a future h2 client.
 - Opt-in kTLS offload for `cfw_tls` (ADR 0093): the new
   `cfw_tls_ctx_options_t.ktls` flag asks OpenSSL to offload TLS
   record protection to the kernel where the platform supports it

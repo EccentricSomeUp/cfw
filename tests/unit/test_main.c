@@ -17,6 +17,7 @@ extern const cfw_test_case cfw_test_dispatch_cases[];
 extern const cfw_test_case cfw_test_error_response_cases[];
 extern const cfw_test_case cfw_test_fd_cases[];
 extern const cfw_test_case cfw_test_fs_cases[];
+extern const cfw_test_case cfw_test_http_async_cases[];
 extern const cfw_test_case cfw_test_http_cases[];
 extern const cfw_test_case cfw_test_http1_cases[];
 extern const cfw_test_case cfw_test_http1_conn_cases[];
@@ -81,6 +82,7 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"hpack", cfw_test_hpack_cases},
     {"http2_app", cfw_test_http2_app_cases},
     {"http2_conn", cfw_test_http2_conn_cases},
+    {"http_async", cfw_test_http_async_cases},
     {"log", cfw_test_log_cases},
     {"metrics", cfw_test_metrics_cases},
     {"multipart", cfw_test_multipart_cases},

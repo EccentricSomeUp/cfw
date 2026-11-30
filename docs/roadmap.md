@@ -245,9 +245,10 @@ Candidates, each gated on its own ADR and audit pass:
   upstreams, connect-failover, bounded arena memory, and
   `connect_timeout`/`idle_timeout`). The roadmap's "built on
   `cfw_http_client`" phrasing assumed an L7 proxy, but that client
-  is synchronous and cannot run inside the event loop; L7
-  load balancing, health checks, and least-connection scheduling
-  remain open pending an asynchronous HTTP client (own ADR).
+  is synchronous and cannot run inside the event loop; the
+  prerequisite landed as `cfw/http_async.h` (ADR 0094,
+  `cfw_http_async_client_t`). L7 load balancing, health checks, and
+  least-connection scheduling remain open on top of it (own ADR).
 - Declarative per-route body-size and content-type policy extending the
   phase-8 validation helpers.
 
