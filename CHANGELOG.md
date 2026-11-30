@@ -10,6 +10,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- ABI drift check (`scripts/cfw-abi-check.sh` + `abi` CI job): builds
+  `libcfw` as a shared library at HEAD and the newest release tag, then
+  fails on any removed or retyped exported symbol, enforcing the
+  additive-only ABI rule from `docs/api-stability.md`.
+
 ## [1.5.0] - 2026-11-30
 
 ### Added

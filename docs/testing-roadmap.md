@@ -87,8 +87,12 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
 - **Compiler matrix.** GCC and Clang version spread, MSVC `/W4`-equivalent
   strictness. Werror is already on; extend the matrix so a warning on an
   older compiler does not silently rot.
-- **ABI drift tests.** `abi-compliance-checker` or symbol-map diff against
-  the last release tag, since ABI stability is a stated guarantee.
+- **ABI drift tests.** *Landed:* `scripts/cfw-abi-check.sh` builds the
+  shared library at HEAD and the newest release tag and diffs exported
+  dynamic symbols (removals and type changes fail; additions are
+  reported), wired as an `abi` job in `ci.yml`. Remaining: a release-
+  time gate invoking the same script inside `cfw-release.sh`, and
+  coverage on non-Linux hosts.
 
 ## Mid-term — the "incredibly thorough" layer
 

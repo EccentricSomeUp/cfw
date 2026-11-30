@@ -392,7 +392,9 @@ The "mid-term" and differentiator items from `docs/testing-roadmap.md`:
 - Real-traffic corpus harvested from recorded (anonymized) production
   captures.
 - Soak/performance-budget gates wired into CI, flake management policy,
-  and ABI-drift tests plus cross-compile legs in the platform matrix.
+  and cross-compile legs in the platform matrix. ABI-drift testing is
+  met (`scripts/cfw-abi-check.sh` + `abi` CI job: shared-library symbol
+  diff against the latest release tag).
 
 ### Phase 17: 2.0.0 scope selection
 

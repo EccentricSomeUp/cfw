@@ -144,6 +144,13 @@ case), measures single-connection keep-alive throughput against a live
 `cfw_server_t`: `./build/release/tests/cfw_bench [requests] [warmup]`.
 Use it for relative comparisons between builds on the same machine.
 
+`scripts/cfw-abi-check.sh [baseline-ref]` enforces the additive-only
+ABI rule from `docs/api-stability.md`: it builds `libcfw` as a shared
+library at HEAD and at the newest release tag (default baseline), then
+fails if any baseline-exported dynamic symbol was removed or changed
+type. Run it before merging anything that touches public headers or
+visibility; it is also a CI job on Ubuntu.
+
 The Python static analyzer under `tools/analyzer/` has its own
 stdlib-only unittest suite (it analyzes fixture strings and never
 compiles or executes C code):
@@ -160,7 +167,9 @@ except `tsan` (Clang-only, Ubuntu-verified) and `debug-tls` (needs
 OpenSSL 3). The macOS leg exercises the
 native `kqueue` backend that Linux's `epoll` selection never touches;
 the `poll()` fallback is covered on every POSIX host by
-`cfw_pollset_poll_tests`.
+`cfw_pollset_poll_tests`. A dedicated `abi` job diffs the shared
+library's exported symbols against the latest release tag via
+`scripts/cfw-abi-check.sh`.
 
 Aspirational directions for deepening the suite — fuzzing maturity,
 chaos/fault-injection testing, property-based and metamorphic oracles,

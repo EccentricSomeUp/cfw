@@ -196,3 +196,18 @@ jobs:
             & "build/fuzz/tests/cfw_fuzz_$t.exe" tests/fuzz/corpus
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  # ABI drift check: builds libcfw as a shared library at HEAD and at
+  # the newest release tag, then diffs exported dynamic symbols. The
+  # frozen ABI is additive-only; any removed or retyped symbol fails.
+  # Needs full history for tags, so fetch-depth is 0.
+  abi:
+    name: ABI drift check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check exported symbols vs latest release
+        run: scripts/cfw-abi-check.sh
