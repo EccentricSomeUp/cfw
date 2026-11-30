@@ -236,10 +236,319 @@ static int test_hpack_huffman_roundtrip_and_errors(void)
     return 0;
 }
 
+
+/* --- Header-block decoder tests (RFC 7541 Appendix C vectors) --- */
+
+static size_t cfw_test_hex(const char *hex, unsigned char *out,
+                           size_t cap)
+{
+    size_t n = 0;
+    while (hex[0] && hex[1] && n < cap) {
+        unsigned v = 0;
+        int i;
+        for (i = 0; i < 2; i++) {
+            char c = hex[i];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        }
+        out[n++] = (unsigned char)v;
+        hex += 2;
+        while (*hex == ' ') hex++;
+    }
+    return n;
+}
+
+static int cfw_test_expect_header(const cfw_hpack_header_t *h,
+                                  const char *name,
+                                  const char *value)
+{
+    return !(h->name.size == strlen(name) &&
+             memcmp(h->name.data, name, h->name.size) == 0 &&
+             h->value.size == strlen(value) &&
+             memcmp(h->value.data, value, h->value.size) == 0);
+}
+
+/* Runs the three-request sequence on one decoder and checks each
+ * block's decoded list. `hex3` may be NULL to stop after request 2. */
+static int cfw_test_rfc_sequence(int huffman)
+{
+    const char *hex1 = huffman
+        ? "8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff"
+        : "8286 8441 0f77 7777 2e65 7861 6d70 6c65 2e63 6f6d";
+    const char *hex2 = huffman
+        ? "8286 84be 5886 a8eb 1064 9cbf"
+        : "8286 84be 5808 6e6f 2d63 6163 6865";
+    const char *hex3 = huffman
+        ? "8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf"
+        : "8287 85bf 400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65";
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    unsigned char block[256];
+    cfw_hpack_header_t headers[16];
+    size_t blen;
+    size_t count = 0;
+    int bad = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &opts), CFW_OK);
+
+    /* Request 1: 4 headers. */
+    blen = cfw_test_hex(hex1, block, sizeof(block));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                      16, &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 4u);
+    bad |= cfw_test_expect_header(&headers[0], ":method", "GET");
+    bad |= cfw_test_expect_header(&headers[1], ":scheme", "http");
+    bad |= cfw_test_expect_header(&headers[2], ":path", "/");
+    bad |= cfw_test_expect_header(&headers[3], ":authority",
+                           "www.example.com");
+
+    /* Request 2: 5 headers; :authority comes from the dynamic table
+     * at wire index 62. */
+    blen = cfw_test_hex(hex2, block, sizeof(block));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                      16, &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 5u);
+    bad |= cfw_test_expect_header(&headers[3], ":authority",
+                           "www.example.com");
+    bad |= cfw_test_expect_header(&headers[4], "cache-control", "no-cache");
+
+    /* Request 3: 5 headers; pseudo-headers + literal custom-key. */
+    blen = cfw_test_hex(hex3, block, sizeof(block));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                      16, &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 5u);
+    bad |= cfw_test_expect_header(&headers[1], ":scheme", "https");
+    bad |= cfw_test_expect_header(&headers[2], ":path", "/index.html");
+    bad |= cfw_test_expect_header(&headers[3], ":authority",
+                           "www.example.com");
+    bad |= cfw_test_expect_header(&headers[4], "custom-key", "custom-value");
+
+    cfw_hpack_decoder_destroy(dec);
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    return 0;
+}
+
+static int test_hpack_decode_rfc_no_huffman(void)
+{
+    return cfw_test_rfc_sequence(0);
+}
+
+static int test_hpack_decode_rfc_huffman(void)
+{
+    return cfw_test_rfc_sequence(1);
+}
+
+static int test_hpack_decode_literal_indexing(void)
+{
+    /* C.2.1: literal with incremental indexing inserts into the
+     * dynamic table; a follow-up indexed field reuses it. */
+    static const char *hex1 =
+        "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572";
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    unsigned char block[128];
+    cfw_hpack_header_t headers[8];
+    size_t blen;
+    size_t count = 0;
+    int bad = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &opts), CFW_OK);
+    blen = cfw_test_hex(hex1, block, sizeof(block));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1u);
+    bad |= cfw_test_expect_header(&headers[0], "custom-key", "custom-header");
+
+    /* Indexed field referencing dynamic index 62 (0xbe). */
+    block[0] = 0xbe;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1u);
+    bad |= cfw_test_expect_header(&headers[0], "custom-key", "custom-header");
+
+    /* C.2.2: literal WITHOUT indexing (0x04 = name idx 4 = :path)
+     * must not enter the dynamic table — index 62 now resolves to
+     * the older custom-key entry still. */
+    {
+        static const char *hex2 = "040c 2f73 616d 706c 652f 7061 7468";
+        blen = cfw_test_hex(hex2, block, sizeof(block));
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                          8, &count),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(count, 1u);
+        bad |= cfw_test_expect_header(&headers[0], ":path", "/sample/path");
+    }
+    /* Never-indexed variant: 0x14 (0001 0100 -> never, name idx 4). */
+    block[0] = 0x14;
+    {
+        static const char *rest = "0c 2f73 616d 706c 652f 7061 7468";
+        size_t rlen = cfw_test_hex(rest, block + 1, sizeof(block) - 1);
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1 + rlen,
+                                          headers, 8, &count),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(count, 1u);
+        bad |= cfw_test_expect_header(&headers[0], ":path", "/sample/path");
+    }
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    cfw_hpack_decoder_destroy(dec);
+    return 0;
+}
+
+static int test_hpack_decode_size_update(void)
+{
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    unsigned char block[64];
+    cfw_hpack_header_t headers[8];
+    size_t blen;
+    size_t count = 0;
+    int bad = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_table_size = 128;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &opts), CFW_OK);
+
+    /* Update exceeding our advertised cap -> error. Value 200 with
+     * a 5-bit prefix: 0x3f 0xa9 0x01. */
+    {
+        static const char *hex = "3f a9 01";
+        blen = cfw_test_hex(hex, block, sizeof(block));
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                          8, &count),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
+
+    /* Update to 100 (<= cap): 100-31=69 -> 0x45, block "3f 45"? No:
+     * 100 >= 31 so first byte low5=31 -> 0x3f, remainder 69 <128 ->
+     * 0x45. */
+    {
+        static const char *hex = "3f 45";
+        blen = cfw_test_hex(hex, block, sizeof(block));
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                          8, &count),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(count, 0u);
+    }
+
+    /* Insert an entry, then shrink table to 0 evicts it: update 0
+     * is "20" (001 00000). */
+    {
+        static const char *ins =
+            "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572";
+        blen = cfw_test_hex(ins, block, sizeof(block));
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                          8, &count),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(count, 1u);
+        block[0] = 0x20;
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 8,
+                                          &count),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(count, 0u);
+        /* Dynamic index 62 is now out of range. */
+        block[0] = 0xbe;
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 8,
+                                          &count),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    cfw_hpack_decoder_destroy(dec);
+    return 0;
+}
+
+static int test_hpack_decode_errors(void)
+{
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    unsigned char block[64];
+    cfw_hpack_header_t headers[4];
+    size_t count = 0;
+    size_t blen;
+
+    memset(&opts, 0, sizeof(opts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &opts), CFW_OK);
+
+    /* Indexed field with empty dynamic table and no static match:
+     * 0xbe = index 62 -> invalid. */
+    block[0] = 0xbe;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 4,
+                                      &count),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Truncated continuation integer: 0xff alone needs a next byte. */
+    block[0] = 0xff;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 4,
+                                      &count),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Literal name length overruns the block: 0x40 0x7f (name len
+     * 127+ continuation) then nothing. */
+    block[0] = 0x40;
+    block[1] = 0x7f;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 2, headers, 4,
+                                      &count),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Huffman string with bad padding inside a block: literal
+     * without indexing, literal name "a" huffman 0x81? name len 1
+     * huffman -> first byte 0x81, then coded byte 0x00 (bad pad). */
+    block[0] = 0x00; /* without indexing, name idx 0 */
+    block[1] = 0x81; /* huffman, len 1 */
+    block[2] = 0x00; /* '0' + zero padding -> invalid */
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 3, headers, 4,
+                                      &count),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Capacity: valid block, zero header slots. */
+    {
+        static const char *hex = "8286";
+        blen = cfw_test_hex(hex, block, sizeof(block));
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, NULL, 0,
+                                          &count),
+                           CFW_ERROR_OVERFLOW);
+        /* Same block with room decodes fine. */
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, blen, headers,
+                                          4, &count),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(count, 2u);
+    }
+
+    /* Argument validation. */
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(NULL, block, 1, headers, 4,
+                                      &count),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, NULL, 1, headers, 4,
+                                      &count),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 4,
+                                      NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(NULL, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_hpack_decoder_destroy(NULL);
+    cfw_hpack_decoder_destroy(dec);
+    return 0;
+}
+
 const cfw_test_case cfw_test_hpack_cases[] = {
     {"hpack_integer_roundtrip", test_hpack_integer_roundtrip},
     {"hpack_huffman_rfc_vectors", test_hpack_huffman_rfc_vectors},
     {"hpack_huffman_roundtrip_and_errors",
      test_hpack_huffman_roundtrip_and_errors},
+    {"hpack_decode_rfc_no_huffman", test_hpack_decode_rfc_no_huffman},
+    {"hpack_decode_rfc_huffman", test_hpack_decode_rfc_huffman},
+    {"hpack_decode_literal_indexing",
+     test_hpack_decode_literal_indexing},
+    {"hpack_decode_size_update", test_hpack_decode_size_update},
+    {"hpack_decode_errors", test_hpack_decode_errors},
     {NULL, NULL},
 };

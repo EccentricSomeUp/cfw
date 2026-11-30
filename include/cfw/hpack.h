@@ -4,6 +4,7 @@
 #define CFW_HPACK_H
 
 #include <cfw/status.h>
+#include <cfw/strview.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -77,6 +78,61 @@ CFW_API cfw_status_t cfw_hpack_huffman_decode(
 CFW_API cfw_status_t cfw_hpack_huffman_encode(
     const unsigned char *in, size_t in_size, unsigned char *out,
     size_t out_cap, size_t *out_len);
+
+/*
+ * HPACK header-block decoder (RFC 7541 sections 2.3, 6.1; ADR 0089
+ * Phase A). Decodes one header block — including CONTINUATION-
+ * assembled payloads, which the caller concatenates before calling —
+ * into caller-provided header slots. The decoder maintains the
+ * dynamic table across calls (one decoder per direction: requests
+ * and responses have independent tables).
+ *
+ * Returned name/value strviews reference: static storage (indexed
+ * static entries), decoder-owned dynamic-entry storage (stable until
+ * the entry is evicted AND the next decode begins), or the decoder's
+ * per-decode scratch (literals). Contract: all returned views are
+ * valid until the next cfw_hpack_decode call on the same decoder or
+ * cfw_hpack_decoder_destroy — copy them if they must outlive that.
+ */
+
+/* One decoded header field. Pseudo-header fields (:method, :path,
+ * ...) appear as ordinary entries with the colon-prefixed name. */
+typedef struct cfw_hpack_header {
+    cfw_strview_t name;
+    cfw_strview_t value;
+} cfw_hpack_header_t;
+
+typedef struct cfw_hpack_decoder_options {
+    /* Maximum dynamic-table size we advertise to the peer (our
+     * SETTINGS_HEADER_TABLE_SIZE). Dynamic-table size updates in
+     * header blocks exceeding this are rejected. 0 selects 4096
+     * (the RFC default). */
+    size_t max_table_size;
+    /* Per-block cap on total decoded literal name+value bytes —
+     * the HPACK-bomb bound (ADR 0089). 0 selects 65536. */
+    size_t max_decoded_bytes;
+} cfw_hpack_decoder_options_t;
+
+typedef struct cfw_hpack_decoder cfw_hpack_decoder_t;
+
+/* options may be NULL for defaults. The decoder allocates its
+ * dynamic table lazily; all memory is freed by destroy. */
+CFW_API cfw_status_t cfw_hpack_decoder_create(
+    cfw_hpack_decoder_t **out,
+    const cfw_hpack_decoder_options_t *options);
+CFW_API void cfw_hpack_decoder_destroy(cfw_hpack_decoder_t *dec);
+
+/* Decodes `block_size` octets of header-block fragment(s) into
+ * `headers` (capacity `header_capacity`). On CFW_OK, `header_count`
+ * receives the number of fields written. Returns
+ * CFW_ERROR_INVALID_ARGUMENT for malformed blocks, out-of-range
+ * indexes, oversized table updates, or bad arguments;
+ * CFW_ERROR_OVERFLOW when header_capacity or max_decoded_bytes is
+ * exceeded; CFW_ERROR_NOMEM on allocation failure. */
+CFW_API cfw_status_t cfw_hpack_decode(
+    cfw_hpack_decoder_t *dec, const unsigned char *block,
+    size_t block_size, cfw_hpack_header_t *headers,
+    size_t header_capacity, size_t *header_count);
 
 #ifdef __cplusplus
 }

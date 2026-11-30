@@ -105,6 +105,18 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   RFC and verified prefix-free/Kraft-complete; RFC 7541 Appendix C
   vectors pass. Header-block assembly (indexed/literal
   representations, dynamic table) is the next increment.
+- `cfw/hpack.h` decoder: `cfw_hpack_decoder_create`/`_decode`/
+  `_destroy` decode full header blocks per RFC 7541 sections 2.3/6.1
+  — indexed fields, literal-with-indexing (dynamic table insert +
+  eviction with a deferred-free graveyard so handed-out views stay
+  valid), literal-without/never-indexed, dynamic-table size updates
+  bounded by the advertised cap, and Huffman or raw string literals.
+  Decoded name/value views are valid until the next decode on the
+  same decoder; Huffman-decoded literals live in a per-decode arena
+  (no realloc invalidation). Options bound the dynamic table and
+  total decoded literal bytes (HPACK-bomb cap). Verified against
+  the RFC 7541 Appendix C request sequences in both raw and Huffman
+  forms, including dynamic-table carry-over across requests.
 - `cfw/http2_frame.h`: HTTP/2 frame codec (ADR 0089 Phase A) —
   `cfw_h2_frame_parse_header`/`_encode_header` round-trip the 9-octet
   frame header (24-bit length, type, flags, 31-bit stream id with
