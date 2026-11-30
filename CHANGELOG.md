@@ -10,6 +10,18 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- `cfw/session.h`: stateless signed session tokens and cookie helpers
+  (ADR 0081) — `cfw_session_encode`/`cfw_session_decode` wrap
+  `cfw_signed` envelopes over a canonical `{expires, subject}` payload
+  (subject capped at 1024 bytes to stay inside cookie limits),
+  `cfw_session_id_generate` produces fixation-resistant 128-bit
+  session ids, and `cfw_session_cookie_set`/`_clear`/`_read` render
+  and extract Set-Cookie/Cookie values on top of `cfw_cookie`.
+- ADR 0081 scopes the Phase 9 application-facing security primitives
+  (session tokens, CSRF helpers, in-memory rate limiting).
+
 ## [1.2.0] - 2026-11-30
 
 ### Added

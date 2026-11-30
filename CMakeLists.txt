@@ -94,6 +94,7 @@ set(CFW_SOURCES
     src/cfw/route.c
     src/cfw/security_headers.c
     src/cfw/server.c
+    src/cfw/session.c
     src/cfw/signed.c
     src/cfw/span.c
     src/cfw/static.c

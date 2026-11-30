@@ -28,6 +28,7 @@
 #include <cfw/route.h>
 #include <cfw/security_headers.h>
 #include <cfw/server.h>
+#include <cfw/session.h>
 #include <cfw/signed.h>
 #include <cfw/span.h>
 #include <cfw/static.h>

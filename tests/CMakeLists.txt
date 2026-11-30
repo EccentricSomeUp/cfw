@@ -79,6 +79,7 @@ add_executable(cfw_unit_tests
     unit/test_route.c
     unit/test_security_headers.c
     unit/test_server.c
+    unit/test_session.c
     unit/test_signed.c
     unit/test_span.c
     unit/test_static.c
