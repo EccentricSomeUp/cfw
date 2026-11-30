@@ -92,12 +92,15 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   measure the fraction of injected bugs the suite kills. For critical
   infrastructure this answers "are the tests actually testing?" — a
   per-module kill-rate dashboard is far more honest than line coverage.
-- **Branch coverage gates.** *Reporting landed:* the `coverage`
+- **Branch coverage gates.** *Landed:* the `coverage`
   configure preset (Clang `-fprofile-instr-generate`),
   `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a
   per-file line/region/branch report plus a `coverage.json` artifact.
-  Remaining: ratchet thresholds per module once the baseline is
-  reviewed.
+  The job also enforces total-coverage ratchet floors
+  (`CFW_COV_MIN_REGION/LINE/BRANCH/FUNCTION`, ~3 points under the
+  reviewed baseline) — coverage can only go up. Remaining: per-module
+  floors for the weakest files (e.g. `http1_conn.c` at ~58% branch)
+  once those modules get dedicated tests.
 - **Audit-catalog coverage matrix.** *Landed:* `tests/audit-map.txt`
   maps every `docs/security/audit-catalog.md` section to concrete
   test-case names, files, presets, and CI jobs;

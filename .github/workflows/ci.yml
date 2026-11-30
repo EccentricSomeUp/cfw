@@ -240,6 +240,16 @@ jobs:
   coverage:
     name: coverage report
     runs-on: ubuntu-latest
+    env:
+      # Ratchet floors ~3 points below the reviewed baseline
+      # (region 87.9 / line 84.4 / branch 73.3 / function 94.0) so
+      # ordinary test churn passes while real coverage regressions
+      # fail. Raise the floors as coverage improves; never lower
+      # them to make a change pass.
+      CFW_COV_MIN_REGION: "85"
+      CFW_COV_MIN_LINE: "82"
+      CFW_COV_MIN_BRANCH: "70"
+      CFW_COV_MIN_FUNCTION: "90"
     steps:
       - uses: actions/checkout@v7
 

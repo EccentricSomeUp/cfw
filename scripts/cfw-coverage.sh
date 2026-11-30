@@ -14,6 +14,10 @@
 # the clang major version (llvm-cov, llvm-cov-18, ... are probed).
 # Outputs: build/coverage/coverage.profdata, coverage-report.txt,
 # coverage.json.
+#
+# Optional ratchet gate: set CFW_COV_MIN_REGION, CFW_COV_MIN_LINE,
+# CFW_COV_MIN_BRANCH, and/or CFW_COV_MIN_FUNCTION (percentages) to
+# fail when total coverage drops below the floor. Unset = report only.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -83,3 +87,49 @@ fi
 
 echo "cfw-coverage: report written to $build_dir/coverage-report.txt"
 tail -5 "$build_dir/coverage-report.txt"
+
+# Optional ratchet gate: fail when total coverage drops below the
+# floors below. Set via environment; unset means report-only. Values
+# are percentages; comparisons are numeric, not string.
+min_region="${CFW_COV_MIN_REGION:-}"
+min_line="${CFW_COV_MIN_LINE:-}"
+min_branch="${CFW_COV_MIN_BRANCH:-}"
+min_function="${CFW_COV_MIN_FUNCTION:-}"
+if [[ -n "$min_region$min_line$min_branch$min_function" ]]; then
+    total="$(awk '$1 == "TOTAL" {print; exit}' \
+        "$build_dir/coverage-report.txt")"
+    if [[ -z "$total" ]]; then
+        echo "cfw-coverage: could not find TOTAL row in report" >&2
+        exit 1
+    fi
+    # Columns: name regions miss % functions miss % lines miss %
+    #          branches miss %
+    region_pct="$(printf '%s\n' "$total" | awk '{print $4}')"
+    line_pct="$(printf '%s\n' "$total" | awk '{print $10}')"
+    branch_pct="$(printf '%s\n' "$total" | awk '{print $13}')"
+    func_pct="$(printf '%s\n' "$total" | awk '{print $7}')"
+    gate_fail=0
+    check_floor() {
+        local label="$1" actual="$2" floor="$3"
+        if [[ -n "$floor" ]]; then
+            if awk -v a="$actual" -v f="$floor" \
+                'BEGIN { exit !(a + 0 >= f + 0) }'; then
+                printf 'cfw-coverage: %-9s %6s%% >= floor %s%%\n' \
+                    "$label" "$actual" "$floor"
+            else
+                printf 'cfw-coverage: %-9s %6s%% BELOW floor %s%%\n' \
+                    "$label" "$actual" "$floor" >&2
+                gate_fail=1
+            fi
+        fi
+    }
+    check_floor region "$region_pct" "$min_region"
+    check_floor line "$line_pct" "$min_line"
+    check_floor branch "$branch_pct" "$min_branch"
+    check_floor function "$func_pct" "$min_function"
+    if [[ $gate_fail -ne 0 ]]; then
+        echo "cfw-coverage: coverage gate FAILED" >&2
+        exit 1
+    fi
+    echo "cfw-coverage: coverage gate passed"
+fi

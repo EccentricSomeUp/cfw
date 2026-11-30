@@ -196,7 +196,12 @@ live TLS server covering version negotiation, ALPN, resumption, and
 certificate verification. A `coverage` job builds the `coverage`
 preset (Clang source-based coverage), runs ctest under
 `-fprofile-instr-generate`, and emits an llvm-cov line/region/branch
-report; reproduce locally with `scripts/cfw-coverage.sh`.
+report; reproduce locally with `scripts/cfw-coverage.sh`. The same
+job enforces ratchet floors via `CFW_COV_MIN_REGION`,
+`CFW_COV_MIN_LINE`, `CFW_COV_MIN_BRANCH`, and
+`CFW_COV_MIN_FUNCTION` — set ~3 points below the reviewed baseline so
+test churn passes but real coverage regressions fail. Raise floors as
+coverage improves; never lower them to make a change pass.
 
 Aspirational directions for deepening the suite — fuzzing maturity,
 chaos/fault-injection testing, property-based and metamorphic oracles,

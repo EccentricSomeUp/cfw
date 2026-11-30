@@ -56,6 +56,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   pipelining, and abrupt teardown interleavings. Wired into
   `run.sh`, the CI fuzz matrix, Windows corpus replay, and
   `cfw-fuzz-coverage.sh`; seeded by `seq-NN-*.bin` corpus entries.
+- Coverage ratchet gate: `scripts/cfw-coverage.sh` now fails when
+  total region/line/branch/function coverage drops below
+  `CFW_COV_MIN_*` floors; the `coverage` CI job sets floors ~3 points
+  under the reviewed baseline (87.9/84.4/73.3/94.0) so coverage can
+  only ratchet up.
 
 ### Fixed
 
