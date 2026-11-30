@@ -128,6 +128,22 @@ Use the change→test map below for quick local iteration; the full
 `ctest --preset <preset>` run remains the merge gate. Filters compose
 with the suite prefix shown in `--list` output.
 
+`scripts/cfw-test-map.sh [file ...]` automates this table: given changed
+paths (or the working-tree diff with no args) it prints the narrowest
+suggested commands — unit filters, `cfw_security_tests`, the
+integration ctest regex, fuzz corpus replay targets, and the
+differential oracle for HTTP/1.x parser changes. Build files and public
+headers (`CMakeLists.txt`, `include/cfw/cfw.h`, presets) escalate to
+the full suite automatically.
+
+Quick inner-loop tier (unit + security only, no TLS, no fuzz replay):
+
+```sh
+cmake --preset debug && cmake --build --preset debug
+./build/debug/tests/cfw_unit_tests --filter <area>
+./build/debug/tests/cfw_security_tests
+```
+
 | Changed area | Quick filter(s) | Also run |
 | --- | --- | --- |
 | `src/cfw/http*.c`, `include/cfw/http*.h` | `http`, `http1`, `http2`, `hpack` | `cfw_security_tests`, `cfw_integration_tests` |
