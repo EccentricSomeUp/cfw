@@ -19,6 +19,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `cfw_session_id_generate` produces fixation-resistant 128-bit
   session ids, and `cfw_session_cookie_set`/`_clear`/`_read` render
   and extract Set-Cookie/Cookie values on top of `cfw_cookie`.
+- `cfw/csrf.h`: synchronizer-pattern CSRF tokens (ADR 0081) —
+  `cfw_csrf_issue` mints a `cfw_signed` envelope binding a caller
+  context (e.g. session subject) with a random nonce and expiry;
+  `cfw_csrf_verify` enforces the double-submit rule (byte-identical
+  cookie/header tokens, valid, unexpired, context-matching);
+  `cfw_csrf_cookie_set`/`_clear` render the readable Set-Cookie
+  (SameSite recommended, HttpOnly off by default for JS delivery).
 - ADR 0081 scopes the Phase 9 application-facing security primitives
   (session tokens, CSRF helpers, in-memory rate limiting).
 

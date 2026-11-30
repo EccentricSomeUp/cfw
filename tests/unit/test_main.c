@@ -11,6 +11,7 @@ extern const cfw_test_case cfw_test_checked_arithmetic_cases[];
 extern const cfw_test_case cfw_test_codec_cases[];
 extern const cfw_test_case cfw_test_cookie_cases[];
 extern const cfw_test_case cfw_test_crypto_cases[];
+extern const cfw_test_case cfw_test_csrf_cases[];
 extern const cfw_test_case cfw_test_dispatch_cases[];
 extern const cfw_test_case cfw_test_error_response_cases[];
 extern const cfw_test_case cfw_test_fd_cases[];
@@ -56,6 +57,7 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"codec", cfw_test_codec_cases},
     {"cookie", cfw_test_cookie_cases},
     {"crypto", cfw_test_crypto_cases},
+    {"csrf", cfw_test_csrf_cases},
     {"dispatch", cfw_test_dispatch_cases},
     {"error_response", cfw_test_error_response_cases},
     {"fd", cfw_test_fd_cases},

@@ -75,6 +75,7 @@ set(CFW_SOURCES
     src/cfw/checked_arithmetic.c
     src/cfw/codec.c
     src/cfw/cookie.c
+    src/cfw/csrf.c
     src/cfw/crypto.c
     src/cfw/fd.c
     src/cfw/dispatch.c

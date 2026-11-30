@@ -58,6 +58,7 @@ add_executable(cfw_unit_tests
     unit/test_checked_arithmetic.c
     unit/test_codec.c
     unit/test_cookie.c
+    unit/test_csrf.c
     unit/test_crypto.c
     unit/test_dispatch.c
     unit/test_error_response.c

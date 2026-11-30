@@ -8,6 +8,7 @@
 #include <cfw/checked_arithmetic.h>
 #include <cfw/codec.h>
 #include <cfw/cookie.h>
+#include <cfw/csrf.h>
 #include <cfw/crypto.h>
 #include <cfw/fd.h>
 #include <cfw/fs.h>
