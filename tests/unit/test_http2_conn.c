@@ -957,7 +957,6 @@ static int test_h2_conn_send_data_window_retry(void)
     uint32_t sid;
     size_t plen;
     int data_frames = 0;
-    int send_window_events = 0;
 
     memset(&opts, 0, sizeof(opts));
     opts.max_out_size = 1 << 20;
@@ -1033,7 +1032,6 @@ static int test_h2_conn_send_data_window_retry(void)
             }
             CFW_TEST_ASSERT_EQ(st, CFW_OK);
             if (ev.kind == CFW_H2_EV_SEND_WINDOW) {
-                send_window_events++;
                 if (ev.stream_id == 1) {
                     got_stream_ev = 1;
                 } else if (ev.stream_id == 0) {
