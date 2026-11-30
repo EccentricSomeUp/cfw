@@ -245,6 +245,50 @@ static int test_http1_protocol_errors(void)
     return 0;
 }
 
+/* Only HTTP/1.x request versions are served: other majors are
+ * different protocols and must be rejected as protocol errors, while
+ * 1.x minor bumps are treated as HTTP/1.1 (RFC 9110 section 2.5). */
+static int test_http1_version_policy(void)
+{
+    static const char *bad[] = {
+        "GET / HTTP/2.0\r\n\r\n",
+        "GET / HTTP/2.1\r\n\r\n",
+        "GET / HTTP/5.1\r\n\r\n",
+        "GET / HTTP/0.9\r\n\r\n",
+    };
+    cfw_http1_server_options_t options = {4096, 0, 65536};
+    cfw_http1_server_t server;
+    cfw_http1_event_t events[8];
+    int count;
+    size_t i;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_test_feed_str(&server, bad[i]), CFW_OK);
+        count = cfw_test_drain(&server, events, 8);
+        CFW_TEST_ASSERT_EQ(count, 1);
+        CFW_TEST_ASSERT_EQ(events[0].kind, CFW_HTTP1_EV_ERROR);
+        CFW_TEST_ASSERT_EQ(events[0].error_kind, CFW_HTTP1_ERR_PROTOCOL);
+        cfw_http1_server_free(&server);
+    }
+
+    /* HTTP/1.2 parses and is treated with HTTP/1.1 semantics:
+     * keep-alive default on, HEAD event emitted. */
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_feed_str(&server, "GET / HTTP/1.2\r\n\r\n"),
+                       CFW_OK);
+    count = cfw_test_drain(&server, events, 8);
+    CFW_TEST_ASSERT_EQ(count, 2);
+    CFW_TEST_ASSERT_EQ(events[0].kind, CFW_HTTP1_EV_HEAD);
+    CFW_TEST_ASSERT_EQ(events[0].head.request_line.version.major, 1);
+    CFW_TEST_ASSERT_EQ(events[0].head.request_line.version.minor, 2);
+    CFW_TEST_ASSERT_EQ(events[1].kind, CFW_HTTP1_EV_MESSAGE_DONE);
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_next_event(&server, &events[0]),
+                       CFW_ERROR_WOULDBLOCK);
+    cfw_http1_server_free(&server);
+    return 0;
+}
+
 static int test_http1_resource_limits(void)
 {
     cfw_http1_server_options_t options = {64, 5, 256};
@@ -483,6 +527,7 @@ const cfw_test_case cfw_test_http1_cases[] = {
     {"http1_pipelined_requests", test_http1_pipelined_requests},
     {"http1_connection_close_and_http10", test_http1_connection_close_and_http10},
     {"http1_protocol_errors", test_http1_protocol_errors},
+    {"http1_version_policy", test_http1_version_policy},
     {"http1_resource_limits", test_http1_resource_limits},
     {"http1_body_too_large_chunked", test_http1_body_too_large_chunked},
     {"http1_limit_boundaries", test_http1_limit_boundaries},

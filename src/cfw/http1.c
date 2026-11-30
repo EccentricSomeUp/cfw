@@ -273,6 +273,15 @@ static cfw_status_t cfw_http1_try_head(cfw_http1_server_t *server,
         }
     }
 
+    /* Only HTTP/1.x is served. A different major version is a
+     * different protocol, and silently answering it would let a
+     * version-string disagreement between peers become a request
+     * smuggling vector; minor bumps within 1.x are treated as 1.1
+     * per RFC 9110 section 2.5. */
+    if (server->request_head.request_line.version.major != 1) {
+        return cfw_http1_fail(server, event, CFW_HTTP1_ERR_PROTOCOL);
+    }
+
     status = cfw_http_request_framing(&server->request_head,
                                       &server->framing);
     if (status != CFW_OK) {
