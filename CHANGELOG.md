@@ -95,6 +95,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   HTTP-aware (L7) proxy is deferred pending an asynchronous HTTP
   client — `cfw_http_client` is synchronous and cannot run inside
   the event loop.
+- ADR 0089 scopes HTTP/2 server support: phased delivery (HPACK +
+  frame codec, connection state machine, dispatch adapter sharing
+  the existing pipeline, server wiring), h2c prior-knowledge and
+  ALPN "h2" transport detection, and mandatory
+  CONTINUATION/HPACK-bomb/rapid-reset defenses.
 - ADR 0086 / Phase 12 graceful reload: documented the
   SO_REUSEPORT-based zero-downtime reload pattern in
   `docs/operations.md` (new-workers-first orchestration over
