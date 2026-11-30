@@ -1,6 +1,7 @@
 # ADR 0090: Zero-copy static-file bodies via sendfile
 
-- Status: accepted (design); implementation pending
+- Status: accepted; implemented (Linux sendfile(2); other platforms
+  fall back to the buffered stream path)
 - Date: 2026-11-30
 - Related: ADR 0036/0037 (static file serving), ADR 0085
   (precompressed variants), ADR 0089 (HTTP/2)
@@ -57,6 +58,26 @@ responses only**, layered so nothing else changes:
    (default off): when set, POSIX file opens additionally expose
    their raw handle for `file_body`; Windows/other platforms keep
    the stream path regardless.
+
+## Implementation notes (as built)
+
+- `cfw_file_body_t` carries a **borrowed** `cfw_file_t` alias (fs.h
+  copy semantics): the stream slot retains ownership and
+  `stream_end` still runs exactly once, so cleanup and the buffered
+  fallback are unchanged. "Unset" is `cfw_file_valid() == 0`.
+- `cfw_net_sendfile(sock, file_handle, offset, count, written)` in
+  net.h uses Linux `sendfile(2)` with an explicit offset (the file
+  position is never modified, keeping the stream fallback correct);
+  Windows and non-Linux POSIX return `CFW_ERROR_UNAVAILABLE`.
+- The server enables the path only for cleartext HTTP/1.1 with a
+  known-length identity response whose `file_body.size` equals
+  `stream_size`; it flushes the output queue before each sendfile so
+  headers can never be overtaken, resumes on `CFW_ERROR_WOULDBLOCK`
+  via POLL_OUT, and falls back to the stream only when sendfile
+  reports UNAVAILABLE before any byte was emitted.
+- `cfw_static_options_t.sendfile` (default off) makes
+  `cfw_static_serve` populate `res.file_body` for full and range
+  bodies, including precompressed variants.
 
 ## Consequences
 

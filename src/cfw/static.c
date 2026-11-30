@@ -237,6 +237,7 @@ cfw_status_t cfw_static_mount_init(cfw_static_mount_t *mount,
     mount->slot_stride = stride;
     mount->buffer_size = options->buffer_size;
     mount->precompressed = options->precompressed != 0;
+    mount->sendfile = options->sendfile != 0;
 
     for (i = 0; i < mount->slot_count; i++) {
         unsigned char *slot = mount->slots + i * stride;
@@ -1232,6 +1233,18 @@ cfw_status_t cfw_static_serve(cfw_request_t *req, cfw_response_t *res,
             res->stream = cfw_static_stream_read;
             res->stream_user = slot;
             res->stream_end = cfw_static_stream_end;
+            /* Zero-copy hint (ADR 0090): borrow the slot-owned handle
+             * so cleartext HTTP/1.1 servers can sendfile() the body.
+             * offset is the first byte to emit — 0 for full bodies,
+             * plan.start for ranges (the file was already seeked
+             * there, and sendfile's explicit offset leaves the
+             * position untouched for the stream fallback). */
+            if (mount->sendfile) {
+                res->file_body.file = stream->file;
+                res->file_body.offset =
+                    plan.action == CFW_STATIC_PLAN_RANGE ? plan.start : 0;
+                res->file_body.size = res->stream_size;
+            }
             return CFW_OK;
 
         seek_error:

@@ -561,6 +561,22 @@ cfw_status_t cfw_net_recv(cfw_fd_t *fd, void *buffer, size_t size,
     return cfw_net_wsa_error();
 }
 
+cfw_status_t cfw_net_sendfile(cfw_fd_t *sock, intptr_t file_handle,
+                             uint64_t offset, size_t count,
+                             size_t *written)
+{
+    /* No zero-copy file-to-socket path on Windows; callers keep the
+     * buffered stream fallback (ADR 0090). */
+    (void)sock;
+    (void)file_handle;
+    (void)offset;
+    (void)count;
+    if (written != NULL) {
+        *written = 0;
+    }
+    return CFW_ERROR_UNAVAILABLE;
+}
+
 cfw_status_t cfw_net_so_error(cfw_fd_t *fd, int *error)
 {
     int err = 0;
@@ -589,6 +605,9 @@ cfw_status_t cfw_net_so_error(cfw_fd_t *fd, int *error)
 #endif
 #include <stdio.h>
 #include <sys/socket.h>
+#if CFW_PLATFORM_LINUX
+    #include <sys/sendfile.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -1191,6 +1210,50 @@ cfw_status_t cfw_net_recv(cfw_fd_t *fd, void *buffer, size_t size,
         return CFW_OK;
     }
     return cfw_net_errno(errno);
+}
+
+cfw_status_t cfw_net_sendfile(cfw_fd_t *sock, intptr_t file_handle,
+                             uint64_t offset, size_t count,
+                             size_t *written)
+{
+#if CFW_PLATFORM_LINUX
+    off_t off;
+    ssize_t n;
+
+    if (sock == NULL || !cfw_fd_valid(sock) || written == NULL ||
+        file_handle < 0 || offset > (uint64_t)INT64_MAX) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (count == 0) {
+        *written = 0;
+        return CFW_OK;
+    }
+    off = (off_t)offset;
+    /* Explicit-offset form leaves the file's own position untouched,
+     * so buffered readers sharing the handle stay consistent. */
+    n = sendfile((int)sock->handle, (int)file_handle, &off, count);
+    if (n > 0) {
+        *written = (size_t)n;
+        return CFW_OK;
+    }
+    *written = 0;
+    if (n == 0) {
+        return CFW_ERROR_IO;
+    }
+    return cfw_net_errno(errno);
+#else
+    /* macOS/BSD sendfile variants and other POSIX targets: keep the
+     * buffered stream fallback until a per-platform path is added
+     * (ADR 0090). */
+    (void)sock;
+    (void)file_handle;
+    (void)offset;
+    (void)count;
+    if (written != NULL) {
+        *written = 0;
+    }
+    return CFW_ERROR_UNAVAILABLE;
+#endif
 }
 
 cfw_status_t cfw_net_so_error(cfw_fd_t *fd, int *error)

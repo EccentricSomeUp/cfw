@@ -8,8 +8,20 @@
 
 #include "test_loopback.h"
 
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if CFW_PLATFORM_WINDOWS
+    #include <direct.h>
+    #ifndef _CRT_SECURE_NO_WARNINGS
+        #define _CRT_SECURE_NO_WARNINGS
+    #endif
+#else
+    #include <sys/stat.h>
+    #include <unistd.h>
+#endif
 
 static cfw_status_t cfw_test_connect(cfw_fd_t *client, uint16_t port)
 {
@@ -4923,6 +4935,287 @@ static int test_server_http2_http1_fallback(void)
     return 0;
 }
 
+/* Zero-copy file body (ADR 0090): the handler supplies res.file_body
+ * while its stream_fn is rigged to fail — if the server fell back to
+ * the buffered path the connection would die, so a correct response
+ * proves the sendfile path engaged. */
+typedef struct {
+    cfw_file_stream_t stream;
+    unsigned char buf[256];
+    uint64_t size;
+    int stream_calls;
+} cfw_test_file_body_state;
+
+static cfw_status_t cfw_test_poison_stream(void *user, cfw_span_t *chunk,
+                                           int *eof)
+{
+    cfw_test_file_body_state *st =
+        (cfw_test_file_body_state *)user;
+    (void)chunk;
+    (void)eof;
+    st->stream_calls++;
+    return CFW_ERROR_IO;
+}
+
+static void cfw_test_file_body_stream_end(void *user)
+{
+    cfw_test_file_body_state *st =
+        (cfw_test_file_body_state *)user;
+    cfw_file_stream_close(&st->stream);
+}
+
+static cfw_status_t cfw_test_file_body_handler(cfw_request_t *req,
+                                               cfw_response_t *res,
+                                               void *user)
+{
+    cfw_test_file_body_state *st =
+        (cfw_test_file_body_state *)user;
+    (void)req;
+    res->status = CFW_HTTP_STATUS_OK;
+    res->stream = cfw_test_poison_stream;
+    res->stream_user = st;
+    res->stream_end = cfw_test_file_body_stream_end;
+    res->stream_size = st->size;
+    res->file_body.file = st->stream.file;
+    res->file_body.offset = 0;
+    res->file_body.size = st->size;
+    return CFW_OK;
+}
+
+static int test_server_sendfile_file_body(void)
+{
+    cfw_test_server ts;
+    cfw_fd_t client;
+    cfw_test_file_body_state st;
+    const char *path = "cfw_test_srv_filebody.bin";
+    static const char payload[] =
+        "cfw-sendfile-proof-0123456789-abcdefghijklmnopqrstuvwxyz-"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghijklmnopqrstuvwxyz-"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-FBODY-TAIL";
+    FILE *fp;
+    char *response;
+    char clen[48];
+    size_t used = 0;
+    size_t head_len;
+    intptr_t n;
+    cfw_strview_t pattern;
+
+    fp = fopen(path, "wb");
+    CFW_TEST_ASSERT_TRUE(fp != NULL);
+    CFW_TEST_ASSERT_EQ(fwrite(payload, 1, sizeof(payload) - 1, fp),
+                       sizeof(payload) - 1);
+    CFW_TEST_ASSERT_EQ(fclose(fp), 0);
+
+    memset(&st, 0, sizeof(st));
+    CFW_TEST_ASSERT_EQ(cfw_file_stream_init(&st.stream, path, st.buf,
+                                            sizeof(st.buf)),
+                       CFW_OK);
+    st.size = sizeof(payload) - 1;
+    snprintf(clen, sizeof(clen), "Content-Length: %u",
+             (unsigned)st.size);
+
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup(&ts, (cfw_duration_t){0},
+                                             (cfw_duration_t){0}, 8),
+                       0);
+    cfw_strview_from_cstr(&pattern, "/fb");
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts.dispatch,
+                                              CFW_HTTP_METHOD_GET,
+                                              &pattern,
+                                              cfw_test_file_body_handler,
+                                              &st),
+                       CFW_OK);
+
+    response = (char *)malloc(16384);
+    CFW_TEST_ASSERT_TRUE(response != NULL);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /fb HTTP/1.1\r\n"
+                                     "Host: fb\r\n\r\n"),
+                       0);
+    n = cfw_test_recv_until(&ts.server, &client, response, 16384,
+                            "FBODY-TAIL", &used);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[used] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used, clen));
+    CFW_TEST_ASSERT_FALSE(cfw_test_contains(response, used,
+                                            "chunked"));
+    /* The poisoned stream was never pulled. */
+    CFW_TEST_ASSERT_EQ(st.stream_calls, 0);
+    /* stream_end ran once the body completed: file is closed. */
+    CFW_TEST_ASSERT_FALSE(cfw_file_valid(&st.stream.file));
+    {
+        const char *body = strstr(response, "\r\n\r\n");
+        CFW_TEST_ASSERT_TRUE(body != NULL);
+        body += 4;
+        head_len = (size_t)(body - response);
+        CFW_TEST_ASSERT_EQ(used - head_len, sizeof(payload) - 1);
+        CFW_TEST_ASSERT_EQ(memcmp(body, payload, sizeof(payload) - 1),
+                           0);
+    }
+
+    cfw_fd_close(&client);
+    cfw_test_server_teardown(&ts);
+    free(response);
+    CFW_TEST_ASSERT_EQ(remove(path), 0);
+    return 0;
+}
+
+/* End-to-end sendfile through the real cfw_static mount (ADR 0090):
+ * identity GET, a Range request exercising the offset path, and HEAD
+ * header suppression. */
+static int cfw_test_srv_mkdir(const char *path)
+{
+#if CFW_PLATFORM_WINDOWS
+    return _mkdir(path);
+#else
+    return mkdir(path, 0755);
+#endif
+}
+
+static int test_server_sendfile_static(void)
+{
+    cfw_test_server ts;
+    cfw_fd_t client;
+    cfw_static_mount_t mount;
+    cfw_arena_t *mount_arena = NULL;
+    cfw_static_options_t sopts;
+    const char *dir = "cfw_test_srv_static";
+    char path[600];
+    unsigned char payload[40960];
+    char *response = NULL;
+    char clen[48];
+    size_t used = 0;
+    size_t i;
+    intptr_t n;
+    FILE *fp;
+    char cmd[256];
+
+    for (i = 0; i < sizeof(payload); i++) {
+        payload[i] = (unsigned char)('a' + (i % 26));
+    }
+    /* Unique tail marker for recv_until (14 bytes, no NUL). */
+    memcpy(payload + sizeof(payload) - 14, "SENDFILE-TAIL!", 14);
+
+    CFW_TEST_ASSERT_TRUE(cfw_test_srv_mkdir(dir) == 0 ||
+                         errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/blob.bin", dir);
+    fp = fopen(path, "wb");
+    CFW_TEST_ASSERT_TRUE(fp != NULL);
+    CFW_TEST_ASSERT_EQ(fwrite(payload, 1, sizeof(payload), fp),
+                       sizeof(payload));
+    CFW_TEST_ASSERT_EQ(fclose(fp), 0);
+
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup(&ts, (cfw_duration_t){0},
+                                             (cfw_duration_t){0}, 8),
+                       0);
+
+    mount_arena = cfw_arena_create(1 << 20);
+    CFW_TEST_ASSERT_TRUE(mount_arena != NULL);
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.root = dir;
+    sopts.url_prefix = "/static";
+    sopts.max_concurrent = 2;
+    sopts.buffer_size = 4096;
+    sopts.arena = mount_arena;
+    sopts.sendfile = 1;
+    CFW_TEST_ASSERT_EQ(cfw_static_mount_init(&mount, &sopts), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_use(&ts.dispatch, cfw_static_serve,
+                                        &mount),
+                       CFW_OK);
+
+    response = (char *)malloc(1 << 17);
+    CFW_TEST_ASSERT_TRUE(response != NULL);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+
+    /* Full-body GET: 40 KiB exceeds socket buffers, exercising the
+     * WOULDBLOCK/POLL_OUT resume inside the file-send pump. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /static/blob.bin HTTP/1.1\r\n"
+                                     "Host: sf\r\n\r\n"),
+                       0);
+    n = cfw_test_recv_until(&ts.server, &client, response, 1 << 17,
+                            "SENDFILE-TAIL!", &used);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[used] = '\0';
+    {
+        const char *body;
+        snprintf(clen, sizeof(clen), "Content-Length: %u",
+                 (unsigned)sizeof(payload));
+        CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used, clen));
+        CFW_TEST_ASSERT_FALSE(cfw_test_contains(response, used,
+                                                "chunked"));
+        body = strstr(response, "\r\n\r\n");
+        CFW_TEST_ASSERT_TRUE(body != NULL);
+        body += 4;
+        CFW_TEST_ASSERT_EQ((size_t)(response + used - body),
+                           sizeof(payload));
+        CFW_TEST_ASSERT_EQ(memcmp(body, payload, sizeof(payload)), 0);
+    }
+
+    /* Range request: sendfile offset path must emit exactly the
+     * requested slice with a 206 + Content-Range. */
+    used = 0;
+    memset(response, 0, 1 << 16);
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /static/blob.bin HTTP/1.1\r\n"
+                                     "Host: sf\r\n"
+                                     "Range: bytes=100-199\r\n\r\n"),
+                       0);
+    /* The slice's last 10 bytes are a recognizable marker. */
+    {
+        char marker[11];
+        memcpy(marker, payload + 190, 10);
+        marker[10] = '\0';
+        n = cfw_test_recv_until(&ts.server, &client, response,
+                                1 << 16, marker, &used);
+        CFW_TEST_ASSERT_TRUE(n > 0);
+    }
+    response[used] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used, "206"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used,
+                                           "Content-Range: bytes 100-199"));
+    {
+        const char *body = strstr(response, "\r\n\r\n");
+        CFW_TEST_ASSERT_TRUE(body != NULL);
+        body += 4;
+        CFW_TEST_ASSERT_EQ((size_t)(response + used - body), 100u);
+        CFW_TEST_ASSERT_EQ(memcmp(body, payload + 100, 100), 0);
+    }
+
+    /* HEAD: headers only, no body bytes. */
+    used = 0;
+    memset(response, 0, 1 << 16);
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "HEAD /static/blob.bin HTTP/1.1\r\n"
+                                     "Host: sf\r\n\r\n"),
+                       0);
+    n = cfw_test_recv_until(&ts.server, &client, response, 1 << 16,
+                            "\r\n\r\n", &used);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[used] = '\0';
+    {
+        snprintf(clen, sizeof(clen), "Content-Length: %u",
+                 (unsigned)sizeof(payload));
+        CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used, clen));
+    }
+
+    cfw_fd_close(&client);
+    cfw_test_server_teardown(&ts);
+    free(response);
+    if (mount_arena != NULL) {
+        cfw_arena_destroy(mount_arena);
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    CFW_TEST_ASSERT_EQ(system(cmd), 0);
+    return 0;
+}
+
 const cfw_test_case cfw_test_server_cases[] = {
     {"server_upload_content_length", test_server_upload_content_length},
     {"server_upload_chunked", test_server_upload_chunked},
@@ -4980,6 +5273,8 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_http2_request_response", test_server_http2_request_response},
     {"server_http2_post_body", test_server_http2_post_body},
     {"server_http2_http1_fallback", test_server_http2_http1_fallback},
+    {"server_sendfile_file_body", test_server_sendfile_file_body},
+    {"server_sendfile_static", test_server_sendfile_static},
 #if CFW_HAVE_TLS
     {"server_tls_request_response", test_server_tls_request_response},
     {"server_tls_upgrade_echo", test_server_tls_upgrade_echo},

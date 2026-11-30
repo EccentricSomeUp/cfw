@@ -4,6 +4,7 @@
 #define CFW_DISPATCH_H
 
 #include <cfw/arena.h>
+#include <cfw/fs.h>
 #include <cfw/http.h>
 #include <cfw/http1.h>
 #include <cfw/route.h>
@@ -196,6 +197,25 @@ typedef struct cfw_request {
     char request_id_storage[CFW_REQUEST_ID_MAX];
 } cfw_request_t;
 
+/* Zero-copy file-body hint (ADR 0090). When `file` is valid, the
+ * server MAY deliver the body via sendfile(2)-style transfer instead
+ * of pulling `stream`, for cleartext HTTP/1.1 connections only —
+ * TLS and HTTP/2 transports ignore it and use the stream path.
+ *
+ * Ownership: `file` is a BORROWED alias — the handle remains owned by
+ * the stream machinery (stream_user/stream_end, e.g. a cfw_static
+ * slot). The server never closes it; stream_end still runs exactly
+ * once when the body completes or the connection dies. `offset` is
+ * the first byte to emit and `size` the total byte count; the server
+ * only honors the hint when a known-length identity response is
+ * being produced, and `size` must agree with the emitted
+ * Content-Length (stream_size). */
+typedef struct cfw_file_body {
+    cfw_file_t file;
+    uint64_t offset;
+    uint64_t size;
+} cfw_file_body_t;
+
 typedef struct cfw_response {
     cfw_http_status_t status;
     /* Caller-provided header array; middleware/handlers append up to
@@ -223,6 +243,10 @@ typedef struct cfw_response {
     /* Declared stream length; see CFW_STREAM_SIZE_UNKNOWN. Appended
      * last per the struct-extension convention (docs/api-stability.md). */
     uint64_t stream_size;
+    /* Optional zero-copy body hint; see cfw_file_body_t. Appended per
+     * the struct-extension convention. "Unset" is cfw_file_valid()
+     * == 0 on file_body.file. */
+    cfw_file_body_t file_body;
 } cfw_response_t;
 
 /* Protocol upgrades (e.g. WebSocket via 101 Switching Protocols) are

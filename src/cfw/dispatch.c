@@ -552,6 +552,9 @@ cfw_status_t cfw_dispatch_request_ex2(
     res->stream_user = NULL;
     res->stream_size = CFW_STREAM_SIZE_UNKNOWN;
     res->stream_end = NULL;
+    res->file_body.offset = 0;
+    res->file_body.size = 0;
+    cfw_file_init(&res->file_body.file);
     res->user = NULL;
 
     memset(&req, 0, sizeof(req));

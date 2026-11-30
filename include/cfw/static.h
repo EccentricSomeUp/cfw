@@ -59,6 +59,13 @@ typedef struct cfw_static_options {
      * serves <path>.br or <path>.gz when present, emitting
      * Content-Encoding and Vary: Accept-Encoding. 0 = identity only. */
     int precompressed;
+    /* Nonzero lets the server deliver file bodies via zero-copy
+     * sendfile(2) where supported (ADR 0090): the response carries a
+     * cfw_file_body_t hint alongside the usual stream. Cleartext
+     * HTTP/1.1 connections use it; TLS, HTTP/2, and platforms without
+     * sendfile transparently keep the buffered stream path, so this
+     * flag is always safe to enable. 0 = stream only. */
+    int sendfile;
 } cfw_static_options_t;
 
 typedef struct cfw_static_mount {
@@ -72,6 +79,8 @@ typedef struct cfw_static_mount {
     int ready;
     /* Mirrors options.precompressed (ADR 0085). */
     int precompressed;
+    /* Mirrors options.sendfile (ADR 0090). */
+    int sendfile;
 } cfw_static_mount_t;
 
 CFW_API cfw_status_t cfw_static_mount_init(

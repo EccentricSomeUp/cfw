@@ -9,9 +9,14 @@
 #include "private/net_resolve.h"
 #include "test_loopback.h"
 
+#include <stdio.h>
+
 #if CFW_PLATFORM_WINDOWS
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #ifndef _CRT_SECURE_NO_WARNINGS
+        #define _CRT_SECURE_NO_WARNINGS
+    #endif
 #else
     #include <arpa/inet.h>
     #include <netinet/in.h>
@@ -280,11 +285,130 @@ static int test_addr_resolve_all(void)
     return 0;
 }
 
+/* Zero-copy sendfile (ADR 0090): on platforms with a sendfile path
+ * the bytes must arrive intact and the file position must stay
+ * untouched; elsewhere UNAVAILABLE with *written == 0 is the whole
+ * contract (callers keep the buffered fallback). */
+static int test_net_sendfile(void)
+{
+    cfw_fd_t pair[2];
+    cfw_file_t file;
+    const char *path = "cfw_test_sendfile_tmp.bin";
+    unsigned char payload[70000];
+    unsigned char got[70000];
+    size_t written = 0;
+    size_t off = 0;
+    size_t i;
+    cfw_status_t st;
+    FILE *fp;
+    int unsupported = 0;
+
+    for (i = 0; i < sizeof(payload); i++) {
+        payload[i] = (unsigned char)('A' + (i % 26));
+    }
+    fp = fopen(path, "wb");
+    CFW_TEST_ASSERT_TRUE(fp != NULL);
+    CFW_TEST_ASSERT_EQ(fwrite(payload, 1, sizeof(payload), fp),
+                       sizeof(payload));
+    CFW_TEST_ASSERT_EQ(fclose(fp), 0);
+
+    cfw_file_init(&file);
+    CFW_TEST_ASSERT_EQ(cfw_file_open(&file, path), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_socketpair(pair), CFW_OK);
+
+    /* Argument validation. */
+    CFW_TEST_ASSERT_EQ(cfw_net_sendfile(NULL, file.handle, 0, 8,
+                                        &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_net_sendfile(&pair[0], file.handle,
+                                        (uint64_t)INT64_MAX + 1u, 8,
+                                        &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_net_sendfile(&pair[0], -1, 0, 8, &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_net_sendfile(&pair[0], file.handle, 0, 0,
+                                        &written),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(written, 0u);
+
+    /* Push the whole file; drain the peer whenever the nonblocking
+     * socket reports WOULDBLOCK. */
+    off = 0;
+    {
+        int spins = 0;
+        while (off < sizeof(payload)) {
+            size_t sent = 0;
+            st = cfw_net_sendfile(&pair[0], file.handle, off,
+                                  sizeof(payload) - off, &sent);
+            if (st == CFW_ERROR_UNAVAILABLE) {
+                unsupported = 1;
+                break;
+            }
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                size_t drained = 0;
+                unsigned char tmp[8192];
+                CFW_TEST_ASSERT_TRUE(spins++ < 100000);
+                st = cfw_net_recv(&pair[1], tmp, sizeof(tmp), &drained);
+                CFW_TEST_ASSERT_TRUE(st == CFW_OK ||
+                                     st == CFW_ERROR_WOULDBLOCK);
+                (void)drained; /* bytes verified by the final read */
+                continue;
+            }
+            CFW_TEST_ASSERT_EQ(st, CFW_OK);
+            CFW_TEST_ASSERT_TRUE(sent != 0);
+            off += sent;
+        }
+    }
+
+    if (!unsupported) {
+        CFW_TEST_ASSERT_EQ(off, sizeof(payload));
+        /* The file's own position must be untouched: explicit-offset
+         * sendfile leaves it at 0, so a buffered read still yields
+         * the first byte. */
+        {
+            unsigned char b = 0;
+            size_t got1 = 0;
+            CFW_TEST_ASSERT_EQ(cfw_file_read(&file, &b, 1, &got1),
+                               CFW_OK);
+            CFW_TEST_ASSERT_EQ(got1, 1u);
+            CFW_TEST_ASSERT_EQ(b, payload[0]);
+        }
+        /* Drain and verify every byte. */
+        {
+            int spins = 0;
+            size_t total = 0;
+            while (total < sizeof(payload)) {
+                size_t n = 0;
+                st = cfw_net_recv(&pair[1], got + total,
+                                  sizeof(got) - total, &n);
+                if (st == CFW_ERROR_WOULDBLOCK) {
+                    CFW_TEST_ASSERT_TRUE(spins++ < 100000);
+                    cfw_test_sleep_us(1000);
+                    continue;
+                }
+                CFW_TEST_ASSERT_EQ(st, CFW_OK);
+                CFW_TEST_ASSERT_TRUE(n != 0);
+                total += n;
+            }
+            CFW_TEST_ASSERT_EQ(total, sizeof(payload));
+            CFW_TEST_ASSERT_EQ(memcmp(got, payload, sizeof(payload)),
+                               0);
+        }
+    }
+
+    cfw_fd_close(&pair[0]);
+    cfw_fd_close(&pair[1]);
+    cfw_file_close(&file);
+    CFW_TEST_ASSERT_EQ(remove(path), 0);
+    return 0;
+}
+
 const cfw_test_case cfw_test_net_cases[] = {
     {"addr_from_str_and_back", test_addr_from_str_and_back},
     {"addr_any", test_addr_any},
     {"addr_resolve_all", test_addr_resolve_all},
     {"tcp_loopback_connect_accept", test_tcp_loopback_connect_accept},
     {"net_argument_validation", test_net_argument_validation},
+    {"net_sendfile", test_net_sendfile},
     {NULL, NULL},
 };

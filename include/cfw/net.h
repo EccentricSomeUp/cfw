@@ -111,6 +111,20 @@ CFW_API cfw_status_t cfw_net_send(cfw_fd_t *fd, const void *data,
 CFW_API cfw_status_t cfw_net_recv(cfw_fd_t *fd, void *buffer, size_t size,
                                   size_t *received);
 
+/* Zero-copy file-to-socket transfer (ADR 0090). Moves up to `count`
+ * bytes starting at `offset` from the file described by
+ * `file_handle` — the `handle` value of a cfw_file_t (fs.h) — to
+ * `sock` without copying through userspace where the platform
+ * supports it (Linux sendfile(2); other platforms may return
+ * CFW_ERROR_UNAVAILABLE, in which case callers must keep a buffered
+ * fallback). The file's own offset is NOT modified. On CFW_OK,
+ * `written` holds the byte count; CFW_ERROR_WOULDBLOCK means retry
+ * when the socket is writable. `count` == 0 yields CFW_OK with
+ * *written == 0. */
+CFW_API cfw_status_t cfw_net_sendfile(cfw_fd_t *sock, intptr_t file_handle,
+                                     uint64_t offset, size_t count,
+                                     size_t *written);
+
 /* Returns the pending socket error (SO_ERROR) and clears it: *error is
  * 0 when the socket is healthy. Used after a nonblocking connect
  * completes to distinguish success from refusal/reset. */

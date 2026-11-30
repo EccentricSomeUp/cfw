@@ -10,6 +10,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- Zero-copy static-file bodies via `sendfile(2)` (ADR 0090):
+  `cfw_net_sendfile` in `cfw/net.h` moves file pages directly to the
+  socket on Linux (other platforms return `CFW_ERROR_UNAVAILABLE`);
+  `cfw_response_t.file_body` lets handlers hint a file-backed body
+  that cleartext HTTP/1.1 servers deliver without userspace copies —
+  TLS, HTTP/2, and unsupported platforms transparently keep the
+  buffered stream path; `cfw_static_options_t.sendfile` opts mounts
+  in (default off).
+
 ## [1.3.0] - 2026-11-30
 
 ### Added

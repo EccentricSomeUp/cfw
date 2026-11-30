@@ -138,6 +138,18 @@ struct cfw_server_conn {
     int stream_eof;
     int stream_chunked;
     int stream_hold_close;
+    /* Zero-copy file body (ADR 0090): while file_send is set the
+     * pump pushes the response's file_body bytes via cfw_net_sendfile
+     * directly to the socket instead of pulling stream_fn. stream_sent
+     * still counts emitted bytes so framing and audit stay identical;
+     * the stream_* fields remain live so stream_end fires and the
+     * buffered path is the automatic fallback (TLS, HTTP/2, platforms
+     * without sendfile, or sendfile UNAVAILABLE before any byte was
+     * emitted). file_handle borrows the stream-owned cfw_file_t. */
+    int file_send;
+    intptr_t file_handle;
+    uint64_t file_offset;
+    uint64_t file_remaining;
     int have_head;
     int rejecting;
     int dead;
@@ -916,6 +928,19 @@ static void cfw_server_handle_done(cfw_server_t *server,
         conn->stream_user = res.stream_user;
         conn->stream_size = res.stream_size;
         conn->stream_sent = 0;
+        /* Zero-copy hint (ADR 0090): only for cleartext HTTP/1.1 —
+         * the TLS transport and the h2 path never reach this code —
+         * and only when the declared length agrees with the file
+         * body so identity framing stays correct. */
+        conn->file_send =
+            conn->http.transport == NULL &&
+            cfw_file_valid(&res.file_body.file) &&
+            res.file_body.size != 0 &&
+            res.stream_size != CFW_STREAM_SIZE_UNKNOWN &&
+            res.file_body.size == res.stream_size;
+        conn->file_handle = res.file_body.file.handle;
+        conn->file_offset = res.file_body.offset;
+        conn->file_remaining = res.file_body.size;
         conn->stream_chunk = (cfw_span_t){0};
         conn->stream_pos = 0;
         conn->stream_eof = 0;
@@ -941,6 +966,7 @@ static void cfw_server_handle_done(cfw_server_t *server,
     } else {
         conn->stream_fn = NULL;
         conn->stream_end = NULL;
+        conn->file_send = 0;
     }
 
     /* Signal connection persistence explicitly: HTTP/1.0 clients
@@ -1148,6 +1174,59 @@ static void cfw_server_stream_pump(cfw_server_t *server,
         size_t overhead;
         size_t n;
 
+        /* Zero-copy file body (ADR 0090): sendfile writes bypass the
+         * http output queue, so they may only run once the queued
+         * head has fully drained — otherwise file bytes could overtake
+         * response headers on the wire. stream_sent advances with
+         * every byte so the declared-length check below finalizes the
+         * stream exactly like the buffered path. */
+        if (conn->file_send && conn->file_remaining != 0) {
+            size_t want;
+            size_t sent = 0;
+            cfw_status_t fst;
+
+            if (cfw_http1_conn_pending_out(&conn->http) != 0) {
+                if (cfw_http1_conn_flush(&conn->http) == CFW_ERROR_IO) {
+                    conn->dead = 1;
+                    return;
+                }
+                if (cfw_http1_conn_pending_out(&conn->http) != 0) {
+                    return; /* queue still draining: POLL_OUT retries */
+                }
+            }
+            want = conn->file_remaining > CFW_SERVER_STREAM_PIECE
+                       ? CFW_SERVER_STREAM_PIECE
+                       : (size_t)conn->file_remaining;
+            fst = cfw_net_sendfile(&conn->http.fd, conn->file_handle,
+                                   conn->file_offset, want, &sent);
+            if (fst == CFW_ERROR_UNAVAILABLE && conn->stream_sent == 0) {
+                /* Platform has no sendfile path and nothing has been
+                 * emitted yet: hand the body back to the buffered
+                 * stream. Explicit-offset sendfile never moved the
+                 * file position, so the stream reads from the start. */
+                conn->file_send = 0;
+            } else if (fst == CFW_ERROR_WOULDBLOCK) {
+                return;
+            } else if (fst != CFW_OK) {
+                conn->dead = 1;
+                return;
+            } else {
+                conn->file_offset += sent;
+                conn->file_remaining -= sent;
+                conn->stream_sent += sent;
+                conn->audit_response_bytes += sent;
+                /* Progress re-arms the drain deadline, matching the
+                 * buffered pump's inactivity semantics. */
+                cfw_server_conn_deadline(
+                    conn, server->options.keep_alive_timeout);
+                if (conn->file_remaining != 0) {
+                    continue;
+                }
+                /* remaining == 0: fall through — stream_sent ==
+                 * stream_size marks the stream eof below. */
+            }
+        }
+
         /* A declared-length stream is complete once stream_size
          * bytes have been queued; the response does not require the
          * stream to signal eof, and source bytes beyond the declared
@@ -1158,7 +1237,7 @@ static void cfw_server_stream_pump(cfw_server_t *server,
         }
 
         /* Fetch the next chunk when the current one is exhausted. */
-        if (!conn->stream_eof &&
+        if (!conn->stream_eof && !conn->file_send &&
             conn->stream_pos >= conn->stream_chunk.size) {
             int eof = 0;
             cfw_span_t next;
@@ -1204,6 +1283,7 @@ static void cfw_server_stream_pump(cfw_server_t *server,
                 conn->http.close_after_write = conn->stream_hold_close;
             }
             conn->stream_fn = NULL;
+            conn->file_send = 0;
             if (conn->stream_end != NULL) {
                 conn->stream_end(conn->stream_user);
                 conn->stream_end = NULL;
