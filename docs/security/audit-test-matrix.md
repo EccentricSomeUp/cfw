@@ -8,6 +8,12 @@ audit can verify "covered by" claims mechanically instead of by
 memory, and so new tests can be placed against the audit they serve.
 Update it in the same change that adds or removes coverage.
 
+The machine-checked form of this mapping is `tests/audit-map.txt`,
+verified by `scripts/cfw-audit-check.sh` (CI job `audit-map`): every
+catalog section must list at least one resolving test-case, file,
+preset, or job reference there. Keep the two in sync — the manifest is
+the enforcement, this document is the rationale.
+
 Coverage legend: **unit** = `ctest` `cfw_unit`, **security** =
 `cfw_security`, **integration** = `cfw_integration`, **fuzz** =
 `tests/fuzz` corpus runs, **sanitizers** = ASan/UBSan preset runs of

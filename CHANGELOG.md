@@ -10,6 +10,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- Audit-catalog coverage map (`tests/audit-map.txt` +
+  `scripts/cfw-audit-check.sh` + `audit-map` CI job): every numbered
+  audit in `docs/security/audit-catalog.md` must map to at least one
+  resolving test-case, file, preset, or job reference, so "covered by"
+  claims are mechanically enforced rather than asserted.
+
 ## [1.6.0] - 2026-11-30
 
 ### Added

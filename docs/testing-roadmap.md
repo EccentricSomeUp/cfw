@@ -89,10 +89,12 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   per-file line/region/branch report plus a `coverage.json` artifact.
   Remaining: ratchet thresholds per module once the baseline is
   reviewed.
-- **Audit-catalog coverage matrix.** Each entry in
-  `docs/security/audit-catalog.md` maps to named tests; a CI check flags
-  audits with zero linked tests. Extends the existing audit culture into a
-  measurable property.
+- **Audit-catalog coverage matrix.** *Landed:* `tests/audit-map.txt`
+  maps every `docs/security/audit-catalog.md` section to concrete
+  test-case names, files, presets, and CI jobs;
+  `scripts/cfw-audit-check.sh` fails when an audit has zero links or a
+  link stops resolving, wired as the `audit-map` CI job. The prose
+  rationale stays in `docs/security/audit-test-matrix.md`.
 
 ### Portability hardening
 

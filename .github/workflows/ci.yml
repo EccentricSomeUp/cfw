@@ -239,6 +239,19 @@ jobs:
       - name: Run openssl s_client interop battery
         run: scripts/cfw-tls-interop.sh
 
+  # Audit-catalog coverage matrix: every numbered audit in
+  # docs/security/audit-catalog.md must map to at least one resolving
+  # test/file/preset/job reference in tests/audit-map.txt. No build
+  # required — this job only greps the tree.
+  audit-map:
+    name: audit coverage map
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify audit -> test map
+        run: scripts/cfw-audit-check.sh
+
   # ABI drift check: builds libcfw as a shared library at HEAD and at
   # the newest release tag, then diffs exported dynamic symbols. The
   # frozen ABI is additive-only; any removed or retyped symbol fails.
