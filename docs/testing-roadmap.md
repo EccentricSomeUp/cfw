@@ -173,9 +173,12 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
 - **Long-running soak job** (hours, not seconds): memory-leak detection over
   connection churn, fd-leak counting across restart cycles, TLS
   session-cache growth bounds.
-- **Performance-budget tests.** `cfw_bench` already exists — turn
-  latency/throughput regressions into nightly ctest gates with
-  noise-tolerant thresholds rather than per-commit flake.
+- **Performance-budget tests.** *Partially landed:*
+  `scripts/cfw-bench-check.sh` + `bench` CI job gate `cfw_bench`
+  throughput against a conservative req/s floor
+  (`CFW_BENCH_MIN_RPS`). Noise-tolerant by design — it catches
+  order-of-magnitude regressions, not drift. Per-runner baselines or
+  a nightly trend job remain open.
 - **Flake management.** Track per-test pass rates over time; statistically
   auto-quarantine flaky tests so they do not erode trust in the suite.
 

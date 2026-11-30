@@ -40,6 +40,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   request-timeout, keep-alive-timeout, and deadline arithmetic
   deterministically over real loopback sockets. Not public API; the
   symbol is not exported from shared builds.
+- `scripts/cfw-bench-check.sh` + `bench` CI job: runs `cfw_bench`
+  and fails when req/s drops below `CFW_BENCH_MIN_RPS` (default 8000;
+  5000 in CI for shared-runner headroom) — a catastrophe tripwire for
+  order-of-magnitude throughput regressions.
 
 ### Fixed
 

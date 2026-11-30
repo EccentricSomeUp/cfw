@@ -159,6 +159,11 @@ A manual benchmark binary, `cfw_bench` (POSIX builds only, not a CTest
 case), measures single-connection keep-alive throughput against a live
 `cfw_server_t`: `./build/release/tests/cfw_bench [requests] [warmup]`.
 Use it for relative comparisons between builds on the same machine.
+`scripts/cfw-bench-check.sh [bench-binary]` turns it into a budget
+gate: it runs the benchmark and fails when req/s drops below
+`CFW_BENCH_MIN_RPS` (default 8000 — a catastrophe tripwire, not a
+precision benchmark). The `bench` CI job runs it with a conservative
+5000 req/s floor tuned for shared runners.
 
 `scripts/cfw-abi-check.sh [baseline-ref]` enforces the additive-only
 ABI rule from `docs/api-stability.md`: it builds `libcfw` as a shared

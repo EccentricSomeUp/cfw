@@ -322,3 +322,26 @@ jobs:
 
       - name: Check exported symbols vs latest release
         run: scripts/cfw-abi-check.sh
+
+  # Performance budget: runs cfw_bench and fails below a req/s floor.
+  # Shared runners are slower and noisier than dev hardware, so the
+  # floor here is deliberately conservative — this catches
+  # order-of-magnitude regressions, not percent-level drift. Track
+  # trends via the uploaded log; tighten only with per-runner
+  # baselines.
+  bench:
+    name: performance budget
+    runs-on: ubuntu-latest
+    env:
+      CFW_BENCH_MIN_RPS: "5000"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure release
+        run: cmake --preset release
+
+      - name: Build cfw_bench
+        run: cmake --build --preset release --target cfw_bench
+
+      - name: Run performance budget check
+        run: scripts/cfw-bench-check.sh
