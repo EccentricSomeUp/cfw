@@ -401,12 +401,16 @@ int main(int argc, char **argv)
 #if CFW_HAVE_TLS
     cfw_tls_ctx_t *tls_ctx = NULL;
 #endif
-    cfw_arena_t *arena;
-    cfw_arena_t *static_arena = NULL;
-    cfw_static_mount_t static_mount;
+    /* Per-worker dispatch state: cfw_static mounts and dispatch
+     * request paths mutate arena-backed slot rings, so each server
+     * thread needs its own router/dispatch/arena set (and its own
+     * mount in static mode). */
+    cfw_arena_t *arenas[CFW_BENCH_MAX_WORKERS];
+    cfw_arena_t *static_arenas[CFW_BENCH_MAX_WORKERS];
+    cfw_static_mount_t static_mounts[CFW_BENCH_MAX_WORKERS];
+    cfw_router_t routers[CFW_BENCH_MAX_WORKERS];
+    cfw_dispatch_t dispatches[CFW_BENCH_MAX_WORKERS];
     char static_dir[128] = "";
-    cfw_router_t router;
-    cfw_dispatch_t dispatch;
     cfw_dispatch_options_t dopt;
     cfw_server_options_t sopt;
     cfw_strview_t pattern;
@@ -424,6 +428,7 @@ int main(int argc, char **argv)
     int spawned_servers = 0;
     int spawned_clients = 0;
     int servers_inited = 0;
+    int workers_inited = 0;
 
     if (requests <= 0 || workers < 1 || workers > CFW_BENCH_MAX_WORKERS) {
         fprintf(stderr, "usage: cfw_bench [requests] [warmup] [workers] "
@@ -473,27 +478,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    arena = cfw_arena_create(1u << 20);
-    if (arena == NULL || cfw_router_init(&router, arena) != CFW_OK) {
-        goto fail_gate;
-    }
-    memset(&dopt, 0, sizeof(dopt));
-    dopt.router = &router;
-    dopt.handler = cfw_bench_handler;
-    dopt.max_middleware = 4;
-    if (cfw_dispatch_init(&dispatch, arena, &dopt) != CFW_OK) {
-        goto fail_arena;
-    }
-    if (cfw_strview_from_cstr(&pattern, "/bench") != CFW_OK ||
-        cfw_dispatch_add_route(&dispatch, CFW_HTTP_METHOD_GET, &pattern,
-                               cfw_bench_handler, NULL) != CFW_OK) {
-        goto fail_arena;
-    }
+    memset(arenas, 0, sizeof(arenas));
+    memset(static_arenas, 0, sizeof(static_arenas));
 
     if (cfw_bench_use_static) {
-        /* Generate a 256 KiB file and serve it via cfw_static with
-         * sendfile enabled, exercising the zero-copy path (ADR 0090).
-         * static_dir must stay in scope: the mount retains `root`. */
+        /* Generate a 256 KiB file shared read-only by every worker's
+         * mount. static_dir must stay in scope: mounts retain
+         * `root`. */
         char path[600];
         FILE *f;
         size_t chunk;
@@ -501,15 +492,14 @@ int main(int argc, char **argv)
         cfw_bench_request = CFW_BENCH_STATIC_REQUEST;
         cfw_bench_request_len = sizeof(CFW_BENCH_STATIC_REQUEST) - 1;
 
-        static_arena = cfw_arena_create(16u << 20);
         strcpy(static_dir, "/tmp/cfw-bench-static-XXXXXX");
-        if (static_arena == NULL || mkdtemp(static_dir) == NULL) {
-            goto fail_arena;
+        if (mkdtemp(static_dir) == NULL) {
+            goto fail_workers;
         }
         snprintf(path, sizeof(path), "%s/blob.bin", static_dir);
         f = fopen(path, "wb");
         if (f == NULL) {
-            goto fail_arena;
+            goto fail_workers;
         }
         for (chunk = 0;
              chunk < CFW_BENCH_STATIC_SIZE / sizeof(cfw_bench_body);
@@ -517,26 +507,56 @@ int main(int argc, char **argv)
             if (fwrite(cfw_bench_body, 1, sizeof(cfw_bench_body), f) !=
                 sizeof(cfw_bench_body)) {
                 fclose(f);
-                goto fail_arena;
+                goto fail_workers;
             }
         }
         fclose(f);
+    }
 
-        {
+    memset(&dopt, 0, sizeof(dopt));
+    dopt.handler = cfw_bench_handler;
+    dopt.max_middleware = 4;
+
+    /* One router/dispatch/arena set per worker: dispatch request paths
+     * allocate from dispatch->arena (e.g. the 405 Allow header) and
+     * cfw_static slot rings are single-threaded, so sharing them
+     * across server threads is unsafe. */
+    for (i = 0; i < workers && i < CFW_BENCH_MAX_WORKERS; i++) {
+        arenas[i] = cfw_arena_create(1u << 20);
+        if (arenas[i] == NULL ||
+            cfw_router_init(&routers[i], arenas[i]) != CFW_OK) {
+            goto fail_workers;
+        }
+        dopt.router = &routers[i];
+        if (cfw_dispatch_init(&dispatches[i], arenas[i], &dopt) !=
+                CFW_OK ||
+            cfw_strview_from_cstr(&pattern, "/bench") != CFW_OK ||
+            cfw_dispatch_add_route(&dispatches[i], CFW_HTTP_METHOD_GET,
+                                   &pattern, cfw_bench_handler,
+                                   NULL) != CFW_OK) {
+            goto fail_workers;
+        }
+        if (cfw_bench_use_static) {
             cfw_static_options_t mopts;
             memset(&mopts, 0, sizeof(mopts));
             mopts.root = static_dir;
             mopts.url_prefix = "/static";
-            mopts.max_concurrent = 256;
+            mopts.max_concurrent = 64;
             mopts.buffer_size = 16384;
-            mopts.arena = static_arena;
             mopts.sendfile = 1;
-            if (cfw_static_mount_init(&static_mount, &mopts) != CFW_OK ||
-                cfw_dispatch_use(&dispatch, cfw_static_serve,
-                                 &static_mount) != CFW_OK) {
-                goto fail_arena;
+            static_arenas[i] = cfw_arena_create(4u << 20);
+            if (static_arenas[i] == NULL) {
+                goto fail_workers;
+            }
+            mopts.arena = static_arenas[i];
+            if (cfw_static_mount_init(&static_mounts[i], &mopts) !=
+                    CFW_OK ||
+                cfw_dispatch_use(&dispatches[i], cfw_static_serve,
+                                 &static_mounts[i]) != CFW_OK) {
+                goto fail_workers;
             }
         }
+        workers_inited++;
     }
 
     /* Servers: worker 0 binds an ephemeral port first so the rest can
@@ -546,7 +566,7 @@ int main(int argc, char **argv)
         memset(&sopt, 0, sizeof(sopt));
         sopt.host = "127.0.0.1";
         sopt.port = port;
-        sopt.dispatch = &dispatch;
+        sopt.dispatch = &dispatches[i];
         sopt.http.max_head_size = 8192;
         sopt.http.max_body_size = 65536;
         sopt.http.max_pending_size = 65536;
@@ -653,11 +673,15 @@ int main(int argc, char **argv)
     }
     cfw_mutex_destroy(&gate.mutex);
     cfw_cond_destroy(&gate.cond);
-    cfw_arena_destroy(arena);
-    cfw_bench_static_cleanup(static_dir);
-    if (static_arena != NULL) {
-        cfw_arena_destroy(static_arena);
+    for (i = 0; i < workers_inited; i++) {
+        if (static_arenas[i] != NULL) {
+            cfw_arena_destroy(static_arenas[i]);
+        }
+        if (arenas[i] != NULL) {
+            cfw_arena_destroy(arenas[i]);
+        }
     }
+    cfw_bench_static_cleanup(static_dir);
 #if CFW_HAVE_TLS
     if (tls_ctx != NULL) {
         cfw_tls_ctx_destroy(tls_ctx);
@@ -686,13 +710,16 @@ fail_servers:
     for (i = 0; i < servers_inited; i++) {
         cfw_server_free(&servers[i]);
     }
-fail_arena:
-    cfw_arena_destroy(arena);
-    cfw_bench_static_cleanup(static_dir);
-    if (static_arena != NULL) {
-        cfw_arena_destroy(static_arena);
+fail_workers:
+    for (i = 0; i < workers_inited; i++) {
+        if (static_arenas[i] != NULL) {
+            cfw_arena_destroy(static_arenas[i]);
+        }
+        if (arenas[i] != NULL) {
+            cfw_arena_destroy(arenas[i]);
+        }
     }
-fail_gate:
+    cfw_bench_static_cleanup(static_dir);
     cfw_cond_destroy(&gate.cond);
     cfw_mutex_destroy(&gate.mutex);
 #if CFW_HAVE_TLS

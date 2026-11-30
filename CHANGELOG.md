@@ -32,6 +32,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   path; the client exchange was rewritten as head-then-counted-body
   so responses of any size fit fixed buffers. `mode:` is reported
   alongside `tls:` in the output.
+- `cfw_bench` now gives each worker thread its own
+  router/dispatch/arena set (and `cfw_static` mount in `static`
+  mode). Sharing them was unsafe: `cfw_static` slot rings are
+  single-threaded and `cfw_dispatch_request` allocates from
+  `dispatch->arena` on error paths, so multi-worker `static` runs
+  could close a file handle mid-`sendfile` (`EBADF`) and fail.
 - Opt-in io_uring pollset backend (ADR 0091): `-DCFW_ENABLE_IOURING=ON`
   on Linux builds the `cfw_pollset_t` backend on raw
   `io_uring_setup`/ring-`mmap`/`io_uring_enter` syscalls (no liburing
