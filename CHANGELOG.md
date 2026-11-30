@@ -70,6 +70,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `cfw_unit_tests` incrementally, and reports per-file kill rates —
   first baseline on `http1.c`/`http1_conn.c` detected 15/20 mutants
   (75%), with 5 survivors queued for test triage.
+- `scripts/cfw-soak.sh` + nightly `soak` CI job: runs the
+  sanitizer-instrumented ctest suite once, then drives `cfw_bench`
+  through sustained keep-alive traffic under ASan/UBSan/LSan so
+  allocator behavior the short suites miss surfaces. Triggered by
+  cron and `workflow_dispatch`, not per-commit.
 
 ### Fixed
 

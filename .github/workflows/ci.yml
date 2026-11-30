@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Nightly soak + manual trigger: long-running checks that are too
+  # slow for per-commit CI (see the soak job below).
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 jobs:
   presets:
@@ -355,3 +360,23 @@ jobs:
 
       - name: Run performance budget check
         run: scripts/cfw-bench-check.sh
+
+  # Soak: sanitizer-instrumented ctest once, then sustained cfw_bench
+  # keep-alive traffic so LSan/ASan see allocator behavior the short
+  # suites miss. Nightly + manual only — minutes of runtime, not a
+  # per-commit gate.
+  soak:
+    name: nightly soak (sanitizers)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure sanitizers
+        run: cmake --preset sanitizers
+
+      - name: Build sanitizers
+        run: cmake --build --preset sanitizers
+
+      - name: Run soak check
+        run: scripts/cfw-soak.sh build/sanitizers 500000 3

@@ -222,6 +222,20 @@ chaos/fault-injection testing, property-based and metamorphic oracles,
 deterministic simulation, mutation testing, and targeted test selection —
 are recorded in `docs/testing-roadmap.md`.
 
+### Soak
+
+`scripts/cfw-soak.sh [build-dir] [bench-requests] [rounds]` runs the
+sanitizer-instrumented ctest suite once, then drives `cfw_bench`
+through sustained keep-alive traffic under ASan/UBSan/LSan so
+allocator behavior the short suites miss surfaces (LSan runs at every
+process exit). It is a nightly/manual CI job (`soak`, cron +
+`workflow_dispatch`), not a per-commit gate — locally:
+
+```sh
+cmake --preset sanitizers && cmake --build --preset sanitizers
+scripts/cfw-soak.sh build/sanitizers 500000 3
+```
+
 ## Mutation testing
 
 `tools/mutation/cfw_mutate.py` is a stdlib-only source mutator: it

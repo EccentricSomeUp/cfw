@@ -184,9 +184,12 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
 
 ### Soak and regression infrastructure
 
-- **Long-running soak job** (hours, not seconds): memory-leak detection over
-  connection churn, fd-leak counting across restart cycles, TLS
-  session-cache growth bounds.
+- **Long-running soak job** (hours, not seconds): *partially landed —*
+  `scripts/cfw-soak.sh` runs the sanitizer suite once plus sustained
+  `cfw_bench` keep-alive traffic under ASan/UBSan/LSan as a nightly
+  CI job (`soak`, cron + `workflow_dispatch`). Still open: connection
+  churn with fd-leak counting across restart cycles, TLS
+  session-cache growth bounds, and multi-hour durations.
 - **Performance-budget tests.** *Partially landed:*
   `scripts/cfw-bench-check.sh` + `bench` CI job gate `cfw_bench`
   throughput against a conservative req/s floor
