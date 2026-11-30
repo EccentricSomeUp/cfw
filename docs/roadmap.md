@@ -217,7 +217,10 @@ Candidates, each gated on its own ADR and audit pass:
   server wiring (ALPN "h2" for TLS, prior-knowledge preface sniff
   and RFC 7540 §3.2 `Upgrade: h2c` for cleartext — ADR 0109).
   Remaining deferred items each need their own ADR: server push,
-  priority, trailer semantics, and h2 client.
+  priority, trailer semantics, and the high-level h2 client
+  (the connection-level `cfw_http2_client_conn_t` landed under
+  ADR 0111 phase A; the `cfw_http_async_client`-style event client
+  and h2 proxy upstreams remain open).
 - Response compression: start with precompressed static assets
   (`.br`/`.gz` variants negotiated via `Accept-Encoding`) as the cheap,
   safe path; a dynamic-compression backend (zlib or equivalent) is a

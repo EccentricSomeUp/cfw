@@ -68,15 +68,18 @@ abstraction exists.
   0078)
 - `http1`: HTTP/1.1 server message reader and connection binding
   (implemented; see `cfw/http.h`, `cfw/http1.h`, `cfw/http1_conn.h`)
-- `http2`: HTTP/2 server protocol stack — HPACK codec
-  (`cfw/hpack.h`), frame codec (`cfw/http2_frame.h`), connection
-  state machine with flow control (`cfw/http2_conn.h`), and a
-  dispatch adapter (`cfw/http2_app.h`) that runs h2 streams through
+- `http2`: HTTP/2 protocol stack — HPACK codec
+  (`cfw/hpack.h`), frame codec (`cfw/http2_frame.h`), server
+  connection state machine with flow control (`cfw/http2_conn.h`),
+  a client connection state machine (`cfw/http2_client.h`, ADR 0111
+  phase A: prior-knowledge preface, request HEADERS/DATA send,
+  response event stream), and a server dispatch adapter
+  (`cfw/http2_app.h`) that runs h2 streams through
   the shared `cfw_dispatch` pipeline; enabled per server via
   `cfw_server_options_t.http2` (TLS ALPN "h2" or prior-knowledge
   preface sniff with empty ALPN, cleartext prior-knowledge preface
   sniff, or RFC 7540 §3.2 `Upgrade: h2c`) — implemented, ADRs
-  0089/0109/0110
+  0089/0109/0110/0111
 - `router`: route matching and parameters (implemented; see `cfw/route.h`)
 - `dispatch`: middleware chain, per-route handlers, error mapping,
   response-head serialization, and pull-style streaming bodies with

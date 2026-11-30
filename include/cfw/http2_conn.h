@@ -101,10 +101,12 @@ typedef struct cfw_http2_event {
 
 /* The SETTINGS values this endpoint advertises to the peer in its
  * initial SETTINGS frame. Zero fields select RFC defaults:
- * header_table_size 4096, enable_push 1, max_concurrent_streams
- * unlimited, initial_window_size 65535, max_frame_size 16384,
- * max_header_list_size unlimited. Values are clamped to the RFC
- * legal ranges at init. */
+ * header_table_size 4096, enable_push 1, initial_window_size 65535,
+ * max_frame_size 16384, max_header_list_size unlimited.
+ * max_concurrent_streams 0 selects the enforced stream cap
+ * (options.max_streams, itself defaulting to 128) so the advertised
+ * value always matches what the endpoint actually allows. Values are
+ * clamped to the RFC legal ranges at init. */
 typedef struct cfw_http2_settings {
     uint32_t header_table_size;
     uint32_t enable_push;

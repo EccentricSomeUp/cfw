@@ -33,6 +33,29 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   dispatch it through the same pipeline as HPACK-decoded requests;
   `cfw_http2_conn_options_t` gains `upgrade_settings` /
   `upgrade_settings_size` for the decoded `HTTP2-Settings` payload.
+- HTTP/2 client connection (ADR 0111 phase A): new
+  `cfw/http2_client.h` provides `cfw_http2_client_conn_t`, a
+  transport-agnostic client-side connection state machine mirroring
+  `cfw_http2_conn_t` — it sends the RFC 9113 connection preface and
+  local SETTINGS at init, performs the server SETTINGS handshake,
+  encodes request HEADERS (+CONTINUATION) via `cfw_hpack_encoder`,
+  frames request DATA under connection+stream flow-control windows,
+  and decodes response HEADERS/DATA into the same
+  `cfw_http2_event_t` stream the server conn produces. Prior-knowledge
+  only (cleartext h2c or TLS with ALPN/prior-knowledge h2); the
+  high-level event-driven client and h2 proxy upstreams remain
+  deferred to later ADR 0111 phases.
+
+### Fixed
+
+- `cfw_http2_conn_t` now advertises the enforced
+  SETTINGS_MAX_CONCURRENT_STREAMS value in its initial SETTINGS
+  frame. Previously an unset `local_settings.max_concurrent_streams`
+  serialized a literal 0, which RFC 9113 §6.5.2 defines as "no new
+  streams" — compliant peers could refuse every request. The smaller
+  of `options.max_streams` and `local_settings.max_concurrent_streams`
+  now wins for both enforcement and advertisement, matching the
+  documented contract.
 
 ## [1.4.0] - 2026-11-30
 

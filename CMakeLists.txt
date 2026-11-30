@@ -93,6 +93,7 @@ set(CFW_SOURCES
     src/cfw/http_client.c
     src/cfw/http_proxy.c
     src/cfw/http2_app.c
+    src/cfw/http2_client.c
     src/cfw/http2_conn.c
     src/cfw/http2_frame.c
     src/cfw/hpack.c

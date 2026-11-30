@@ -1081,13 +1081,22 @@ cfw_status_t cfw_http2_conn_init(cfw_http2_conn_t *conn, cfw_fd_t *fd,
     if (local.max_frame_size == 0) {
         local.max_frame_size = CFW_H2_DEFAULT_MAX_FRAME_SIZE;
     }
-    conn->local = local;
     conn->our_max_frame_size = local.max_frame_size;
     conn->our_max_streams = options->max_streams != 0
                                ? options->max_streams
                                : (local.max_concurrent_streams != 0
                                       ? local.max_concurrent_streams
                                       : CFW_H2_DEFAULT_MAX_STREAMS);
+    /* The smaller of the two caps wins (see options docs). */
+    if (local.max_concurrent_streams != 0 &&
+        local.max_concurrent_streams < conn->our_max_streams) {
+        conn->our_max_streams = local.max_concurrent_streams;
+    }
+    /* Advertise the enforced limit: a literal 0 on the wire tells
+     * the peer no streams may be opened (RFC 9113 6.5.2), so unset
+     * fields must be normalized before SETTINGS is serialized. */
+    local.max_concurrent_streams = conn->our_max_streams;
+    conn->local = local;
     conn->max_header_block = options->max_header_block != 0
                                  ? options->max_header_block
                                  : CFW_H2_DEFAULT_MAX_HEADER_BLOCK;
