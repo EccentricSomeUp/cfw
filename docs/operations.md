@@ -141,3 +141,34 @@ keeps userspace crypto and behaves identically.
   descriptor would bypass or corrupt the kernel crypto state. This
   is already the framework's contract; do not hand the TLS
   connection's fd to other subsystems.
+
+## L7 reverse proxy (ADRs 0096–0099)
+
+`cfw_http_proxy_t` terminates downstream HTTP/1.1 and relays to a
+configured upstream table through a shared `cfw_http_async_client_t`.
+Deploy it with `examples/http_proxy.c` as the reference.
+
+- **Upstream selection.** Requests are distributed per request (not
+  per downstream connection) by round-robin; set
+  `options.least_connections` for fewest-in-flight scheduling.
+- **Health.** An upstream that fails
+  `options.upstream_failure_threshold` (default 3) consecutive
+  transport exchanges — connect, IO, timeout, protocol — is skipped
+  for `options.upstream_retry_cooldown` (default 30 s, sliding). HTTP
+  error statuses do not count: a live upstream returning 500s stays
+  in rotation. When every upstream is down the filter is bypassed.
+- **Keep-alive.** `options.client_options.keep_alive` pools upstream
+  connections keyed by (remote, host, TLS context); pooled
+  connections get one stale-connection retry. Downstream
+  keep-alive is honoured automatically.
+- **Limits.** Request bodies are buffered up to
+  `options.max_request_body_size` (default 1 MiB, 413 beyond);
+  responses stream through `options.out_buffer_size` (default
+  256 KiB) of per-connection staging regardless of body size.
+  `options.max_connections`, `options.idle_timeout`, and
+  `options.step_quantum` bound the rest.
+- **TLS.** Downstream TLS termination uses `options.tls_ctx`
+  (server role); per-upstream TLS uses `upstream.tls_ctx` (client
+  role) and engages kTLS where available (ADR 0093).
+- **X-Forwarded-For** is injected/extended automatically; upstreams
+  see the downstream client address, not the proxy's.
