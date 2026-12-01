@@ -26,6 +26,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   RFC 2046 multipart bodies with randomized names, filenames,
   content types, and binary part bodies — all with deterministic
   seed/iteration counterexample reporting.
+- HTTP head format/parse round-trip properties
+  (`tests/unit/test_prop_httpfmt.c`): random request and response
+  heads (methods, versions, statuses, generated header names and
+  field-content values) are formatted through
+  `cfw_http_request_head_format`/`cfw_http_response_head_format`
+  and parsed back, asserting the request/status line and every
+  header survive byte-for-byte.
 
 ## [1.6.2] - 2026-12-01
 
