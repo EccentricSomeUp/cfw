@@ -30,6 +30,9 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Soak coverage: `chaos_churn_fd` integration case hammers server
+  restart cycles with mixed graceful/RST client teardowns and asserts
+  the process fd count returns to baseline (Linux `/proc/self/fd`).
 - Mutation runner supports multiple kill oracles per source file;
   `cfw_sim_tests` now acts as a second oracle alongside the unit
   suite for `http1.c`, `http1_conn.c`, and `http.c`.

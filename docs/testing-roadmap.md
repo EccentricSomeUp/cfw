@@ -252,9 +252,11 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
 - **Long-running soak job** (hours, not seconds): *partially landed —*
   `scripts/cfw-soak.sh` runs the sanitizer suite once plus sustained
   `cfw_bench` keep-alive traffic under ASan/UBSan/LSan as a nightly
-  CI job (`soak`, cron + `workflow_dispatch`). Still open: connection
-  churn with fd-leak counting across restart cycles, TLS
-  session-cache growth bounds, and multi-hour durations.
+  CI job (`soak`, cron + `workflow_dispatch`). Connection churn with
+  fd-leak counting across restart cycles landed as
+  `chaos_churn_fd` (6 setup/teardown cycles mixing graceful and RST
+  teardowns, asserting `/proc/self/fd` returns to baseline). Still
+  open: TLS session-cache growth bounds and multi-hour durations.
 - **Performance-budget tests.** *Partially landed:*
   `scripts/cfw-bench-check.sh` + `bench` CI job gate `cfw_bench`
   throughput against a conservative req/s floor

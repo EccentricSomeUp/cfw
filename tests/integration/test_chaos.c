@@ -758,6 +758,76 @@ static int cfw_chaos_test_fd_reclaim(void)
 }
 #endif
 
+#if CFW_PLATFORM_LINUX
+/* Churn across restart cycles: repeated server setup/teardown with a
+ * mix of graceful and RST client teardowns must return the process
+ * fd count to baseline. Single-shot reclaim tests can miss slow
+ * per-cycle leaks (arena slack, listener handoff, conn-table
+ * entries); this is the soak-grade version of chaos_fd_reclaim. */
+static int cfw_chaos_test_churn_fd(void)
+{
+    int baseline;
+    int cycle;
+
+    baseline = cfw_chaos_fd_count();
+    CFW_TEST_ASSERT_TRUE(baseline >= 0);
+    for (cycle = 0; cycle < 6; cycle++) {
+        cfw_chaos_srv srv;
+        cfw_fd_t clients[4];
+        int i;
+
+        CFW_TEST_ASSERT_EQ(cfw_chaos_setup(&srv, 8, 5000), 0);
+        for (i = 0; i < 4; i++) {
+            cfw_fd_init(&clients[i]);
+            if (cfw_chaos_connect(&srv, &clients[i]) != 0) {
+                break;
+            }
+            if (i % 2 == 0) {
+                /* Complete request; response may still be in flight
+                 * when we close — exercises write-then-teardown. */
+                CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
+                                       &srv, &clients[i],
+                                       "GET /ok HTTP/1.1\r\n"
+                                       "Host: chaos\r\n\r\n"),
+                                   0);
+            } else {
+                /* Partial body then abortive close. */
+                CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
+                                       &srv, &clients[i],
+                                       "POST /ok HTTP/1.1\r\n"
+                                       "Host: chaos\r\n"
+                                       "Content-Length: 99999\r\n\r\n"
+                                       "partial"),
+                                   0);
+            }
+        }
+        cfw_chaos_pump(&srv, 40);
+        for (i = 0; i < 4; i++) {
+            if (!cfw_fd_valid(&clients[i])) {
+                continue;
+            }
+            if (i % 2 == 0) {
+                cfw_fd_close(&clients[i]);
+            } else {
+                cfw_chaos_rst(&clients[i]);
+            }
+        }
+        cfw_chaos_pump(&srv, 40);
+        /* The server must still be healthy at the end of each cycle. */
+        CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
+        cfw_chaos_teardown(&srv);
+    }
+    {
+        int after = cfw_chaos_fd_count();
+        CFW_TEST_ASSERT_TRUE(after >= 0);
+        /* Listening socket + arena slack may linger briefly; allow a
+         * small constant slack, never a per-cycle leak. */
+        CFW_TEST_ASSERT_TRUE(after <= baseline + 4);
+    }
+    return 0;
+}
+#endif
+
 #if !CFW_PLATFORM_WINDOWS
 /* Resource ceiling: an endless chunked body must be bounded by
  * max_body_size/max_pending_size — peak RSS growth stays under a
@@ -942,6 +1012,7 @@ const cfw_test_case cfw_test_chaos_cases[] = {
      cfw_chaos_test_h2c_early_preface_declined},
 #if CFW_PLATFORM_LINUX
     {"chaos_fd_reclaim", cfw_chaos_test_fd_reclaim},
+    {"chaos_churn_fd", cfw_chaos_test_churn_fd},
 #endif
 #if !CFW_PLATFORM_WINDOWS
     {"chaos_chunked_flood", cfw_chaos_test_chunked_flood},
