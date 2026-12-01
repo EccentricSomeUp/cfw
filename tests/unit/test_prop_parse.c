@@ -268,9 +268,137 @@ static int test_prop_query_identity_pairs(void)
     return failures;
 }
 
+/* RFC 9110 tchar subset for cookie names. */
+static int cfw_test_cookie_tchar(unsigned char c)
+{
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9')) {
+        return 1;
+    }
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'':
+    case '*': case '+': case '-': case '.': case '^': case '_':
+    case '`': case '|': case '~':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* RFC 6265 cookie-octet: visible ASCII except DQUOTE, comma,
+ * semicolon, backslash. */
+static int cfw_test_cookie_octet(unsigned char c)
+{
+    if (c == 0x21 || (c >= 0x23 && c <= 0x2b) ||
+        (c >= 0x2d && c <= 0x3a) || (c >= 0x3c && c <= 0x5b) ||
+        (c >= 0x5d && c <= 0x7e)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int test_prop_cookie_pairs(void)
+{
+    /* "name=value; name=value" headers must parse into exactly the
+     * generated pairs; quoted values lose their DQUOTEs. */
+    char header[8 * CFW_PROP_MAX_LEN + 32];
+    cfw_cookie_pair_t pairs[16];
+    char exp_name[16][32];
+    char exp_value[16][40];
+    size_t exp_nlen[16], exp_vlen[16];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0xC00C1E5) + seed_i * UINT64_C(0x9E3779B1);
+        for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
+            unsigned npairs = 1 + (unsigned)cfw_test_prng_below(&rng, 8);
+            size_t pos = 0, count = 0, dropped = 0;
+            unsigned pi;
+            cfw_strview_t h;
+            int bad = 0;
+
+            header[0] = '\0';
+            for (pi = 0; pi < npairs; pi++) {
+                size_t nl = 0, vl = 0;
+                int quoted;
+                /* Name: 1..16 tchar chars. */
+                {
+                    size_t target = 1 + cfw_test_prng_below(&rng, 16);
+                    while (nl < target) {
+                        unsigned char c;
+                        do {
+                            c = (unsigned char)cfw_test_prng_next(&rng);
+                        } while (!cfw_test_cookie_tchar(c));
+                        exp_name[pi][nl++] = (char)c;
+                    }
+                    exp_name[pi][nl] = '\0';
+                }
+                /* Value: 0..24 cookie-octets, sometimes DQUOTE-
+                 * wrapped (inner bytes must exclude DQUOTE). */
+                quoted = cfw_test_prng_below(&rng, 4) == 0;
+                while (vl < 24 && cfw_test_prng_below(&rng, 3) != 0) {
+                    unsigned char c;
+                    do {
+                        c = (unsigned char)cfw_test_prng_next(&rng);
+                    } while (!cfw_test_cookie_octet(c) ||
+                             (quoted && c == '"'));
+                    exp_value[pi][vl++] = (char)c;
+                }
+                exp_value[pi][vl] = '\0';
+                exp_nlen[pi] = nl;
+                exp_vlen[pi] = vl;
+                pos += (size_t)snprintf(header + pos,
+                                        sizeof(header) - pos, "%s%s=",
+                                        pi ? "; " : "", exp_name[pi]);
+                if (quoted) {
+                    header[pos++] = '"';
+                }
+                memcpy(header + pos, exp_value[pi], vl);
+                pos += vl;
+                if (quoted) {
+                    header[pos++] = '"';
+                }
+                header[pos] = '\0';
+            }
+            h.data = header;
+            h.size = pos;
+            CFW_TEST_ASSERT_EQ(cfw_cookie_parse(&h, pairs, 16, &count,
+                                                 &dropped),
+                               CFW_OK);
+            if (count != npairs || dropped != 0) {
+                fprintf(stderr, "prop cookie count mismatch seed=%zu "
+                        "iter=%zu npairs=%u count=%zu\\n",
+                        seed_i, iter, npairs, count);
+                failures++;
+                break;
+            }
+            for (pi = 0; pi < npairs; pi++) {
+                if (pairs[pi].name.size != exp_nlen[pi] ||
+                    memcmp(pairs[pi].name.data, exp_name[pi],
+                           exp_nlen[pi]) != 0 ||
+                    pairs[pi].value.size != exp_vlen[pi] ||
+                    memcmp(pairs[pi].value.data, exp_value[pi],
+                           exp_vlen[pi]) != 0) {
+                    bad = 1;
+                }
+            }
+            if (bad) {
+                fprintf(stderr, "prop cookie pair bytes mismatch "
+                        "seed=%zu iter=%zu\\n", seed_i, iter);
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
 const cfw_test_case cfw_test_prop_parse_cases[] = {
     {"prop_uri_identity", test_prop_uri_identity},
     {"prop_uri_percent_expansion", test_prop_uri_percent_expansion},
     {"prop_query_identity_pairs", test_prop_query_identity_pairs},
+    {"prop_cookie_pairs", test_prop_cookie_pairs},
     {NULL, NULL},
 };

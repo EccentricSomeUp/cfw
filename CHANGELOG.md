@@ -17,7 +17,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   the seeded generator now covers HPACK integer prefix round-trips
   (edge-weighted values through every continuation tier), Huffman
   string round-trips, URI percent-expansion, escape-free decode
-  identity, and query pair splitting — all with deterministic
+  identity, query pair splitting, and Cookie-header pair parsing
+  (including DQUOTE-wrapped values) — all with deterministic
   seed/iteration counterexample reporting.
 
 ## [1.6.2] - 2026-12-01
