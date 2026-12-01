@@ -7,6 +7,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if CFW_PLATFORM_WINDOWS
+static void cfw_test_setenv(const char *name, const char *value,
+                            int overwrite)
+{
+    (void)overwrite;
+    (void)_putenv_s(name, value);
+}
+
+static void cfw_test_unsetenv(const char *name)
+{
+    /* "NAME=" deletes the variable on the Windows CRT. */
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s=", name);
+    (void)_putenv(buf);
+}
+#else
+static void cfw_test_setenv(const char *name, const char *value,
+                            int overwrite)
+{
+    setenv(name, value, overwrite);
+}
+
+static void cfw_test_unsetenv(const char *name)
+{
+    unsetenv(name);
+}
+#endif
+
 static int test_config_u64(void)
 {
     uint64_t v = 0;
@@ -199,7 +227,7 @@ static int test_config_env_get(void)
     size_t needed = 0;
     cfw_status_t st;
 
-    setenv("CFW_TEST_CONFIG_ENV", "hello-env", 1);
+    cfw_test_setenv("CFW_TEST_CONFIG_ENV", "hello-env", 1);
     st = cfw_config_env_get("CFW_TEST_CONFIG_ENV", buf, sizeof(buf),
                             &needed);
     CFW_TEST_ASSERT_EQ(st, CFW_OK);
@@ -216,13 +244,13 @@ static int test_config_env_get(void)
     CFW_TEST_ASSERT_EQ(needed, strlen("hello-env") + 1u);
 
     /* Unset variable. */
-    unsetenv("CFW_TEST_CONFIG_ENV_MISSING");
+    cfw_test_unsetenv("CFW_TEST_CONFIG_ENV_MISSING");
     st = cfw_config_env_get("CFW_TEST_CONFIG_ENV_MISSING", buf,
                             sizeof(buf), NULL);
     CFW_TEST_ASSERT_EQ(st, CFW_ERROR_NOT_FOUND);
 
     /* Empty value is a successful empty string. */
-    setenv("CFW_TEST_CONFIG_ENV_EMPTY", "", 1);
+    cfw_test_setenv("CFW_TEST_CONFIG_ENV_EMPTY", "", 1);
     st = cfw_config_env_get("CFW_TEST_CONFIG_ENV_EMPTY", buf,
                             sizeof(buf), NULL);
     CFW_TEST_ASSERT_EQ(st, CFW_OK);
@@ -240,8 +268,8 @@ static int test_config_env_get(void)
     CFW_TEST_ASSERT_EQ(cfw_config_env_get(NULL, buf, sizeof(buf),
                                           NULL),
                        CFW_ERROR_INVALID_ARGUMENT);
-    unsetenv("CFW_TEST_CONFIG_ENV");
-    unsetenv("CFW_TEST_CONFIG_ENV_EMPTY");
+    cfw_test_unsetenv("CFW_TEST_CONFIG_ENV");
+    cfw_test_unsetenv("CFW_TEST_CONFIG_ENV_EMPTY");
     return 0;
 }
 

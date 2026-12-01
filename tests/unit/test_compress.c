@@ -203,18 +203,18 @@ static int test_below_threshold_stays_identity(void)
     cfw_response_t res;
     cfw_buffer_t scratch;
     cfw_http_request_head_t head;
-    static const char small[] = "tiny";
+    static const char small_buf[] = "tiny";
     char block[128];
 
     snprintf(block, sizeof(block), "accept-encoding: gzip\r\n\r\n");
     make_head(&head, block, CFW_HTTP_METHOD_GET);
-    make_res(&res, headers, 8, small, sizeof(small) - 1);
+    make_res(&res, headers, 8, small_buf, sizeof(small_buf) - 1);
     CFW_TEST_ASSERT_EQ(cfw_buffer_init(&scratch), CFW_OK);
 
     cfw_compress_response(&head, &res, &scratch, 0);
 
-    CFW_TEST_ASSERT_EQ(res.body.size, sizeof(small) - 1);
-    CFW_TEST_ASSERT(res.body.data == (const uint8_t *)small);
+    CFW_TEST_ASSERT_EQ(res.body.size, sizeof(small_buf) - 1);
+    CFW_TEST_ASSERT(res.body.data == (const uint8_t *)small_buf);
     CFW_TEST_ASSERT(!header_has(&res, "Content-Encoding", "gzip"));
     /* Vary is still emitted: compression was possible. */
     CFW_TEST_ASSERT(header_has(&res, "Vary", "Accept-Encoding"));

@@ -282,7 +282,7 @@ static int test_proxy_echo(void)
     cfw_thread_t proxy_thread;
     uint16_t echo_port = 0;
     uint16_t proxy_port = 0;
-    char small[64];
+    char small_buf[64];
     char *large = NULL;
     size_t i;
     int attempts;
@@ -334,8 +334,8 @@ static int test_proxy_echo(void)
     proxy_started = 1;
 
     /* Small roundtrip. */
-    memset(small, 'x', sizeof(small));
-    if (cfw_test_proxy_roundtrip(proxy_port, small, sizeof(small)) !=
+    memset(small_buf, 'x', sizeof(small_buf));
+    if (cfw_test_proxy_roundtrip(proxy_port, small_buf, sizeof(small_buf)) !=
         0) {
         failed = 1;
         goto cleanup;

@@ -1352,6 +1352,11 @@ static int cfw_test_http_async_upgrade(void)
     cfw_test_result_t result;
     int rc = 1;
 
+    /* cleanup reads result.upg_* — initialize before any assert can
+     * bail out early. */
+    memset(&result, 0, sizeof(result));
+    atomic_init(&result.done, 0);
+
     memset(&httpd, 0, sizeof(httpd));
     /* 101 head followed by early protocol bytes in the same write;
      * the scripted server closes after responding, so the detached
@@ -1370,8 +1375,6 @@ static int cfw_test_http_async_upgrade(void)
     CFW_HA_ASSERT(cfw_test_client_addr(httpd.port, &addr) == CFW_OK);
     CFW_HA_ASSERT(cfw_test_make_client(&client, 4, 16) == CFW_OK);
 
-    memset(&result, 0, sizeof(result));
-    atomic_init(&result.done, 0);
     memset(&req, 0, sizeof(req));
     req.remote = &addr;
     req.host = "example.test";

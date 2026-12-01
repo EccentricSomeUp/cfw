@@ -93,14 +93,14 @@ static int test_arena_oversized_request_gets_dedicated_block(void)
 {
     cfw_arena_t *arena;
     void *big;
-    void *small;
+    void *small_buf;
 
     arena = cfw_arena_create(64);
     CFW_TEST_ASSERT(arena != NULL);
 
     CFW_TEST_ASSERT_EQ(cfw_arena_alloc(arena, 100000, &big), CFW_OK);
     CFW_TEST_ASSERT(((uintptr_t)big % CFW_TEST_ARENA_ALIGN) == 0);
-    CFW_TEST_ASSERT_EQ(cfw_arena_alloc(arena, 8, &small), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_arena_alloc(arena, 8, &small_buf), CFW_OK);
 
     cfw_arena_destroy(arena);
     return 0;

@@ -456,7 +456,7 @@ static int cfw_or_ref_chunked(const uint8_t *buf, size_t len, size_t *pos,
 
     for (;;) {
         /* Read one CRLF-terminated line; mirror the 4096 cap. */
-        size_t ls = *pos, le;
+        size_t ls = *pos, le = 0;
         int found_lf = 0;
         size_t i;
         for (i = ls; i < len; i++) {
