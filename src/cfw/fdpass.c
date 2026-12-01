@@ -189,9 +189,9 @@ cfw_status_t cfw_fd_pass_recv(cfw_fd_t *sock, cfw_fd_t *out)
 #define CFW_FDP_HDR_LEN 8u
 #define CFW_FDP_MAX_CHANS 256u
 
-/* Frame = magic(4) | len(4) | WSAPROTOCOL_INFOA, all LE. */
+/* Frame = magic(4) | len(4) | WSAPROTOCOL_INFOW, all LE. */
 #define CFW_FDP_MSG_LEN \
-    (CFW_FDP_HDR_LEN + (uint32_t)sizeof(WSAPROTOCOL_INFOA))
+    (CFW_FDP_HDR_LEN + (uint32_t)sizeof(WSAPROTOCOL_INFOW))
 
 typedef struct cfw_fdp_chan {
     SOCKET sock;
@@ -358,8 +358,8 @@ cfw_status_t cfw_fd_pass_send_to(cfw_fd_t *sock, const cfw_fd_t *fd,
     }
 
     {
-        WSAPROTOCOL_INFOA info;
-        if (WSADuplicateSocketA((SOCKET)fd->handle, target_pid,
+        WSAPROTOCOL_INFOW info;
+        if (WSADuplicateSocketW((SOCKET)fd->handle, target_pid,
                                 &info) == SOCKET_ERROR) {
             st = cfw_fdpass_wsa_error();
             goto out;
@@ -410,7 +410,7 @@ cfw_status_t cfw_fd_pass_recv(cfw_fd_t *sock, cfw_fd_t *out)
         if (chan->rx_len >= CFW_FDP_HDR_LEN) {
             uint32_t len = cfw_fdp_get32(chan->rx + 4);
             if (cfw_fdp_get32(chan->rx) != CFW_FDP_MAGIC ||
-                len != (uint32_t)sizeof(WSAPROTOCOL_INFOA)) {
+                len != (uint32_t)sizeof(WSAPROTOCOL_INFOW)) {
                 cfw_fdp_chan_free(chan);
                 st = CFW_ERROR_PROTOCOL;
                 break;
@@ -446,9 +446,9 @@ cfw_status_t cfw_fd_pass_recv(cfw_fd_t *sock, cfw_fd_t *out)
          * recv() is capped at the frame size, so no pipelined bytes
          * can sit in the buffer — reset for the next message. */
         {
-            WSAPROTOCOL_INFOA info;
+            WSAPROTOCOL_INFOW info;
             memcpy(&info, chan->rx + CFW_FDP_HDR_LEN, sizeof(info));
-            dup = WSASocketA(info.iAddressFamily, info.iSocketType,
+            dup = WSASocketW(info.iAddressFamily, info.iSocketType,
                              info.iProtocol, &info, 0,
                              WSA_FLAG_OVERLAPPED);
         }
