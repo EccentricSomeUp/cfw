@@ -2043,7 +2043,7 @@ cfw_status_t cfw_http2_client_step(cfw_http2_client_t *client,
     }
     {
         int have_earliest = 0;
-        cfw_timepoint_t earliest;
+        cfw_timepoint_t earliest = {0};
         for (i = 0; i < client->max_connections; i++) {
             cfw_h2cl_conn_t *conn = &client->conns[i];
             size_t j;
