@@ -218,6 +218,13 @@ else
     echo "cfw-release: clang/clang++ not found; skipping tsan preset" >&2
 fi
 
+# ABI drift gate (docs/testing-roadmap.md): diff exported dynamic
+# symbols against the previous release tag before spending preset time.
+# The check builds HEAD and the baseline tag as shared libraries in a
+# temp dir, so it is unaffected by the in-tree preset builds.
+echo "==> ABI drift check vs previous release"
+scripts/cfw-abi-check.sh
+
 for preset in "${PRESETS[@]}"; do
     echo "==> Preset '$preset': configure"
     cmake --preset "$preset"

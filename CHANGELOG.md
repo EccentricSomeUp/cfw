@@ -25,6 +25,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   fragments, and `static-NN-*.seed` corpus entries document the
   grammar. src/cfw/static.c function coverage under corpus replay went
   from ~15 uncovered functions to 1 (`cfw_static_trim`).
+- `scripts/cfw-release.sh` now runs `scripts/cfw-abi-check.sh` as a
+  release gate: exported dynamic symbols are diffed against the
+  previous release tag before the preset matrix runs, so ABI drift is
+  caught at release time rather than in the nightly `abi` CI job.
 - Mutation-testing coverage extended to `ws.c`, `hpack.c`,
   `http2_frame.c`, `multipart.c`, `uri.c`, and `cookie.c` with
   per-file unit-filter maps in `tools/mutation/cfw_mutate.py`; the
