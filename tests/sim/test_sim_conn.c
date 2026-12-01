@@ -126,7 +126,7 @@ static int sim_case_request_response(void)
 {
     sim_conn_env_t env;
     cfw_status_t st;
-    cfw_http1_event_t ev;
+    cfw_http1_event_t ev = {0};
     unsigned char buf[256];
     size_t got;
 
@@ -177,7 +177,7 @@ static int sim_collect_events(sim_conn_env_t *env, sim_collect_t *col)
 {
     int count = 0;
     for (;;) {
-        cfw_http1_event_t ev;
+        cfw_http1_event_t ev = {0};
         cfw_status_t st = cfw_http1_conn_next_event(&env->conn, &ev);
         if (st == CFW_ERROR_WOULDBLOCK) {
             break;
@@ -242,7 +242,7 @@ static int sim_case_chunked_dribble(void)
 static int sim_case_eof_mid_body(void)
 {
     sim_conn_env_t env;
-    cfw_http1_event_t ev;
+    cfw_http1_event_t ev = {0};
 
     CFW_TEST_ASSERT_EQ(sim_env_init(&env, 0), CFW_OK);
     {
@@ -273,7 +273,7 @@ static int sim_case_eof_mid_body(void)
 static int sim_case_rst_transport_error(void)
 {
     sim_conn_env_t env;
-    cfw_http1_event_t ev;
+    cfw_http1_event_t ev = {0};
 
     CFW_TEST_ASSERT_EQ(sim_env_init(&env, 0), CFW_OK);
     sim_peer_rst(&env.link);
@@ -339,7 +339,7 @@ static int sim_case_backpressure(void)
 static int sim_case_pipelined(void)
 {
     sim_conn_env_t env;
-    cfw_http1_event_t ev;
+    cfw_http1_event_t ev = {0};
     const char *req =
         "GET /a HTTP/1.1\r\nHost: h\r\n\r\n"
         "GET /b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
@@ -375,7 +375,7 @@ static int sim_case_pipelined(void)
 static int sim_case_protocol_error(void)
 {
     sim_conn_env_t env;
-    cfw_http1_event_t ev;
+    cfw_http1_event_t ev = {0};
 
     CFW_TEST_ASSERT_EQ(sim_env_init(&env, 0), CFW_OK);
     {
@@ -486,7 +486,7 @@ static int sim_run_seed(uint64_t seed, int verbose)
             /* Service up to a few events, checking state transitions. */
             int budget = 4;
             for (;;) {
-                cfw_http1_event_t ev;
+                cfw_http1_event_t ev = {0};
                 st = cfw_http1_conn_next_event(&env.conn, &ev);
                 if (st == CFW_ERROR_WOULDBLOCK) {
                     break;
