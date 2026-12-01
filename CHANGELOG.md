@@ -10,6 +10,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-01
+
 ### Added
 
 - Differential HTTP/1.x parser oracle
