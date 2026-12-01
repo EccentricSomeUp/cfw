@@ -391,13 +391,14 @@ cfw_status_t cfw_http1_server_next_event(cfw_http1_server_t *server,
             size_t consumed = 0;
             int finished = 0;
 
+            /* The decoder may have finished on a previous call that also
+             * produced the last body span; decode() rejects a done
+             * decoder, so check before calling it. */
+            if (server->chunked.done) {
+                cfw_http1_message_done(server, event);
+                return CFW_OK;
+            }
             if (pending.size == 0) {
-                /* The decoder may have finished on a previous call that
-                 * also produced the last body span. */
-                if (server->chunked.done) {
-                    cfw_http1_message_done(server, event);
-                    return CFW_OK;
-                }
                 return CFW_ERROR_WOULDBLOCK;
             }
             cfw_span_init(&input, pending.data, pending.size);

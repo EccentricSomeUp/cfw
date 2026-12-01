@@ -75,9 +75,20 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   through sustained keep-alive traffic under ASan/UBSan/LSan so
   allocator behavior the short suites miss surfaces. Triggered by
   cron and `workflow_dispatch`, not per-commit.
+- In-process HTTP/1.x request-smuggling oracle
+  (`tests/unit/test_http_oracle.c`): a deterministic strict RFC 9112
+  reference parser compares accepted message boundaries, decoded
+  bodies, and connection termination against `cfw_http1_server` over
+  4,000 generated adversarial streams plus fixed smuggling vectors,
+  with randomized incremental feeds.
 
 ### Fixed
 
+- HTTP/1.x server no longer rejects a pipelined request following a
+  chunked body when the decoder finishes on the same call that emits
+  the final body span: `cfw_http1_server_next_event` now checks the
+  completed decoder before attempting another decode. Found by the
+  new oracle.
 - HTTP/1.x server now rejects request versions outside the 1.x
   family: `cfw_http_version_parse` accepted any `HTTP/DIGIT+.DIGIT+`
   token, so `HTTP/2.0`, `HTTP/5.1`, etc. previously received a normal

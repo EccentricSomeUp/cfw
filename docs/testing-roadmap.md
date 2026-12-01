@@ -51,6 +51,16 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   never reads request bodies and ignores chunked TE, so body-level
   divergence needs an h11/llhttp reference — that in-process variant
   still requires a dependency ADR.
+- **In-process smuggling oracle.** *Landed:* `tests/unit/test_http_oracle.c`
+  pairs `cfw_http1_server` with an independent strict RFC 9112 reference
+  parser over 4,000 seeded adversarial streams and fixed vectors,
+  comparing accepted message boundaries, decoded bodies, and terminal
+  keep-alive state under randomized incremental feeds. It caught a real
+  chunked-decoder state bug where a pipelined request after a completed
+  body was rejected (fixed in `src/cfw/http1.c`). This is the parser-level
+  "two interpretations disagree ⇒ bug" oracle; h11/llhttp remains an
+  optional stronger external reference if a future ADR approves the
+  dependency.
 - **Fuzz the transport seam.** TLS-adjacent state, ALPN negotiation results,
   SNI handling — currently TLS paths go through real OpenSSL, which caps
   fuzz throughput. Consider a deterministic fake-TLS transport backend for
@@ -134,10 +144,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   and chunked bodies; assert invariants: encode→decode round-trips,
   canonicalization idempotence, and "two parsers disagree ⇒ bug" oracles.
   Deterministic seeds and recorded corpora per `docs/process/testing.md`.
-- **Request-smuggling oracle — the killer property.** Generate a request
-  and assert that *every* internal interpretation layer (front-end framing,
-  route matching, body reader, any proxy path) agrees on where the request
-  ends. Divergence is a smuggling bug by definition.
+- **Request-smuggling oracle — landed for HTTP/1.x wire parsing.**
+  `tests/unit/test_http_oracle.c` generates adversarial CL/TE,
+  duplicate-length, chunked-framing, obs-fold, and pipelining streams;
+  a strict reference parser and `cfw_http1_server` must agree on every
+  accepted message boundary and terminal state. The broader vision of
+  every internal interpretation layer (route matching, body readers,
+  proxy paths) agreeing remains a useful extension point.
 - **Stateful event-sequence fuzzing.** *Landed:*
   `tests/fuzz/fuzz_http1_seq.c` interprets fuzz input as a script of
   peer actions — length-prefixed SEND / EOF (`SHUT_WR`) / CLOSE /

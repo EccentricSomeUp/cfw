@@ -21,6 +21,7 @@
 1 file:tests/fuzz/fuzz_http1_conn.c
 1 file:tests/fuzz/fuzz_head_reader.c
 1 file:tests/fuzz/fuzz_multipart.c
+1 file:tests/unit/test_http_oracle.c
 1 preset:sanitizers
 
 # 2. Integer and bounds audit
@@ -41,6 +42,8 @@
 3 test:smuggling_te_multi_coding
 3 test:smuggling_obs_fold
 3 test:smuggling_chunked_bare_lf
+3 test:smuggling_fuzz
+3 test:known_vectors
 3 test:http1_protocol_errors
 3 test:h2_conn_protocol_errors
 3 test:ws_unmasked_rejected
@@ -50,6 +53,7 @@
 3 file:tests/fuzz/fuzz_http1_conn.c
 3 file:tests/fuzz/fuzz_ws_proto.c
 3 file:tests/fuzz/corpus
+3 file:tests/unit/test_http_oracle.c
 
 # 4. API misuse audit
 4 test:dispatch_validation

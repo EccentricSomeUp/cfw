@@ -708,6 +708,18 @@ static int test_http_response_serialize(void)
                                &bad_version, CFW_HTTP_STATUS_OK, buffer,
                                sizeof(buffer), &written),
                            CFW_ERROR_INVALID_ARGUMENT);
+        /* Exact-fit boundary: "HTTP/1.1 200 OK\r\n" is 17 bytes; the
+         * buffer must hold the NUL too, so capacity 17 must fail and
+         * 18 must succeed with written == 17. */
+        CFW_TEST_ASSERT_EQ(cfw_http_status_line_format(
+                               &version, CFW_HTTP_STATUS_OK, buffer, 17,
+                               &written),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        CFW_TEST_ASSERT_EQ(cfw_http_status_line_format(
+                               &version, CFW_HTTP_STATUS_OK, buffer, 18,
+                               &written),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(written, 17);
         CFW_TEST_ASSERT_EQ(cfw_http_status_line_format(
                                &version, (cfw_http_status_t)299, buffer,
                                sizeof(buffer), &written),

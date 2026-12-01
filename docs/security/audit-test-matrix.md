@@ -24,7 +24,7 @@ the same suites, **tsan** = ThreadSanitizer preset runs.
 | Coverage | Where |
 | --- | --- |
 | Allocation/deallocation paths | unit `arena/*`, `buffer/*`, `span/*`; sanitizers preset over all suites |
-| Parser buffers and cursor arithmetic | fuzz `fuzz_http*`, `fuzz_head_reader`, `fuzz_multipart`, `fuzz_query`, `fuzz_uri`; unit `http1*`, `http2_*`, `hpack`, `codec`, `multipart` |
+| Parser buffers and cursor arithmetic | fuzz `fuzz_http*`, `fuzz_head_reader`, `fuzz_multipart`, `fuzz_query`, `fuzz_uri`; unit `http1*`, `http2_*`, `hpack`, `codec`, `multipart`, `http_oracle` |
 | Callback ownership transfers | unit `http_async/*`, `http2_client*/*`, `http_proxy/*`, `dispatch/*`; integration `client_*` |
 | Error cleanup paths | unit misuse/argument tests across all modules; chaos `integration/chaos_*` |
 | Platform handle ownership | unit `fd`, `fdpass`, `net`, `pollset`; integration `chaos_fd_reclaim` |
@@ -33,7 +33,7 @@ the same suites, **tsan** = ThreadSanitizer preset runs.
 
 | Coverage | Where |
 | --- | --- |
-| Header/body lengths, capacity math | unit `checked_arithmetic`, `buffer/*`, `http*` limit cases; security `smuggling_cl_garbage`, `smuggling_duplicate_cl` |
+| Header/body lengths, capacity math | unit `checked_arithmetic`, `buffer/*`, `http*` limit cases, `http_oracle/known_vectors`; security `smuggling_cl_garbage`, `smuggling_duplicate_cl` |
 | Timeout/size-limit conversions | unit `time/*`, `config/*` boundary values |
 | Index/slice operations | unit `span/*`, `strview/*`, `uri/*` |
 | Allocation-size multiplication | unit `checked_arithmetic`, `arena/*` |
@@ -42,7 +42,7 @@ the same suites, **tsan** = ThreadSanitizer preset runs.
 
 | Coverage | Where |
 | --- | --- |
-| HTTP/1.x request line, headers, chunked | security `smuggling_*` (10 cases); fuzz `fuzz_http`, `fuzz_http1_conn`, `fuzz_head_reader`; unit `http`, `http1`, `http1_conn` |
+| HTTP/1.x request line, headers, chunked | security `smuggling_*` (10 cases); unit `http_oracle/*` strict-reference differential; fuzz `fuzz_http`, `fuzz_http1_conn`, `fuzz_head_reader`; unit `http`, `http1`, `http1_conn` |
 | Content-length / TE conflicts | security `smuggling_cl_te_conflict`, `smuggling_te_*` |
 | Connection reuse, pipelining, upgrades | unit `http1_conn`, `http2_conn`, `server`; integration `chaos_pipelined_then_rst`, `chaos_h2c_*` |
 | WebSocket framing | unit `ws/*` (incl. `ws_fuzz_frames`); fuzz `fuzz_ws_*`; integration `ws_client_*` |
@@ -106,9 +106,9 @@ the same suites, **tsan** = ThreadSanitizer preset runs.
 
 ## Gaps and follow-ups
 
-- Differential fuzzing against a reference parser and CBMC bounds
-  checking are planned under Phase 15/16 of `docs/roadmap.md`; until
-  they land, audits 3 and 2 rely on the in-repo corpus and boundary
-  tests listed above.
+- CBMC bounds checking remains planned under Phase 16 of
+  `docs/roadmap.md`; until it lands, audits 3 and 2 rely on the
+  in-repo corpus, boundary tests, wire-level differential oracle,
+  and the in-process `http_oracle` reference parser listed above.
 - Windows runtime verification is compile-level (`windows_smoke.c`)
   until the IOCP backend ADR lands; audit 7 records this limitation.

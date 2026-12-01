@@ -25,6 +25,7 @@ extern const cfw_test_case cfw_test_http1_cases[];
 extern const cfw_test_case cfw_test_http1_conformance_cases[];
 extern const cfw_test_case cfw_test_http1_conn_cases[];
 extern const cfw_test_case cfw_test_http_fuzz_cases[];
+extern const cfw_test_case cfw_test_http_oracle_cases[];
 extern const cfw_test_case cfw_test_http2_frame_cases[];
 extern const cfw_test_case cfw_test_hpack_cases[];
 extern const cfw_test_case cfw_test_http2_app_cases[];
@@ -86,6 +87,7 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"http1_conformance", cfw_test_http1_conformance_cases},
     {"http1_conn", cfw_test_http1_conn_cases},
     {"fuzz", cfw_test_http_fuzz_cases},
+    {"http_oracle", cfw_test_http_oracle_cases},
     {"http2_frame", cfw_test_http2_frame_cases},
     {"hpack", cfw_test_hpack_cases},
     {"http2_app", cfw_test_http2_app_cases},
