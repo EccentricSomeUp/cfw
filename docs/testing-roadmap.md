@@ -103,8 +103,20 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   `src/cfw/*.c`, rebuilds incrementally, and reports per-file kill rates
   against the unit suite — a stdlib-only stand-in for Mull/mutagen.
   The `mutation` CI job runs a bounded nightly/manual sample across the
-  parser/dispatch core and uploads `mutation.json`. Remaining:
-  surviving-mutant triage into new tests and longer trend runs.
+  parser/dispatch core and uploads `mutation.json`. Manual batches have
+  now triaged the parser/security tier (codec, strview, signed, validate,
+  csrf, session, security_headers, ws, hpack, http2_frame, multipart,
+  uri, cookie, query, route, static, buffer, arena, checked_arithmetic,
+  time, fs, random, ratelimit, error_response, status) and the
+  async/proxy/client tier (http_async, http_proxy, proxy, ws_client,
+  http_client, http2_client, http2_client_async, http2_conn), with kill
+  tests added for every real gap found. `FILE_ORACLES` routes files
+  whose tests live outside the unit binary (e.g. `ws_client.c` →
+  `cfw_integration_tests`) to the correct oracle, and `&&`/`||`
+  mutants are auto-parenthesized so `-Werror=parentheses` no longer
+  hides them as "invalid". Remaining: triage of the
+  server/net/pollset/sync/thread/span/trace/tracer tier and longer
+  trend runs.
 - **Branch coverage gates.** *Landed:* the `coverage`
   configure preset (Clang `-fprofile-instr-generate`),
   `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a

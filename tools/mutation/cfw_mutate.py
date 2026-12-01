@@ -141,6 +141,15 @@ FILE_ORACLES = {
                             None),
 }
 
+# Files that only compile into a non-default build configuration.
+# Maps source path -> build dir (relative to the repo) whose preset
+# enables the feature; overrides --build-dir for that file only.
+FILE_BUILD_DIRS = {
+    # tls.c is only compiled with CFW_ENABLE_TLS (debug-tls preset);
+    # the default debug build excludes it entirely.
+    "src/cfw/tls.c": "build/debug-tls",
+}
+
 # Ordered operator mutations. Multi-char operators must precede the
 # single-char ones they contain.
 MUTATIONS = [
@@ -550,6 +559,7 @@ def main():
                        else FILE_FILTERS.get(rel, [None]))
         file_res = {"killed": 0, "survived": 0, "invalid": 0,
                     "timeout": 0}
+        file_build_dir = FILE_BUILD_DIRS.get(rel, args.build_dir)
         for idx, (off, old, new) in enumerate(sites, 1):
             line = text.count("\n", 0, off) + 1
             mutated = text[:off] + new + text[off + len(old):]
@@ -559,7 +569,7 @@ def main():
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(mutated)
             try:
-                verdict = build_and_test(args.build_dir, filters,
+                verdict = build_and_test(file_build_dir, filters,
                                          args.timeout, target, bin_rel)
             finally:
                 with open(path, "w", encoding="utf-8") as fh:

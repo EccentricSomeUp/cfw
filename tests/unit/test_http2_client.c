@@ -61,6 +61,74 @@ static void cfw_test_h2c_teardown(cfw_test_h2c_pair_t *p)
     cfw_http2_conn_free(&p->server);
 }
 
+/* Transport seam (TLS override contract): forwards to the raw
+ * socketpair fd so the conn's transport->read/write/close paths are
+ * exercised without real TLS. */
+typedef struct cfw_test_h2c_tuser {
+    cfw_fd_t *fd;
+} cfw_test_h2c_tuser_t;
+
+static cfw_status_t cfw_test_h2c_tread(void *user, void *buf, size_t size,
+                                       size_t *done)
+{
+    cfw_test_h2c_tuser_t *tu = (cfw_test_h2c_tuser_t *)user;
+    return cfw_net_recv(tu->fd, buf, size, done);
+}
+
+static cfw_status_t cfw_test_h2c_twrite(void *user, const void *data,
+                                        size_t size, size_t *done)
+{
+    cfw_test_h2c_tuser_t *tu = (cfw_test_h2c_tuser_t *)user;
+    return cfw_net_send(tu->fd, data, size, done);
+}
+
+static void cfw_test_h2c_tclose(void *user)
+{
+    (void)user;
+}
+
+static cfw_status_t cfw_test_h2c_setup_transport(cfw_test_h2c_pair_t *p,
+                                               cfw_test_h2c_tuser_t *tu,
+                                               cfw_http1_transport_t *tr)
+{
+    cfw_status_t st;
+    cfw_http2_client_conn_options_t copts;
+    cfw_http2_conn_options_t sopts;
+
+    memset(p, 0, sizeof(*p));
+    st = cfw_test_socketpair(p->raw);
+    if (st != CFW_OK) {
+        return st;
+    }
+    memset(&copts, 0, sizeof(copts));
+    copts.max_out_size = 1 << 20;
+    tu->fd = &p->raw[0];
+    memset(tr, 0, sizeof(*tr));
+    tr->user = tu;
+    tr->read = cfw_test_h2c_tread;
+    tr->write = cfw_test_h2c_twrite;
+    tr->close = cfw_test_h2c_tclose;
+    copts.transport = tr;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_out_size = 1 << 20;
+    st = cfw_http2_client_conn_init(&p->client, &p->raw[0], &copts);
+    if (st != CFW_OK) {
+        cfw_test_close_raw(cfw_fd_release(&p->raw[0]));
+        cfw_test_close_raw(cfw_fd_release(&p->raw[1]));
+        return st;
+    }
+    /* conn_init releases raw[0] into conn->fd; the transport must
+     * reference the conn-owned descriptor. */
+    tu->fd = &p->client.fd;
+    st = cfw_http2_conn_init(&p->server, &p->raw[1], &sopts);
+    if (st != CFW_OK) {
+        cfw_http2_client_conn_free(&p->client);
+        cfw_test_close_raw(cfw_fd_release(&p->raw[1]));
+        return st;
+    }
+    return CFW_OK;
+}
+
 /* Pumps both connections: flushes pending output and polls each
  * side for one event. `want_client`/`want_server` select which side
  * to poll (0 = skip). Returns CFW_OK when `out` receives an event
@@ -299,6 +367,72 @@ static int test_h2_client_get_roundtrip(void)
             CFW_TEST_ASSERT_EQ(memcmp(ev.data, body, sizeof(body) - 1), 0);
         } else if (ev.kind == CFW_H2_EV_STREAM_END) {
             CFW_TEST_ASSERT_EQ(ev.stream_id, sid);
+            saw_end = 1;
+            break;
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(saw_headers);
+    CFW_TEST_ASSERT_TRUE(saw_data);
+    CFW_TEST_ASSERT_TRUE(saw_end);
+    cfw_test_h2c_teardown(&p);
+    return 0;
+}
+
+/* Roundtrip over the transport seam: read/write/close callbacks
+ * must be used instead of raw cfw_net_* on conn->fd. */
+static int test_h2_client_transport_roundtrip(void)
+{
+    cfw_test_h2c_pair_t p;
+    cfw_test_h2c_tuser_t tu;
+    cfw_http1_transport_t tr;
+    cfw_http2_event_t ev;
+    uint32_t sid;
+    int saw_headers = 0, saw_data = 0, saw_end = 0;
+    static const char body[] = "via-transport";
+
+    CFW_TEST_ASSERT_EQ(cfw_test_h2c_setup_transport(&p, &tu, &tr), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2c_handshake(&p), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http2_client_conn_open(&p.client, &sid), CFW_OK);
+    CFW_TEST_ASSERT_EQ(
+        cfw_http2_client_conn_send_request_headers(
+            &p.client, sid, CFW_HTTP_METHOD_GET, cfw_test_h2c_sv("https"),
+            cfw_test_h2c_sv("example.com"), cfw_test_h2c_sv("/t"), NULL, 0,
+            1),
+        CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http2_client_conn_flush(&p.client), CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(
+        cfw_test_h2c_pump(&p, 0, 1, &ev, 0), CFW_OK);
+    CFW_TEST_ASSERT_EQ(ev.kind, CFW_H2_EV_HEADERS);
+    CFW_TEST_ASSERT_EQ(
+        cfw_http2_conn_send_response_headers(
+            &p.server, sid, cfw_test_h2c_sv("200"), NULL, 0, 0),
+        CFW_OK);
+    {
+        size_t accepted = 0;
+        CFW_TEST_ASSERT_EQ(
+            cfw_http2_conn_send_data(&p.server, sid, body,
+                                     sizeof(body) - 1, 1, &accepted),
+            CFW_OK);
+    }
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_flush(&p.server), CFW_OK);
+
+    for (;;) {
+        cfw_status_t st =
+            cfw_http2_client_conn_next_event(&p.client, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            (void)cfw_http2_client_conn_flush(&p.client);
+            cfw_test_sleep_us(200);
+            continue;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        if (ev.kind == CFW_H2_EV_HEADERS) {
+            saw_headers = 1;
+        } else if (ev.kind == CFW_H2_EV_DATA) {
+            saw_data = 1;
+            CFW_TEST_ASSERT_EQ(ev.data_size, sizeof(body) - 1);
+            CFW_TEST_ASSERT_EQ(memcmp(ev.data, body, sizeof(body) - 1), 0);
+        } else if (ev.kind == CFW_H2_EV_STREAM_END) {
             saw_end = 1;
             break;
         }
@@ -839,6 +973,8 @@ static int test_h2_client_send_data_window_retry(void)
 const cfw_test_case cfw_test_http2_client_cases[] = {
     {"h2_client_init_sends_preface", test_h2_client_init_sends_preface},
     {"h2_client_get_roundtrip", test_h2_client_get_roundtrip},
+    {"h2_client_transport_roundtrip",
+     test_h2_client_transport_roundtrip},
     {"h2_client_request_body", test_h2_client_request_body},
     {"h2_client_ping_goaway_rst", test_h2_client_ping_goaway_rst},
     {"h2_client_server_goaway", test_h2_client_server_goaway},

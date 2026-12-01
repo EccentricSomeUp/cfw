@@ -53,6 +53,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   check, `http_proxy` `CFW_HP_MAX_UPSTREAMS` boundary (64 accepted /
   65 rejected), HTTP/2 client `destroy(NULL)`, and the HTTP/2
   `stream_id == 0x80000000` frame boundary.
+- Mutation batch over the server/net/pollset/sync/thread/span/trace/
+  tracer tier plus `http2_app.c`: 53/100 killed, 0 invalid. New kill
+  tests cover the HTTP/2 client transport seam roundtrip
+  (`h2_client_transport_roundtrip`, exercising `transport->read`/
+  `write`/`close` instead of raw `cfw_net_*`) and absolute-form
+  `https://` request targets reduced to `:path`
+  (`h2cl_absolute_form_target`). `cfw_mutate.py` gains `FILE_BUILD_DIRS`
+  so feature-gated sources (e.g. `tls.c` → `build/debug-tls`) are
+  mutated against the build that actually compiles them — the default
+  `debug` preset sets `CFW_HAVE_TLS=0` and silently excluded `tls.c`
+  from every prior sample.
 - New `debug-clang` configure/build/test preset and a matching
   `presets` CI matrix leg, so the suite is verified under both GCC
   and Clang (compiler-matrix roadmap item).

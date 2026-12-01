@@ -591,6 +591,44 @@ cleanup:
     return rc;
 }
 
+/* Absolute-form targets are reduced to path-and-query on the wire. */
+static int test_h2cl_absolute_form_target(void)
+{
+    cfw_test_h2cl_server_t srv;
+    cfw_http2_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http2_client_request_t req;
+    cfw_test_h2cl_result_t result;
+    int rc = 1;
+
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_listen(&srv), 0);
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_client(&client, NULL), CFW_OK);
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_addr(srv.port, &addr), CFW_OK);
+
+    memset(&result, 0, sizeof(result));
+    atomic_init(&result.done, 0);
+    memset(&req, 0, sizeof(req));
+    req.remote = &addr;
+    req.host = "example.test";
+    req.method = CFW_HTTP_METHOD_GET;
+    req.target = "https://example.test/deep/path?x=1";
+    req.done = cfw_test_h2cl_done;
+    req.user = &result;
+
+    CFW_H2CL_ASSERT_EQ(cfw_http2_client_perform(client, &req), CFW_OK);
+    CFW_H2CL_ASSERT_EQ(
+        cfw_test_h2cl_drive(client, &srv, &result.done, 2000), 0);
+
+    CFW_H2CL_ASSERT_EQ(result.status, CFW_OK);
+    CFW_H2CL_ASSERT_EQ(strcmp(srv.last_path, "/deep/path?x=1"), 0);
+    rc = 0;
+
+cleanup:
+    cfw_http2_client_destroy(client);
+    cfw_test_h2cl_server_stop(&srv);
+    return rc;
+}
+
 static int test_h2cl_post_buffered_body(void)
 {
     cfw_test_h2cl_server_t srv;
@@ -1234,6 +1272,7 @@ cleanup:
 const cfw_test_case cfw_test_h2_client_async_cases[] = {
     {"h2cl_perform_validation", test_h2cl_perform_validation},
     {"h2cl_get_roundtrip", test_h2cl_get_roundtrip},
+    {"h2cl_absolute_form_target", test_h2cl_absolute_form_target},
     {"h2cl_post_buffered_body", test_h2cl_post_buffered_body},
     {"h2cl_body_source", test_h2cl_body_source},
     {"h2cl_body_sink", test_h2cl_body_sink},
