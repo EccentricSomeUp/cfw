@@ -111,9 +111,11 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   per-file line/region/branch report plus a `coverage.json` artifact.
   The job also enforces total-coverage ratchet floors
   (`CFW_COV_MIN_REGION/LINE/BRANCH/FUNCTION`, ~3 points under the
-  reviewed baseline) — coverage can only go up. Remaining: per-module
-  floors for the weakest files (e.g. `http1_conn.c` at ~58% branch)
-  once those modules get dedicated tests.
+  reviewed baseline) — coverage can only go up — plus per-file
+  branch floors for the weakest modules via `CFW_COV_MIN_FILE`
+  (`file.c:metric:floor` entries). Remaining: raise the per-file
+  floors as module coverage improves (e.g. `http1_conn.c` at ~58%
+  branch) once those modules get dedicated tests.
 - **Audit-catalog coverage matrix.** *Landed:* `tests/audit-map.txt`
   maps every `docs/security/audit-catalog.md` section to concrete
   test-case names, files, presets, and CI jobs;

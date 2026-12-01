@@ -240,8 +240,8 @@ jobs:
 
   # Source-based coverage (Clang): builds the coverage preset, runs the
   # full ctest suite under -fprofile-instr-generate, and reports
-  # line/region/branch coverage for src/cfw via llvm-cov. Reporting
-  # only — no thresholds yet; see docs/testing-roadmap.md.
+  # line/region/branch coverage for src/cfw via llvm-cov, gated by
+  # total and per-file ratchet floors; see docs/testing-roadmap.md.
   coverage:
     name: coverage report
     runs-on: ubuntu-latest
@@ -255,6 +255,14 @@ jobs:
       CFW_COV_MIN_LINE: "82"
       CFW_COV_MIN_BRANCH: "70"
       CFW_COV_MIN_FUNCTION: "90"
+      # Per-file branch floors ~3 points under the reviewed baseline
+      # for the weakest modules, so their coverage cannot silently
+      # erode while the total stays above the global floor. tls.c is
+      # excluded: the coverage preset builds without TLS.
+      CFW_COV_MIN_FILE: >-
+        http1_conn.c:branch:55,http2_app.c:branch:58,
+        server.c:branch:58,http2_conn.c:branch:59,net.c:branch:64,
+        thread.c:branch:67,time.c:branch:67,pollset.c:branch:70
     steps:
       - uses: actions/checkout@v7
 

@@ -29,6 +29,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   release gate: exported dynamic symbols are diffed against the
   previous release tag before the preset matrix runs, so ABI drift is
   caught at release time rather than in the nightly `abi` CI job.
+- `scripts/cfw-coverage.sh` supports per-file ratchet floors via
+  `CFW_COV_MIN_FILE` (`file.c:metric:floor` entries); the `coverage`
+  CI job now floors branch coverage for the weakest modules
+  (`http1_conn.c`, `http2_app.c`, `server.c`, `http2_conn.c`, `net.c`,
+  `thread.c`, `time.c`, `pollset.c`) ~3 points under the reviewed
+  baseline.
 - Mutation-testing coverage extended to `ws.c`, `hpack.c`,
   `http2_frame.c`, `multipart.c`, `uri.c`, and `cookie.c` with
   per-file unit-filter maps in `tools/mutation/cfw_mutate.py`; the
