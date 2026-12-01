@@ -38,11 +38,22 @@
         #ifndef _BSD_SOURCE
             #define _BSD_SOURCE
         #endif
-        /* _BSD_SOURCE is a glibc-ism the BSDs ignore; _DEFAULT_SOURCE
-         * is what restores default (BSD) visibility — e.g. CMSG_SPACE/
-         * CMSG_LEN in <sys/socket.h> — under -std=c11 strict ANSI. */
+        /* _BSD_SOURCE/_DEFAULT_SOURCE are glibc-isms the BSDs
+         * ignore; each BSD has its own visibility knob that restores
+         * default (BSD) declarations — e.g. CMSG_SPACE/CMSG_LEN in
+         * <sys/socket.h> — under -std=c11 strict ANSI. */
         #ifndef _DEFAULT_SOURCE
             #define _DEFAULT_SOURCE
+        #endif
+        #if CFW_PLATFORM_FREEBSD || CFW_PLATFORM_DRAGONFLY
+            #ifndef __BSD_VISIBLE
+                #define __BSD_VISIBLE 1
+            #endif
+        #endif
+        #if CFW_PLATFORM_NETBSD
+            #ifndef _NETBSD_SOURCE
+                #define _NETBSD_SOURCE 1
+            #endif
         #endif
     #endif
 #endif
