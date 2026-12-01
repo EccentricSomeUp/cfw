@@ -122,6 +122,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Fixed
 
+- Property-test harness: assertion failures inside the codec
+  round-trip helper were swallowed by `== 0` test wrappers, leaving
+  the suite vacuous; helpers now return fail counts directly. A
+  minimal-prefix shrinker dumps the smallest failing input as hex
+  on mismatch.
 - Test leak: `test_ratelimit_arguments` overwrote the live
   `cfw_ratelimit_t *` when asserting the exact `CFW_RL_MAX_RATE`
   boundary, leaking the earlier instance (caught by LSan in the
