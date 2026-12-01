@@ -38,7 +38,7 @@ static cfw_strview_t cfw_test_h2a_sv(const char *s)
     return v;
 }
 
-static const unsigned char cfw_test_h2a_preface[24] =
+static const unsigned char cfw_test_h2a_preface[] =
     "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 static void cfw_test_h2a_send_all(cfw_fd_t *fd, const unsigned char *data,

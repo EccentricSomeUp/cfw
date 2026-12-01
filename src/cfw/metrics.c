@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+/* Must precede every CRT header: the strcpy call site below copies
+ * into a malloc(strlen(name) + 1) destination. */
+#if defined(_MSC_VER)
+    #ifndef _CRT_SECURE_NO_WARNINGS
+        #define _CRT_SECURE_NO_WARNINGS
+    #endif
+#endif
+
 #include <cfw/metrics.h>
 
 #include <ctype.h>

@@ -45,7 +45,7 @@ enum {
     CFW_H2C_STREAM_CLOSED
 };
 
-static const unsigned char cfw_h2c_preface_magic[CFW_H2_PREFACE_SIZE] =
+static const unsigned char cfw_h2c_preface_magic[] =
     "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 static void cfw_h2c_conn_do_close(cfw_http2_client_conn_t *conn)
@@ -1088,12 +1088,12 @@ cfw_status_t cfw_http2_client_conn_init(
     /* Queue the client connection preface (RFC 9113 3.4) followed by
      * our SETTINGS frame. The preface is raw bytes, not a frame, so
      * it is appended directly under the same max_out_size bound. */
-    if (sizeof(cfw_h2c_preface_magic) > conn->max_out_size) {
+    if (CFW_H2_PREFACE_SIZE > conn->max_out_size) {
         cfw_http2_client_conn_free(conn);
         return CFW_ERROR_OVERFLOW;
     }
     status = cfw_buffer_append(&conn->out, cfw_h2c_preface_magic,
-                               sizeof(cfw_h2c_preface_magic));
+                               CFW_H2_PREFACE_SIZE);
     if (status != CFW_OK) {
         cfw_http2_client_conn_free(conn);
         return status;

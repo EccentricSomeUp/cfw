@@ -4909,18 +4909,18 @@ static intptr_t cfw_test_tls_read_frame(cfw_server_t *server,
 /* Sends the RFC 9113 client preface plus an empty SETTINGS frame. */
 static int cfw_test_tls_h2_send_preface(cfw_test_tls_h2 *t)
 {
-    static const unsigned char preface[24] =
+    static const unsigned char preface[] =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     static const unsigned char settings[9] = {
         0x00, 0x00, 0x00, CFW_H2_FRAME_SETTINGS,
         0x00, 0x00, 0x00, 0x00, 0x00};
     unsigned char packet[64];
 
-    memcpy(packet, preface, sizeof(preface));
-    memcpy(packet + sizeof(preface), settings, sizeof(settings));
+    memcpy(packet, preface, sizeof(preface) - 1u);
+    memcpy(packet + sizeof(preface) - 1u, settings, sizeof(settings));
     return cfw_test_tls_write_all_len(
         &t->ts.server, t->client, packet,
-        sizeof(preface) + sizeof(settings));
+        sizeof(preface) - 1u + sizeof(settings));
 }
 
 /* The server's first h2 frame must be its SETTINGS (queued at conn
@@ -5086,7 +5086,7 @@ static cfw_status_t cfw_test_h2_block(const char *const *names,
 /* Sends the client connection preface + an empty SETTINGS frame. */
 static int cfw_test_h2_open(cfw_fd_t *client)
 {
-    static const unsigned char preface[24] =
+    static const unsigned char preface[] =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     unsigned char buf[64];
     size_t n = 24;

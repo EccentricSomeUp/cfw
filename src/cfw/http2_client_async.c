@@ -4,6 +4,14 @@
 
 #include "private/platform_detect.h"
 
+#if CFW_PLATFORM_WINDOWS
+    /* Must precede every CRT header: the strcpy call site below copies
+     * into a malloc(strlen(src) + 1) destination. */
+    #ifndef _CRT_SECURE_NO_WARNINGS
+        #define _CRT_SECURE_NO_WARNINGS
+    #endif
+#endif
+
 #include <cfw/buffer.h>
 #include <cfw/checked_arithmetic.h>
 #include <cfw/fd.h>

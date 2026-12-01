@@ -2,6 +2,15 @@
 
 #include "private/platform_detect.h"
 
+#if CFW_PLATFORM_WINDOWS
+    /* Must precede every CRT header: the strcpy call sites below copy
+     * into malloc(strlen(src) + 1) destinations, so the "safe" CRT
+     * variants would only fork the call sites for no safety gain. */
+    #ifndef _CRT_SECURE_NO_WARNINGS
+        #define _CRT_SECURE_NO_WARNINGS
+    #endif
+#endif
+
 #include <cfw/http_proxy.h>
 
 #include "private/http_fields.h"

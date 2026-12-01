@@ -698,7 +698,7 @@ static cfw_status_t cfw_ha_prepare_send(cfw_ha_conn_t *conn)
     cfw_strview_t host_value;
     cfw_strview_t ua_value;
     cfw_strview_t cl_value;
-    cfw_strview_t upg_value;
+    cfw_strview_t upg_value = {0};
     cfw_strview_t framing_name;
     cfw_strview_t framing_value;
     cfw_strview_t conn_value;
@@ -2184,7 +2184,7 @@ cfw_status_t cfw_http_async_step(cfw_http_async_client_t *client,
     /* Earliest active/pending deadline. */
     {
         int have_earliest = 0;
-        cfw_timepoint_t earliest;
+        cfw_timepoint_t earliest = {0};
         for (i = 0; i < client->max_connections; i++) {
             cfw_ha_conn_t *conn = &client->conns[i];
             int cmp = 0;

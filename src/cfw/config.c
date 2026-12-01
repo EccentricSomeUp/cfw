@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
+/* Must precede every CRT header: getenv has no bounds-checked
+ * counterpart, and the env value is copied out through a caller-sized
+ * buffer immediately below. */
+#if defined(_MSC_VER)
+    #ifndef _CRT_SECURE_NO_WARNINGS
+        #define _CRT_SECURE_NO_WARNINGS
+    #endif
+#endif
+
 #include <cfw/config.h>
 
 #include <stdlib.h>

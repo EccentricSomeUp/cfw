@@ -680,7 +680,7 @@ static cfw_status_t cfw_server_conn_start_h2_upgrade(
 static int cfw_server_h2c_decide(cfw_server_t *server,
                                  cfw_server_conn_t *conn)
 {
-    static const unsigned char preface[24] =
+    static const unsigned char preface[] =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     unsigned char buf[24];
     int peek_flags = MSG_PEEK;
@@ -722,16 +722,17 @@ static int cfw_server_h2c_decide(cfw_server_t *server,
 static int cfw_server_tls_preface_decide(cfw_server_t *server,
                                          cfw_server_conn_t *conn)
 {
-    static const unsigned char preface[24] =
+    static const unsigned char preface[] =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     cfw_status_t st;
     size_t n;
 
-    while (conn->tls_prefix_len < sizeof(preface)) {
+    while (conn->tls_prefix_len < sizeof(preface) - 1u) {
         n = 0;
         st = cfw_tls_read(conn->tls,
                           conn->tls_prefix + conn->tls_prefix_len,
-                          sizeof(preface) - conn->tls_prefix_len, &n);
+                          sizeof(preface) - 1u - conn->tls_prefix_len,
+                          &n);
         conn->tls_prefix_len += n;
         if (conn->tls_prefix_len != 0 &&
             memcmp(conn->tls_prefix, preface,

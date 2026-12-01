@@ -47,7 +47,7 @@ enum {
     CFW_H2_STREAM_REFUSED /* draining a refused header block */
 };
 
-static const unsigned char cfw_h2_preface_magic[CFW_H2_PREFACE_SIZE] =
+static const unsigned char cfw_h2_preface_magic[] =
     "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 static void cfw_h2_conn_do_close(cfw_http2_conn_t *conn)
