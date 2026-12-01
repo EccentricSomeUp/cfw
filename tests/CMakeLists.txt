@@ -126,8 +126,11 @@ target_compile_definitions(cfw_unit_tests PRIVATE
 )
 # The virtual-clock suite uses the private cfw_time_set_now_hook seam,
 # which is hidden in shared builds; run it only against static cfw.
+# CFW_TEST_HAVE_TIME_HOOK lets other suites guard hook-dependent cases.
 if(NOT CFW_BUILD_SHARED)
     target_sources(cfw_unit_tests PRIVATE unit/test_vclock.c)
+    target_compile_definitions(cfw_unit_tests PRIVATE
+        CFW_TEST_HAVE_TIME_HOOK=1)
 endif()
 
 # Generate the corpus replay file list at configure time so the test does

@@ -2,8 +2,11 @@
 
 #include <cfw/cfw.h>
 
-#include "private/time_hook.h"
 #include "test_harness.h"
+
+#ifdef CFW_TEST_HAVE_TIME_HOOK
+#include "private/time_hook.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -205,6 +208,7 @@ static int test_log_min_level_setter_and_message_throttle(void)
     return 0;
 }
 
+#ifdef CFW_TEST_HAVE_TIME_HOOK
 static int64_t cfw_test_log_now_ns = 1000000000LL;
 
 static cfw_status_t cfw_test_log_now(cfw_timepoint_t *timepoint)
@@ -212,6 +216,7 @@ static cfw_status_t cfw_test_log_now(cfw_timepoint_t *timepoint)
     timepoint->nanoseconds = cfw_test_log_now_ns;
     return CFW_OK;
 }
+#endif
 
 static int test_log_trace_level_accepted(void)
 {
@@ -233,6 +238,7 @@ static int test_log_trace_level_accepted(void)
     return 0;
 }
 
+#ifdef CFW_TEST_HAVE_TIME_HOOK
 static int test_log_rate_limit_window_reset(void)
 {
     cfw_logger_t logger;
@@ -263,6 +269,7 @@ static int test_log_rate_limit_window_reset(void)
     cfw_time_set_now_hook(NULL);
     return 0;
 }
+#endif
 
 const cfw_test_case cfw_test_log_cases[] = {
     {"log_init_defaults", test_log_init_defaults},
@@ -276,6 +283,8 @@ const cfw_test_case cfw_test_log_cases[] = {
     {"log_long_message_is_bounded_and_marked",
      test_log_long_message_is_bounded_and_marked},
     {"log_trace_level_accepted", test_log_trace_level_accepted},
+#ifdef CFW_TEST_HAVE_TIME_HOOK
     {"log_rate_limit_window_reset", test_log_rate_limit_window_reset},
+#endif
     {NULL, NULL},
 };
