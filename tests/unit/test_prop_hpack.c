@@ -1,0 +1,146 @@
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+
+/* Property tests: a seeded splitmix64 generator drives randomized
+ * HPACK integer and Huffman payloads and asserts encode -> decode
+ * round-trip invariants. Seeds and iteration counts are fixed so
+ * failures reproduce deterministically; the printed seed localizes
+ * any counterexample. See docs/testing-roadmap.md. */
+
+#include <cfw/cfw.h>
+
+#include "test_harness.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define CFW_PROP_SEEDS 8
+#define CFW_PROP_ITERS 512
+#define CFW_PROP_MAX_LEN 256
+
+typedef struct {
+    uint64_t state;
+} cfw_test_prng_t;
+
+static uint64_t cfw_test_prng_next(cfw_test_prng_t *p)
+{
+    uint64_t z;
+    p->state += UINT64_C(0x9E3779B97F4A7C15);
+    z = p->state;
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31);
+}
+
+static size_t cfw_test_prng_below(cfw_test_prng_t *p, size_t bound)
+{
+    return (size_t)(cfw_test_prng_next(p) % (uint64_t)bound);
+}
+
+static void cfw_test_prng_bytes(cfw_test_prng_t *p, unsigned char *out,
+                                size_t len)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        out[i] = (unsigned char)cfw_test_prng_next(p);
+    }
+}
+
+static int test_prop_hpack_int_roundtrip(void)
+{
+    /* Edge-weighted values exercise every prefix-length tier:
+     * inline (<= prefix max), one continuation octet, and the
+     * multi-octet / uint64 ceiling forms. */
+    static const uint64_t edges[] = {
+        0, 1, 2, 15, 16, 31, 32, 62, 63, 126, 127, 128, 255, 256,
+        UINT64_C(0xFFFFFFFF), UINT64_C(0x100000000),
+        UINT64_MAX - 1, UINT64_MAX,
+    };
+    unsigned char enc[16];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0x1A7E) + seed_i * UINT64_C(0x9E3779B1);
+        for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
+            unsigned prefix = 1u + (unsigned)cfw_test_prng_below(&rng, 8);
+            uint64_t value;
+            uint64_t decoded = 0;
+            size_t written = 0, consumed = 0;
+            cfw_status_t st;
+
+            if ((iter & 3u) == 0u) {
+                value = edges[cfw_test_prng_below(
+                    &rng, sizeof(edges) / sizeof(edges[0]))];
+            } else {
+                value = cfw_test_prng_next(&rng);
+            }
+            memset(enc, 0xEE, sizeof(enc));
+            st = cfw_hpack_encode_integer(prefix, value, enc,
+                                          sizeof(enc), &written);
+            CFW_TEST_ASSERT_EQ(st, CFW_OK);
+            CFW_TEST_ASSERT_TRUE(written >= 1 && written <= 16);
+            /* The encoder leaves prefix bits zero; decode must read
+             * exactly `written` octets and return `value`. */
+            st = cfw_hpack_decode_integer(enc, written, prefix,
+                                          &decoded, &consumed);
+            if (st != CFW_OK || consumed != written || decoded != value) {
+                fprintf(stderr, "prop hpack-int mismatch seed=%zu "
+                        "iter=%zu prefix=%u value=%llu st=%d "
+                        "consumed=%zu decoded=%llu\n",
+                        seed_i, iter, prefix,
+                        (unsigned long long)value, (int)st, consumed,
+                        (unsigned long long)decoded);
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
+static int test_prop_hpack_huffman_roundtrip(void)
+{
+    unsigned char in[CFW_PROP_MAX_LEN];
+    unsigned char enc[CFW_PROP_MAX_LEN * 5u];
+    unsigned char dec[CFW_PROP_MAX_LEN];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0xBADC0DE) + seed_i * UINT64_C(0x27D4EB2F);
+        for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
+            size_t len = cfw_test_prng_below(&rng, CFW_PROP_MAX_LEN + 1);
+            size_t enclen = 0, declen = 0;
+            cfw_test_prng_bytes(&rng, in, len);
+
+            /* Huffman codes reach 30 bits, so the coded form can
+             * exceed the input; 5x + padding slack is always enough. */
+            CFW_TEST_ASSERT_EQ(cfw_hpack_huffman_encode(
+                                   in, len, enc, sizeof(enc), &enclen),
+                               CFW_OK);
+            CFW_TEST_ASSERT_TRUE(enclen > 0 || len == 0);
+            memset(dec, 0xEE, sizeof(dec));
+            CFW_TEST_ASSERT_EQ(cfw_hpack_huffman_decode(
+                                   enc, enclen, dec, sizeof(dec),
+                                   &declen),
+                               CFW_OK);
+            if (declen != len || memcmp(in, dec, len) != 0) {
+                fprintf(stderr, "prop hpack-huffman mismatch seed=%zu "
+                        "iter=%zu len=%zu declen=%zu\n",
+                        seed_i, iter, len, declen);
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
+const cfw_test_case cfw_test_prop_hpack_cases[] = {
+    {"prop_hpack_int_roundtrip", test_prop_hpack_int_roundtrip},
+    {"prop_hpack_huffman_roundtrip",
+     test_prop_hpack_huffman_roundtrip},
+    {NULL, NULL},
+};
