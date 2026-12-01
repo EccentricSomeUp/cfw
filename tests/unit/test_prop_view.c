@@ -8,6 +8,7 @@
 #include <cfw/cfw.h>
 
 #include "test_harness.h"
+#include "test_prop.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -15,34 +16,6 @@
 #define CFW_PROP_SEEDS 8
 #define CFW_PROP_ITERS 512
 #define CFW_PROP_MAX_LEN 96
-
-typedef struct {
-    uint64_t state;
-} cfw_test_prng_t;
-
-static uint64_t cfw_test_prng_next(cfw_test_prng_t *p)
-{
-    uint64_t z;
-    p->state += UINT64_C(0x9E3779B97F4A7C15);
-    z = p->state;
-    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-    return z ^ (z >> 31);
-}
-
-static size_t cfw_test_prng_below(cfw_test_prng_t *p, size_t bound)
-{
-    return (size_t)(cfw_test_prng_next(p) % (uint64_t)bound);
-}
-
-static void cfw_test_prng_bytes(cfw_test_prng_t *p, unsigned char *out,
-                                size_t len)
-{
-    size_t i;
-    for (i = 0; i < len; i++) {
-        out[i] = (unsigned char)cfw_test_prng_next(p);
-    }
-}
 
 static int test_prop_span_subspan(void)
 {

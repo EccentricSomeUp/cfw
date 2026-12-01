@@ -9,6 +9,7 @@
 #include <cfw/cfw.h>
 
 #include "test_harness.h"
+#include "test_prop.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -16,25 +17,6 @@
 #define CFW_PROP_SEEDS 8
 #define CFW_PROP_ITERS 256
 #define CFW_PROP_MAX_LEN 200
-
-typedef struct {
-    uint64_t state;
-} cfw_test_prng_t;
-
-static uint64_t cfw_test_prng_next(cfw_test_prng_t *p)
-{
-    uint64_t z;
-    p->state += UINT64_C(0x9E3779B97F4A7C15);
-    z = p->state;
-    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-    return z ^ (z >> 31);
-}
-
-static size_t cfw_test_prng_below(cfw_test_prng_t *p, size_t bound)
-{
-    return (size_t)(cfw_test_prng_next(p) % (uint64_t)bound);
-}
 
 /* Printable ASCII except '%' (0x25), which starts an escape. */
 static int cfw_test_safe_byte(unsigned char c)
@@ -395,6 +377,63 @@ static int test_prop_cookie_pairs(void)
     return failures;
 }
 
+/* Deterministic chunked round-trip used for shrinking: fixed
+ * chunk size and fixed feed pieces keep the predicate stable while
+ * the body prefix varies. */
+static int cfw_prop_chunked_pred(const unsigned char *body,
+                                 size_t blen, void *ctx)
+{
+    (void)ctx;
+    char wire[4 * 320 + 256];
+    unsigned char got[320 + 16];
+    cfw_http_chunked_decoder_t decoder;
+    size_t wpos = 0, off = 0, glen = 0;
+    int finished = 0;
+
+    {
+        size_t coff = 0;
+        while (coff < blen) {
+            size_t clen = blen - coff > 37 ? 37 : blen - coff;
+            wpos += (size_t)snprintf(wire + wpos,
+                                     sizeof(wire) - wpos, "%zx\r\n",
+                                     clen);
+            memcpy(wire + wpos, body + coff, clen);
+            wpos += clen;
+            memcpy(wire + wpos, "\r\n", 2);
+            wpos += 2;
+            coff += clen;
+        }
+        memcpy(wire + wpos, "0\r\nX-T: v\r\n\r\n", 13);
+        wpos += 13;
+    }
+    cfw_http_chunked_decoder_init(&decoder);
+    while (!finished) {
+        cfw_span_t input, output;
+        size_t consumed = 0, piece;
+        if (off >= wpos) {
+            return 1;
+        }
+        piece = wpos - off > 13 ? 13 : wpos - off;
+        cfw_span_init(&input, wire + off, piece);
+        if (cfw_http_chunked_decode(&decoder, &input, &output,
+                                    &consumed, &finished) != CFW_OK) {
+            return 1;
+        }
+        if (output.size > 0) {
+            if (glen + output.size > sizeof(got)) {
+                return 1;
+            }
+            memcpy(got + glen, output.data, output.size);
+            glen += output.size;
+        }
+        if (consumed == 0 && output.size == 0 && !finished) {
+            return 1;
+        }
+        off += consumed;
+    }
+    return glen != blen || memcmp(body, got, blen) != 0;
+}
+
 static int test_prop_chunked_roundtrip(void)
 {
     /* Random bodies chunked-encoded with random chunk sizes must
@@ -485,6 +524,11 @@ static int test_prop_chunked_roundtrip(void)
                 fprintf(stderr, "prop chunked mismatch seed=%zu "
                         "iter=%zu blen=%zu glen=%zu bad=%d fin=%d\n",
                         seed_i, iter, blen, glen, bad, finished);
+                if (!bad) {
+                    cfw_test_prop_shrink_prefix(
+                        body, blen, "chunked",
+                        cfw_prop_chunked_pred, NULL);
+                }
                 failures++;
                 break;
             }
