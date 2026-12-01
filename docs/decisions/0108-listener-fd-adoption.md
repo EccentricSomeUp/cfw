@@ -54,6 +54,6 @@ still future work — only the listener handoff is enabled here.
   is out of scope; idle-connection migration would need a separate
   ADR.
 - Windows gains a reload path it previously lacked entirely
-  (no `SO_REUSEPORT`), though `cfw_fd_pass_*` is POSIX-only —
-  Windows deployments can still pass the listener through other
-  means (inheritance, WSADuplicateSocket is out of scope).
+  (no `SO_REUSEPORT`); the Windows `WSADuplicateSocket` transport
+  deferred here landed later as ADR 0122
+  (`cfw_fd_pass_send_to` + `cfw_server_init_fd` works on Windows).

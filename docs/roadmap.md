@@ -349,8 +349,9 @@ implement or formally descope with rationale:
 - Windows parity — IOCP pollset backend implemented (ADR 0120:
   opt-in via `CFW_ENABLE_IOCP=ON`, verified by the `windows-iocp`
   CI leg; WSAPoll remains the default pending a benchmark-driven
-  default flip). The Windows listener-FD transfer path deferred from
-  the ADR 0086 graceful-reload work remains a separate smaller item.
+  default flip). Windows listener-FD transfer landed (ADR 0122:
+  `cfw_fd_pass_send_to`/`WSADuplicateSocket` + `WSAPROTOCOL_INFO`
+  framing, closing the deferred ADR 0086 reload gap).
 - Connection-coalescing groundwork shared with HTTP/2, deferred from
   Phase 12 — closed by decision (ADR 0117: the h2 server multiplexes
   streams per connection and the h2 client pools upstream connections,

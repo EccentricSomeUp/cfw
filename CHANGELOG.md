@@ -34,6 +34,18 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   unwrapping keeps layered-service-provider sockets working.
   WSAPoll remains the default Windows backend; a dedicated
   `windows-iocp` CI leg runs the full suite against IOCP.
+- Windows socket passing for listener handoff (ADR 0122):
+  `cfw_fd_pass_send_to(sock, fd, target_pid)` duplicates a
+  descriptor via `WSADuplicateSocket` and frames the
+  `WSAPROTOCOL_INFO` blob over the control channel; the peer's
+  `cfw_fd_pass_recv` materializes it with `WSASocket`. Per-channel
+  send/receive buffering handles fragmented frames on nonblocking
+  sockets, and stray bytes are rejected as `CFW_ERROR_PROTOCOL`.
+  This closes the Windows gap deferred from ADR 0086 —
+  `cfw_server_init_fd` adoption now works on Windows too.
+  `cfw_fd_pass_send` is unchanged on POSIX and returns
+  `CFW_ERROR_INVALID_ARGUMENT` on Windows (use `send_to` with the
+  receiver's PID).
 
 ### Fixed
 

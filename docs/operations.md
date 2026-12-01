@@ -99,21 +99,30 @@ requests exceeding it are cut when the deadline passes.
 
 ### Platforms without SO_REUSEPORT (Windows)
 
-Listener FD transfer (`SCM_RIGHTS`/`WSADuplicateSocket`) is deferred;
-until it lands, reload is stop-then-start: `cfw_server_stop` with a
-generous `drain_timeout`, start the new binary once old workers exit.
-Brief connection refusal is expected and should be absorbed by client
-retries and load-balancer health checks.
+Windows has no `SO_REUSEPORT`; listener handoff uses
+`WSADuplicateSocket` instead (ADR 0122). Because the duplicated
+`WSAPROTOCOL_INFO` blob is bound to a target process, the receiver's
+PID must be exchanged during channel setup and the send side must
+call `cfw_fd_pass_send_to(sock, fd, pid)` — `cfw_fd_pass_send` fails
+with `CFW_ERROR_INVALID_ARGUMENT` on Windows. The control channel is
+a connected stream socket (loopback TCP is the typical choice); it
+carries fd-pass frames only — interleaved payload bytes are a
+protocol violation. Where handoff is not used, reload remains
+stop-then-start: `cfw_server_stop` with a generous `drain_timeout`,
+start the new binary once old workers exit. Brief connection refusal
+is expected and should be absorbed by client retries and
+load-balancer health checks.
 
-### Single-socket listener handoff (ADR 0107/0108, POSIX)
+### Single-socket listener handoff (ADR 0107/0108/0122)
 
 Where `SO_REUSEPORT` is unavailable — or a single-socket handoff is
 desired even where it exists — the listener itself can be passed to
-the new worker over an `AF_UNIX` socketpair:
+the new worker over a dedicated control channel:
 
 1. The parent (old worker or supervisor) creates the listening
-   socket as usual, then calls `cfw_fd_pass_send` on a connected
-   Unix-domain socket pair to duplicate the descriptor to the child.
+   socket as usual, then calls `cfw_fd_pass_send` (POSIX) or
+   `cfw_fd_pass_send_to` with the child's PID (Windows) on a
+   connected socket pair to duplicate the descriptor to the child.
 2. The child calls `cfw_fd_pass_recv` to obtain an owning
    `cfw_fd_t`, then `cfw_server_init_fd(&server, &options,
    &listener_fd)` — which adopts the socket, sets it nonblocking,
@@ -126,9 +135,11 @@ the new worker over an `AF_UNIX` socketpair:
 The child inherits *no* connection state — only the listen socket.
 In-flight and idle connections stay with the old worker and drain
 through `drain_timeout`; new connections go exclusively to the new
-worker. `cfw_fd_pass_*` is POSIX-only (`CFW_ERROR_UNAVAILABLE` on
-Windows); on Windows the stop-then-start pattern above remains the
-supported path.
+worker. On POSIX the transport is `SCM_RIGHTS` over an `AF_UNIX`
+socketpair; on Windows it is `WSADuplicateSocket` +
+`WSAPROTOCOL_INFO` framing over a stream socket (ADR 0122). The two
+wire formats are not interoperable — a handoff channel must be
+same-platform on both ends.
 
 ## Resumable uploads (ADR 0087)
 

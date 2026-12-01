@@ -1,10 +1,23 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 #include "private/platform_detect.h"
+#if CFW_PLATFORM_WINDOWS
+    #include "private/winsock.h"
+#endif
 
 #include <cfw/fdpass.h>
 
-#if CFW_PLATFORM_POSIX
+#if CFW_PLATFORM_WINDOWS
+    #include <stdlib.h>
+    #include <string.h>
+
+    #include <cfw/sync.h>
+
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+#elif CFW_PLATFORM_POSIX
     #include <errno.h>
     #include <fcntl.h>
     #include <string.h>
@@ -39,6 +52,12 @@ static cfw_status_t cfw_fdpass_errno(int error)
 
 cfw_status_t cfw_fd_pass_send(cfw_fd_t *sock, const cfw_fd_t *fd)
 {
+    return cfw_fd_pass_send_to(sock, fd, 0);
+}
+
+cfw_status_t cfw_fd_pass_send_to(cfw_fd_t *sock, const cfw_fd_t *fd,
+                                 uint32_t target_pid)
+{
     struct msghdr msg;
     struct cmsghdr *cmsg;
     struct iovec iov;
@@ -47,6 +66,8 @@ cfw_status_t cfw_fd_pass_send(cfw_fd_t *sock, const cfw_fd_t *fd)
     int raw_fd;
     int flags = 0;
     ssize_t sent;
+
+    (void)target_pid; /* SCM_RIGHTS needs no target process id. */
 
     if (sock == NULL || fd == NULL || !cfw_fd_valid(sock) ||
         !cfw_fd_valid(fd)) {
@@ -155,12 +176,311 @@ cfw_status_t cfw_fd_pass_recv(cfw_fd_t *sock, cfw_fd_t *out)
     return CFW_OK;
 }
 
-#else /* !CFW_PLATFORM_POSIX */
+#elif CFW_PLATFORM_WINDOWS
+
+/*
+ * Windows socket passing (ADR 0122): WSADuplicateSocket produces a
+ * process-targeted WSAPROTOCOL_INFO blob that the peer feeds to
+ * WSASocket. Stream channels can fragment the ~400-byte frame, so
+ * each direction keeps a small pending buffer per SOCKET.
+ */
+
+#define CFW_FDP_MAGIC 0x50574643u /* 'CFWP' on the wire, byte order fixed below */
+#define CFW_FDP_HDR_LEN 8u
+#define CFW_FDP_MAX_CHANS 256u
+
+/* Frame = magic(4) | len(4) | WSAPROTOCOL_INFOA, all LE. */
+#define CFW_FDP_MSG_LEN \
+    (CFW_FDP_HDR_LEN + (uint32_t)sizeof(WSAPROTOCOL_INFOA))
+
+typedef struct cfw_fdp_chan {
+    SOCKET sock;
+    uint8_t tx[CFW_FDP_MSG_LEN];
+    size_t tx_len;
+    size_t tx_pos;
+    uint8_t rx[CFW_FDP_MSG_LEN];
+    size_t rx_len;
+    struct cfw_fdp_chan *next;
+} cfw_fdp_chan_t;
+
+static cfw_fdp_chan_t *cfw_fdp_chans;
+static size_t cfw_fdp_chan_count;
+static cfw_mutex_t cfw_fdp_mu;
+static INIT_ONCE cfw_fdp_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK cfw_fdp_init_cb(PINIT_ONCE once, PVOID param,
+                                     PVOID *context)
+{
+    (void)once;
+    (void)param;
+    (void)context;
+    return cfw_mutex_init(&cfw_fdp_mu) == CFW_OK;
+}
+
+static int cfw_fdp_ready(void)
+{
+    return InitOnceExecuteOnce(&cfw_fdp_once, cfw_fdp_init_cb, NULL,
+                               NULL) != 0;
+}
+
+static void cfw_fdp_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t cfw_fdp_get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void cfw_fdp_chan_free(cfw_fdp_chan_t *chan)
+{
+    cfw_fdp_chan_t **link = &cfw_fdp_chans;
+    while (*link != NULL && *link != chan) {
+        link = &(*link)->next;
+    }
+    if (*link == chan) {
+        *link = chan->next;
+        cfw_fdp_chan_count--;
+        free(chan);
+    }
+}
+
+static cfw_fdp_chan_t *cfw_fdp_chan_get(SOCKET sock, int create)
+{
+    cfw_fdp_chan_t *chan;
+
+    for (chan = cfw_fdp_chans; chan != NULL; chan = chan->next) {
+        if (chan->sock == sock) {
+            return chan;
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    if (cfw_fdp_chan_count >= CFW_FDP_MAX_CHANS) {
+        return NULL;
+    }
+    chan = calloc(1, sizeof(*chan));
+    if (chan == NULL) {
+        return NULL;
+    }
+    chan->sock = sock;
+    chan->next = cfw_fdp_chans;
+    cfw_fdp_chans = chan;
+    cfw_fdp_chan_count++;
+    return chan;
+}
+
+static cfw_status_t cfw_fdpass_wsa_error(void)
+{
+    switch (WSAGetLastError()) {
+    case WSAEWOULDBLOCK:
+        return CFW_ERROR_WOULDBLOCK;
+    case WSAEMFILE:
+    case WSAENOBUFS:
+        return CFW_ERROR_NOMEM;
+    case WSAEINVAL:
+        return CFW_ERROR_INVALID_ARGUMENT;
+    case WSAEOPNOTSUPP:
+        return CFW_ERROR_UNAVAILABLE;
+    default:
+        return CFW_ERROR_IO;
+    }
+}
+
+/* Flush pending tx bytes; returns CFW_OK when the buffer drained,
+ * CFW_ERROR_WOULDBLOCK when more remains, or a fatal status (chan
+ * dropped). Caller holds cfw_fdp_mu. */
+static cfw_status_t cfw_fdp_tx_flush(cfw_fdp_chan_t *chan)
+{
+    while (chan->tx_pos < chan->tx_len) {
+        int n = send(chan->sock,
+                     (const char *)chan->tx + chan->tx_pos,
+                     (int)(chan->tx_len - chan->tx_pos), 0);
+        if (n > 0) {
+            chan->tx_pos += (size_t)n;
+            continue;
+        }
+        if (n == 0) {
+            cfw_fdp_chan_free(chan);
+            return CFW_ERROR_IO;
+        }
+        if (WSAGetLastError() != WSAEWOULDBLOCK &&
+            WSAGetLastError() != WSAEINTR) {
+            cfw_fdp_chan_free(chan);
+            return cfw_fdpass_wsa_error();
+        }
+        return CFW_ERROR_WOULDBLOCK;
+    }
+    chan->tx_len = 0;
+    chan->tx_pos = 0;
+    return CFW_OK;
+}
+
+cfw_status_t cfw_fd_pass_send_to(cfw_fd_t *sock, const cfw_fd_t *fd,
+                                 uint32_t target_pid)
+{
+    cfw_fdp_chan_t *chan;
+    cfw_status_t st;
+    uint8_t frame[CFW_FDP_MSG_LEN];
+
+    if (sock == NULL || fd == NULL || !cfw_fd_valid(sock) ||
+        !cfw_fd_valid(fd) || target_pid == 0) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    st = cfw_wsa_ensure();
+    if (st != CFW_OK) {
+        return st;
+    }
+    if (!cfw_fdp_ready()) {
+        return CFW_ERROR_UNAVAILABLE;
+    }
+
+    if (cfw_mutex_lock(&cfw_fdp_mu) != CFW_OK) {
+        return CFW_ERROR_INTERNAL;
+    }
+    chan = cfw_fdp_chan_get((SOCKET)cfw_fd_get(sock), 1);
+    if (chan == NULL) {
+        (void)cfw_mutex_unlock(&cfw_fdp_mu);
+        return CFW_ERROR_NOMEM;
+    }
+    if (chan->tx_pos < chan->tx_len) {
+        /* A previous frame is still in flight; do not interleave. */
+        st = cfw_fdp_tx_flush(chan);
+        if (st != CFW_OK) {
+            goto out;
+        }
+    }
+
+    {
+        WSAPROTOCOL_INFOA info;
+        if (WSADuplicateSocketA((SOCKET)fd->handle, target_pid,
+                                &info) == SOCKET_ERROR) {
+            st = cfw_fdpass_wsa_error();
+            goto out;
+        }
+        memset(frame, 0, sizeof(frame));
+        cfw_fdp_put32(frame, CFW_FDP_MAGIC);
+        cfw_fdp_put32(frame + 4, (uint32_t)sizeof(info));
+        memcpy(frame + CFW_FDP_HDR_LEN, &info, sizeof(info));
+    }
+    memcpy(chan->tx, frame, sizeof(frame));
+    chan->tx_len = sizeof(frame);
+    chan->tx_pos = 0;
+    st = cfw_fdp_tx_flush(chan);
+out:
+    (void)cfw_mutex_unlock(&cfw_fdp_mu);
+    return st;
+}
+
+cfw_status_t cfw_fd_pass_recv(cfw_fd_t *sock, cfw_fd_t *out)
+{
+    cfw_fdp_chan_t *chan;
+    cfw_status_t st = CFW_OK;
+    size_t need;
+    SOCKET dup;
+
+    if (sock == NULL || out == NULL || !cfw_fd_valid(sock)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    cfw_fd_init(out);
+    st = cfw_wsa_ensure();
+    if (st != CFW_OK) {
+        return st;
+    }
+    if (!cfw_fdp_ready()) {
+        return CFW_ERROR_UNAVAILABLE;
+    }
+
+    if (cfw_mutex_lock(&cfw_fdp_mu) != CFW_OK) {
+        return CFW_ERROR_INTERNAL;
+    }
+    chan = cfw_fdp_chan_get((SOCKET)cfw_fd_get(sock), 1);
+    if (chan == NULL) {
+        (void)cfw_mutex_unlock(&cfw_fdp_mu);
+        return CFW_ERROR_NOMEM;
+    }
+
+    for (;;) {
+        if (chan->rx_len >= CFW_FDP_HDR_LEN) {
+            uint32_t len = cfw_fdp_get32(chan->rx + 4);
+            if (cfw_fdp_get32(chan->rx) != CFW_FDP_MAGIC ||
+                len != (uint32_t)sizeof(WSAPROTOCOL_INFOA)) {
+                cfw_fdp_chan_free(chan);
+                st = CFW_ERROR_PROTOCOL;
+                break;
+            }
+            need = CFW_FDP_MSG_LEN;
+        } else {
+            need = CFW_FDP_HDR_LEN;
+        }
+        if (chan->rx_len < need) {
+            int n = recv(chan->sock,
+                         (char *)chan->rx + chan->rx_len,
+                         (int)(CFW_FDP_MSG_LEN - chan->rx_len), 0);
+            if (n > 0) {
+                chan->rx_len += (size_t)n;
+                continue;
+            }
+            if (n == 0) {
+                cfw_fdp_chan_free(chan);
+                st = CFW_ERROR_IO;
+                break;
+            }
+            if (WSAGetLastError() == WSAEWOULDBLOCK ||
+                WSAGetLastError() == WSAEINTR) {
+                st = CFW_ERROR_WOULDBLOCK;
+            } else {
+                cfw_fdp_chan_free(chan);
+                st = cfw_fdpass_wsa_error();
+            }
+            break;
+        }
+
+        /* Complete frame: materialize the duplicated descriptor.
+         * recv() is capped at the frame size, so no pipelined bytes
+         * can sit in the buffer — reset for the next message. */
+        {
+            WSAPROTOCOL_INFOA info;
+            memcpy(&info, chan->rx + CFW_FDP_HDR_LEN, sizeof(info));
+            dup = WSASocketA(info.iAddressFamily, info.iSocketType,
+                             info.iProtocol, &info, 0,
+                             WSA_FLAG_OVERLAPPED);
+        }
+        chan->rx_len = 0;
+        if (dup == INVALID_SOCKET) {
+            st = cfw_fdpass_wsa_error();
+            break;
+        }
+        out->handle = (intptr_t)dup;
+        st = CFW_OK;
+        break;
+    }
+
+    (void)cfw_mutex_unlock(&cfw_fdp_mu);
+    return st;
+}
+
+#else /* neither POSIX nor Windows */
 
 cfw_status_t cfw_fd_pass_send(cfw_fd_t *sock, const cfw_fd_t *fd)
 {
     (void)sock;
     (void)fd;
+    return CFW_ERROR_UNAVAILABLE;
+}
+
+cfw_status_t cfw_fd_pass_send_to(cfw_fd_t *sock, const cfw_fd_t *fd,
+                                 uint32_t target_pid)
+{
+    (void)sock;
+    (void)fd;
+    (void)target_pid;
     return CFW_ERROR_UNAVAILABLE;
 }
 
