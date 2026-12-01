@@ -10,6 +10,16 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- Property-based HPACK and URI/query tests
+  (`tests/unit/test_prop_hpack.c`, `tests/unit/test_prop_parse.c`):
+  the seeded generator now covers HPACK integer prefix round-trips
+  (edge-weighted values through every continuation tier), Huffman
+  string round-trips, URI percent-expansion, escape-free decode
+  identity, and query pair splitting — all with deterministic
+  seed/iteration counterexample reporting.
+
 ## [1.6.2] - 2026-12-01
 
 ### Added

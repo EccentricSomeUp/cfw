@@ -163,10 +163,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   and chunked bodies; assert invariants: encode→decode round-trips,
   canonicalization idempotence, and "two parsers disagree ⇒ bug" oracles.
   Deterministic seeds and recorded corpora per `docs/process/testing.md`.
-  *Started:* `tests/unit/test_prop_codec.c` implements the seeded
+  *Landed:* `tests/unit/test_prop_codec.c` implements the seeded
   splitmix64 core (test-side, since `cfw_random` is a CSPRNG) and
-  hex/base64/base64url round-trip plus rejection properties. URI,
-  cookie, and chunked-body generators and a shrinker remain open.
+  hex/base64/base64url round-trip plus rejection properties;
+  `test_prop_hpack.c` adds HPACK integer/Huffman round-trips and
+  `test_prop_parse.c` adds URI percent-expansion/identity and query
+  pair-splitting properties. Cookie and chunked-body generators and
+  a shrinker remain open.
 - **Request-smuggling oracle — landed for HTTP/1.x wire parsing.**
   `tests/unit/test_http_oracle.c` generates adversarial CL/TE,
   duplicate-length, chunked-framing, obs-fold, and pipelining streams;
