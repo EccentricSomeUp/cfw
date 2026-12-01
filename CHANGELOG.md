@@ -10,6 +10,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-01
+
 ### Added
 
 - ADR 0121 (proposed): deterministic simulation harness — a
