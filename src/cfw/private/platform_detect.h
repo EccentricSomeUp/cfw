@@ -38,6 +38,12 @@
         #ifndef _BSD_SOURCE
             #define _BSD_SOURCE
         #endif
+        /* _BSD_SOURCE is a glibc-ism the BSDs ignore; _DEFAULT_SOURCE
+         * is what restores default (BSD) visibility — e.g. CMSG_SPACE/
+         * CMSG_LEN in <sys/socket.h> — under -std=c11 strict ANSI. */
+        #ifndef _DEFAULT_SOURCE
+            #define _DEFAULT_SOURCE
+        #endif
     #endif
 #endif
 

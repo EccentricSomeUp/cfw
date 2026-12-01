@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
-#include <cfw/http2_client.h>
-
-#include "private/platform_detect.h"
-
-#if CFW_PLATFORM_WINDOWS
-    /* Must precede every CRT header: the strcpy call site below copies
-     * into a malloc(strlen(src) + 1) destination. */
+/* Must precede every CRT header (including those pulled in by the
+ * public headers below): the strcpy call site copies into a
+ * malloc(strlen(src) + 1) destination. */
+#if defined(_MSC_VER)
     #ifndef _CRT_SECURE_NO_WARNINGS
         #define _CRT_SECURE_NO_WARNINGS
     #endif
 #endif
+
+#include <cfw/http2_client.h>
+
+#include "private/platform_detect.h"
 
 #include <cfw/buffer.h>
 #include <cfw/checked_arithmetic.h>

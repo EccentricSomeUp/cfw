@@ -133,7 +133,7 @@ cfw_status_t cfw_fd_pass_recv(cfw_fd_t *sock, cfw_fd_t *out)
          cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET &&
             cmsg->cmsg_type == SCM_RIGHTS &&
-            cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            cmsg->cmsg_len >= (socklen_t)CMSG_LEN(sizeof(int))) {
             memcpy(&received, CMSG_DATA(cmsg), sizeof(received));
             break;
         }

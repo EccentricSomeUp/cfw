@@ -1631,6 +1631,9 @@ static cfw_status_t cfw_iocp_nt_ensure(void)
 #ifndef SIO_BSP_HANDLE_POLL
     #define SIO_BSP_HANDLE_POLL 0x4800001D
 #endif
+/* NtCreateFile CreateDisposition value (NT namespace constant; the
+ * Win32 FILE_OPEN name is not declared by windows.h). */
+#define CFW_NT_FILE_OPEN 0x00000001UL
 
 static SOCKET cfw_iocp_ioctl_socket(SOCKET socket, DWORD code)
 {
@@ -1914,7 +1917,7 @@ cfw_status_t cfw_pollset_create(cfw_pollset_t **pollset)
         nt_status = cfw_nt_create_file(&afd, SYNCHRONIZE, &attrs, &iosb,
                                        NULL, 0,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                       FILE_OPEN, 0, NULL, 0);
+                                       CFW_NT_FILE_OPEN, 0, NULL, 0);
         if (!CFW_NT_SUCCESS(nt_status) || afd == NULL) {
             CloseHandle(iocp);
             return CFW_ERROR_UNAVAILABLE;
