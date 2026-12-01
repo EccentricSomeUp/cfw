@@ -65,6 +65,17 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   SNI handling — currently TLS paths go through real OpenSSL, which caps
   fuzz throughput. Consider a deterministic fake-TLS transport backend for
   fuzzing the state machine above the crypto layer.
+- **Fuzz-target coverage matrix and corpus tooling.** Assert every parser
+  module (`uri`, `query`, `cookie`, `multipart`, `hpack`, `ws`,
+  `proxy-protocol`, `config`) has at least one fuzz target and fail CI on
+  gaps; minimize the corpus while preserving coverage; dedup and triage
+  crash artifacts into the evidence manifest. Tooling-side details live in
+  `docs/tools-roadmap.md` item 34.
+- **Grammar-aware seed generation.** Custom mutators landed (ADR 0104)
+  splice grammar fragments during mutation; the remaining piece is
+  generating valid-ish protocol messages (HTTP requests, WS frames,
+  multipart bodies, PROXY headers) as *seed corpora* — coverage-guided
+  fuzzing alone struggles with checksums and magic bytes.
 
 ### Deterministic fault injection
 
@@ -99,7 +110,10 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   CA + hostname verify positive/negative) wired as the `tls-interop`
   CI job. It caught and now guards the close_notify teardown fix.
   Remaining: kTLS engagement legs (kernel-dependent), `testssl.sh`
-  deep scans, and certificate-rotation-mid-connection scenarios.
+  deep scans, certificate-rotation-mid-connection scenarios, and
+  on-the-fly fixture generation — mint expired/wrong-SAN/weak-cipher/
+  self-signed certs for negative tests instead of checked-in binaries
+  with expiry dates.
 
 ### Test-strength measurement
 
@@ -135,6 +149,11 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   `prop_parse`, `prop_view`, `prop_route`) as oracles. Remaining:
   longer trend runs and the small set of classified hard survivors
   (fault-injection fixtures).
+- **Static memory-safety analysis.** `tools/analyzer/cfw_analyze` is a
+  stdlib-only intraprocedural C analyzer (seven memory-safety rules,
+  ~1027 functions scanned) that is not yet a CI gate; its triage,
+  baseline-ratchet, CI-wiring, and longer-term roadmap live in
+  `docs/tools-roadmap.md`.
 - **Branch coverage gates.** *Landed:* the `coverage`
   configure preset (Clang `-fprofile-instr-generate`),
   `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a
@@ -152,11 +171,32 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   `scripts/cfw-audit-check.sh` fails when an audit has zero links or a
   link stops resolving, wired as the `audit-map` CI job. The prose
   rationale stays in `docs/security/audit-test-matrix.md`.
+- **Diff-coverage gate.** Global line/branch floors are landed; the
+  stronger standard-practice gate is "new/changed lines must be covered"
+  on PRs, computed from the existing coverage data.
+- **Test-quality lint.** Flag tests with zero assertions, unjustified
+  `skip`/`xfail`, tests that cannot fail (assertions on constants), and
+  duplicate test bodies. Cheap stdlib check over `tests/`.
+- **Golden-master tooling.** An `--update-golden` workflow for serialized
+  outputs — hpack encodings, error responses, log formats, JSON — where
+  output stability is a contract (`error_response.c`, `codec.c`).
+- **Docs-as-tests.** Extract shell commands from `docs/` and
+  `CONTRIBUTING.md` and verify they run (or at least parse), catching
+  doc rot mechanically.
 
 ### Portability hardening
 
 - **Cross-compile legs.** aarch64 Linux, possibly riscv64 or Android NDK —
-  compile + unit-test under QEMU for at least one non-x86 target.
+  compile + unit-test under QEMU for at least one non-x86 target. Extend
+  toward 32-bit, big-endian (network code!), musl, and mingw legs; even
+  qemu-user CI legs for endianness would catch a bug class nothing else
+  will.
+- **Fork-safety suite.** Fork after init and exercise crypto/random/poll/
+  session state in the child; assert no locks-held, deadlocks, or leaks.
+  Server libraries live or die on this.
+- **Locale torture run.** Run the suite under `LC_ALL` variants; parsers
+  must not depend on locale (`strtod`, `ctype`, case folding are classic
+  bug sources).
 - **Compiler matrix.** GCC and Clang version spread, MSVC `/W4`-equivalent
   strictness. Werror is already on; extend the matrix so a warning on an
   older compiler does not silently rot.
@@ -238,6 +278,10 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   open pending ADR 0121 acceptance.
 - This is how graceful-shutdown, fd-leak, and cancellation logic gets real
   confidence without flaky timing tests.
+- **Deterministic seed injection.** VirtualClock pins time via
+  `cfw_time_set_now_hook`; the same pattern for `cfw_random` (a test-only
+  seed hook) would make session-expiry, token, and nonce tests
+  deterministic instead of flaky.
 
 ### Conformance and differential oracles
 
@@ -264,6 +308,13 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
 - **Real-traffic corpus.** Harvest anonymized HAR files / pcaps as fuzz
   seeds and replay fixtures. The gap between synthetic seeds and production
   traffic is where parser bugs live.
+- **CVE regression corpus.** Keep reproducers for known CVEs in the
+  relevant parsers (HTTP/2 rapid reset, CONTINUATION flood, request
+  smuggling) as permanent differential/security tests, so a regression
+  is caught by name rather than rediscovered by fuzzing.
+- **CRLF/header-injection corpus.** Security tests for response and
+  header construction paths — peer-controlled bytes must never reach a
+  header value unescaped.
 
 ### Soak and regression infrastructure
 
@@ -286,6 +337,11 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   failures into `build/flake-report.txt`; the nightly `flake` CI job
   uploads the report as an artifact so pass rates can be tracked over
   time. Statistical auto-quarantine remains open.
+- **Shutdown-drain harness.** SIGTERM mid-load; assert connections drain
+  and there are no UAF/leaks under ASan. Extends `cfw-soak.sh` with a
+  lifecycle dimension. (Slow-peer fixtures — trickled bytes asserting
+  timeout enforcement — already landed as `chaos_slowloris`-style cases
+  in `tests/integration/test_chaos.c`.)
 
 ## Far-future / differentiators
 

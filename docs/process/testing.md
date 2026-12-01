@@ -78,6 +78,18 @@ Requirements:
 - Use deterministic generation or recorded seeds
 - Avoid assertions that only test the implementation against itself
 
+### Tools vs. tests
+
+`tests/` holds test cases and test-only harnesses whose result is a
+per-case pass/fail under CTest. Developer tooling that inspects,
+measures, or orchestrates verification without being a test case —
+the analyzer, mutation tester, linters, evidence aggregation — lives
+under `tools/` (with thin CI entry points in `scripts/`), and a tool's
+own unit tests live under `tests/<toolname>/`. The full boundary rule,
+current-contents map, and integration model are defined in
+`docs/tools-roadmap.md` ("Scope: what belongs in `tests/` vs
+`tools/`").
+
 ## Current harness
 
 The harness lives in `tests/unit/test_harness.h` and is shared by four
@@ -197,6 +209,10 @@ compiles or executes C code):
 ```sh
 python3 -m unittest tests.analyzer.test_cfw_analyze -v
 ```
+
+Its roadmap — findings triage, baseline ratcheting, CI gating, and
+longer-term interprocedural/cfw-contract rules — is recorded in
+`docs/tools-roadmap.md`.
 
 ## Continuous integration
 
