@@ -31,6 +31,7 @@ option(CFW_ENABLE_TLS "Build the optional OpenSSL-backed TLS module (ADR 0057)" 
 option(CFW_ENABLE_ZLIB "Build the optional zlib-backed response compression module (ADR 0119)" OFF)
 option(CFW_ENABLE_FUZZING "Build coverage-guided fuzz targets (ADR 0077)" OFF)
 option(CFW_ENABLE_IOURING "Build the opt-in io_uring pollset backend (ADR 0091, Linux only)" OFF)
+option(CFW_ENABLE_IOCP "Build the opt-in IOCP pollset backend (ADR 0120, Windows only)" OFF)
 
 # Detection must run after the options above: the io_uring probe is
 # gated on CFW_ENABLE_IOURING (ADR 0091).

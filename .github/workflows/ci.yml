@@ -87,6 +87,26 @@ jobs:
       - name: Test debug
         run: ctest --preset debug --output-on-failure
 
+  # IOCP pollset backend (ADR 0120): configuring with
+  # CFW_ENABLE_IOCP=ON makes the completion-port backend the default
+  # selection, so the entire suite — including the dedicated
+  # cfw_pollset_iocp variant — runs against real IOCP semantics on a
+  # real Windows kernel. This is the verification the ADR requires.
+  windows-iocp:
+    name: windows IOCP backend build + test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure debug (IOCP)
+        run: cmake --preset debug -DCFW_ENABLE_IOCP=ON
+
+      - name: Build debug
+        run: cmake --build --preset debug --config Debug
+
+      - name: Test debug
+        run: ctest --preset debug --output-on-failure
+
   # TLS on Windows uses the same OpenSSL 3 backend as POSIX (ADR 0075).
   # Chocolatey's openssl package provides headers, import libraries,
   # the openssl CLI (needed at configure time to mint test certs), and

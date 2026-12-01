@@ -346,9 +346,10 @@ implement or formally descope with rationale:
   sendfile already provides file-to-socket zero-copy on all supported
   platforms, including the kTLS path; splice adds a pipe and a second
   flow-control domain for no measured gain).
-- Windows parity — IOCP pollset backend proposed (ADR 0120: gated on
-  Windows verification access; WSAPoll remains the CI-verified
-  default), and the Windows listener-FD transfer path deferred from
+- Windows parity — IOCP pollset backend implemented (ADR 0120:
+  opt-in via `CFW_ENABLE_IOCP=ON`, verified by the `windows-iocp`
+  CI leg; WSAPoll remains the default pending a benchmark-driven
+  default flip). The Windows listener-FD transfer path deferred from
   the ADR 0086 graceful-reload work remains a separate smaller item.
 - Connection-coalescing groundwork shared with HTTP/2, deferred from
   Phase 12 — closed by decision (ADR 0117: the h2 server multiplexes

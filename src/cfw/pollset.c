@@ -24,6 +24,7 @@
     #define CFW_POLLF_BACKEND_poll 3
     #define CFW_POLLF_BACKEND_iouring 4
     #define CFW_POLLF_BACKEND_none 5
+    #define CFW_POLLF_BACKEND_iocp 6
     #define CFW_POLLF_BACKEND_CAT_I(a, b) a##b
     #define CFW_POLLF_BACKEND_CAT(a, b) CFW_POLLF_BACKEND_CAT_I(a, b)
     #define CFW_POLLF_BACKEND_VALUE \
@@ -32,9 +33,10 @@
         CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_kqueue && \
         CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_poll && \
         CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_iouring && \
-        CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_none
+        CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_none && \
+        CFW_POLLF_BACKEND_VALUE != CFW_POLLF_BACKEND_iocp
         #error "CFW_POLLF_BACKEND must be one of: epoll, kqueue, poll, " \
-               "iouring, none"
+               "iouring, none, iocp"
     #endif
 #endif
 
@@ -61,6 +63,16 @@
         #include <sys/syscall.h>
         #include <unistd.h>
         #define CFW_POLLF_HAVE_IOURING 1
+    #elif CFW_POLLF_BACKEND_VALUE == CFW_POLLF_BACKEND_iocp
+        #if !CFW_PLATFORM_WINDOWS
+            #error "CFW_POLLF_BACKEND=iocp requires Windows"
+        #endif
+        /* IOCP backend (ADR 0120); windows.h must follow winsock2.h. */
+        #ifndef WIN32_LEAN_AND_MEAN
+            #define WIN32_LEAN_AND_MEAN
+        #endif
+        #include <windows.h>
+        #define CFW_POLLF_HAVE_IOCP 1
     #else
         #define CFW_POLLF_HAVE_NONE 1
     #endif
@@ -88,6 +100,14 @@
     #include <poll.h>
     #include <unistd.h>
     #define CFW_POLLF_HAVE_POLL 1
+#elif CFW_HAVE_IOCP
+    /* Opt-in IOCP backend (ADR 0120); preferred over WSAPoll when the
+     * build enables it. */
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+    #define CFW_POLLF_HAVE_IOCP 1
 #elif CFW_PLATFORM_WINDOWS
     /* WSAPoll readiness backend (ADR 0072); ws2tcpip.h declares
      * WSAPOLLFD and the POLL* event flags. */
@@ -104,6 +124,7 @@
     #undef CFW_POLLF_BACKEND_poll
     #undef CFW_POLLF_BACKEND_iouring
     #undef CFW_POLLF_BACKEND_none
+    #undef CFW_POLLF_BACKEND_iocp
     #undef CFW_POLLF_BACKEND_CAT_I
     #undef CFW_POLLF_BACKEND_CAT
     #undef CFW_POLLF_BACKEND_VALUE
@@ -117,7 +138,7 @@
  * backends only. */
 #if defined(CFW_POLLF_HAVE_EPOLL) || defined(CFW_POLLF_HAVE_KQUEUE) || \
     defined(CFW_POLLF_HAVE_POLL) || defined(CFW_POLLF_HAVE_WSAPOLL) || \
-    defined(CFW_POLLF_HAVE_IOURING)
+    defined(CFW_POLLF_HAVE_IOURING) || defined(CFW_POLLF_HAVE_IOCP)
 static int cfw_pollset_level_is_valid(uint32_t events)
 {
     const uint32_t known = CFW_POLL_IN | CFW_POLL_OUT | CFW_POLL_ERR |
@@ -134,7 +155,7 @@ static int cfw_pollset_handle_is_valid(intptr_t handle)
 /* epoll and poll()/WSAPoll wait on millisecond timeouts; kqueue computes
  * its own relative timespec and the none backend never waits. */
 #if defined(CFW_POLLF_HAVE_EPOLL) || defined(CFW_POLLF_HAVE_POLL) || \
-    defined(CFW_POLLF_HAVE_WSAPOLL)
+    defined(CFW_POLLF_HAVE_WSAPOLL) || defined(CFW_POLLF_HAVE_IOCP)
 static cfw_status_t cfw_pollset_timeout_ms(const cfw_timepoint_t *deadline,
                                            int *timeout_ms)
 {
@@ -1457,6 +1478,740 @@ cfw_status_t cfw_pollset_wait(cfw_pollset_t *pollset,
     }
     *count = produced;
     return CFW_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* IOCP backend (Windows, ADR 0120)                                   */
+/* ------------------------------------------------------------------ */
+
+#elif defined(CFW_POLLF_HAVE_IOCP)
+
+/*
+ * Readiness events over an I/O completion port using the AFD driver's
+ * poll ioctl — the same mechanism WSAPoll wraps synchronously, issued
+ * here as an overlapped request so cfw_pollset_wait blocks in
+ * GetQueuedCompletionStatusEx instead of WSAPoll (ADR 0120).
+ *
+ * The AFD ioctl interface is undocumented but is exactly what WSAPoll
+ * itself issues internally; libuv, wepoll, and libevent rely on the
+ * same contract, so Microsoft's compatibility policy protects it.
+ *
+ * One outstanding AFD_POLL request covers every registered socket.
+ * Registration changes cancel the outstanding request; the next wait
+ * re-arms with a fresh snapshot of the registration table. Because the
+ * request is owned by the pollset rather than per-socket records,
+ * destroy only needs one cancel plus a bounded drain of the single
+ * completion packet before freeing.
+ */
+
+typedef LONG cfw_ntstatus_t;
+
+typedef struct cfw_io_status_block {
+    cfw_ntstatus_t Status;
+    ULONG_PTR Information;
+} cfw_io_status_block_t;
+
+typedef struct cfw_unicode_string {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWCHAR Buffer;
+} cfw_unicode_string_t;
+
+typedef struct cfw_object_attributes {
+    ULONG Length;
+    HANDLE RootDirectory;
+    cfw_unicode_string_t *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} cfw_object_attributes_t;
+
+typedef VOID(NTAPI *cfw_io_apc_routine_t)(PVOID ApcContext,
+                                        cfw_io_status_block_t *IoStatusBlock,
+                                        ULONG Reserved);
+
+typedef cfw_ntstatus_t(NTAPI *cfw_nt_create_file_t)(
+    PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
+    cfw_object_attributes_t *ObjectAttributes,
+    cfw_io_status_block_t *IoStatusBlock, PLARGE_INTEGER AllocationSize,
+    ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition,
+    ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength);
+
+typedef cfw_ntstatus_t(NTAPI *cfw_nt_device_io_control_t)(
+    HANDLE FileHandle, HANDLE Event, cfw_io_apc_routine_t ApcRoutine,
+    PVOID ApcContext, cfw_io_status_block_t *IoStatusBlock,
+    ULONG IoControlCode, PVOID InputBuffer, ULONG InputBufferLength,
+    PVOID OutputBuffer, ULONG OutputBufferLength);
+
+typedef cfw_ntstatus_t(NTAPI *cfw_nt_cancel_io_file_ex_t)(
+    HANDLE FileHandle, cfw_io_status_block_t *IoRequestToCancel,
+    cfw_io_status_block_t *IoStatusBlock);
+
+static cfw_nt_create_file_t cfw_nt_create_file;
+static cfw_nt_device_io_control_t cfw_nt_device_io_control;
+static cfw_nt_cancel_io_file_ex_t cfw_nt_cancel_io_file_ex;
+
+/* NTSTATUS values used below (winternl.h is not assumed). */
+#define CFW_NT_SUCCESS(s) ((s) >= 0)
+#define CFW_NT_PENDING ((cfw_ntstatus_t)0x00000103L)
+#define CFW_NT_CANCELLED ((cfw_ntstatus_t)0xC0000120L)
+
+#define CFW_IOCTL_AFD_POLL 0x00012024UL
+
+#define CFW_AFD_POLL_RECEIVE 0x0001UL
+#define CFW_AFD_POLL_RECEIVE_EXPEDITED 0x0002UL
+#define CFW_AFD_POLL_SEND 0x0004UL
+#define CFW_AFD_POLL_DISCONNECT 0x0008UL
+#define CFW_AFD_POLL_ABORT 0x0010UL
+#define CFW_AFD_POLL_LOCAL_CLOSE 0x0020UL
+#define CFW_AFD_POLL_ACCEPT 0x0080UL
+#define CFW_AFD_POLL_CONNECT_FAIL 0x0100UL
+
+typedef struct cfw_afd_poll_handle_info {
+    HANDLE Handle;
+    ULONG Events;
+    cfw_ntstatus_t Status;
+} cfw_afd_poll_handle_info_t;
+
+typedef struct cfw_afd_poll_info {
+    LARGE_INTEGER Timeout;
+    ULONG NumberOfHandles;
+    ULONG Exclusive;
+    cfw_afd_poll_handle_info_t Handles[1];
+} cfw_afd_poll_info_t;
+
+/* Copies a function pointer returned by GetProcAddress into a typed
+ * function-pointer slot. A direct function<->object pointer cast is
+ * forbidden by ISO C and rejected by -Wpedantic on GCC/MinGW, so the
+ * pointer bits are copied through memcpy instead. */
+static void cfw_iocp_set_fn(void *dst, size_t dst_size, FARPROC src)
+{
+    memcpy(dst, &src, dst_size < sizeof(src) ? dst_size : sizeof(src));
+}
+
+static INIT_ONCE cfw_iocp_nt_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK cfw_iocp_nt_init(PINIT_ONCE once, PVOID param,
+                                      PVOID *context)
+{
+    HMODULE ntdll;
+
+    (void)once;
+    (void)param;
+    (void)context;
+
+    ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == NULL) {
+        return FALSE;
+    }
+    cfw_iocp_set_fn(&cfw_nt_create_file, sizeof(cfw_nt_create_file),
+                    GetProcAddress(ntdll, "NtCreateFile"));
+    cfw_iocp_set_fn(&cfw_nt_device_io_control,
+                    sizeof(cfw_nt_device_io_control),
+                    GetProcAddress(ntdll, "NtDeviceIoControlFile"));
+    cfw_iocp_set_fn(&cfw_nt_cancel_io_file_ex,
+                    sizeof(cfw_nt_cancel_io_file_ex),
+                    GetProcAddress(ntdll, "NtCancelIoFileEx"));
+    return cfw_nt_create_file != NULL && cfw_nt_device_io_control != NULL &&
+           cfw_nt_cancel_io_file_ex != NULL;
+}
+
+static cfw_status_t cfw_iocp_nt_ensure(void)
+{
+    if (!InitOnceExecuteOnce(&cfw_iocp_nt_once, cfw_iocp_nt_init, NULL,
+                             NULL)) {
+        return CFW_ERROR_UNAVAILABLE;
+    }
+    return CFW_OK;
+}
+
+#ifndef SIO_BASE_HANDLE
+    #define SIO_BASE_HANDLE 0x48000022
+#endif
+#ifndef SIO_BSP_HANDLE_POLL
+    #define SIO_BSP_HANDLE_POLL 0x4800001D
+#endif
+
+static SOCKET cfw_iocp_ioctl_socket(SOCKET socket, DWORD code)
+{
+    SOCKET result = INVALID_SOCKET;
+    DWORD bytes = 0;
+
+    if (WSAIoctl(socket, code, NULL, 0, &result, sizeof(result), &bytes,
+                 NULL, NULL) == 0) {
+        return result;
+    }
+    return INVALID_SOCKET;
+}
+
+/* Unwraps layered-service-provider sockets to the underlying AFD
+ * socket that IOCTL_AFD_POLL requires (same approach as wepoll). */
+static SOCKET cfw_iocp_base_socket(SOCKET socket)
+{
+    SOCKET base;
+
+    for (;;) {
+        DWORD error;
+
+        base = cfw_iocp_ioctl_socket(socket, SIO_BASE_HANDLE);
+        if (base != INVALID_SOCKET) {
+            return base;
+        }
+        error = (DWORD)WSAGetLastError();
+        if (error == WSAENOTSOCK) {
+            return INVALID_SOCKET;
+        }
+        /* Some LSPs intercept SIO_BASE_HANDLE; SIO_BSP_HANDLE_POLL
+         * reaches the next provider down the chain. */
+        base = cfw_iocp_ioctl_socket(socket, SIO_BSP_HANDLE_POLL);
+        if (base != INVALID_SOCKET && base != socket) {
+            socket = base;
+        } else {
+            return INVALID_SOCKET;
+        }
+    }
+}
+
+/* Pollset state machine for the outstanding AFD_POLL request. */
+#define CFW_IOCP_IDLE 0
+#define CFW_IOCP_PENDING 1
+
+typedef struct cfw_iocp_entry {
+    intptr_t handle;       /* registered handle as passed to add() */
+    HANDLE afd_handle;     /* unwrapped AFD socket used by the poll */
+    uint32_t want_in;
+    uint32_t want_out;
+    void *token;
+    int dead;              /* locally closed; dropped at next arm */
+} cfw_iocp_entry_t;
+
+struct cfw_pollset {
+    HANDLE iocp;
+    HANDLE afd;
+    cfw_io_status_block_t osb;
+    cfw_afd_poll_info_t *poll_info;
+    size_t poll_cap;          /* allocated AFD_POLL_HANDLE_INFO slots */
+    int poll_state;           /* CFW_IOCP_IDLE / CFW_IOCP_PENDING */
+    cfw_iocp_entry_t *entries;
+    size_t count;
+    size_t capacity;
+};
+
+static ULONG cfw_iocp_events_to_afd(uint32_t events)
+{
+    ULONG afd_events = 0;
+
+    if (events & CFW_POLL_IN) {
+        afd_events |= CFW_AFD_POLL_RECEIVE | CFW_AFD_POLL_ACCEPT |
+                      CFW_AFD_POLL_RECEIVE_EXPEDITED;
+    }
+    if (events & CFW_POLL_OUT) {
+        afd_events |= CFW_AFD_POLL_SEND;
+    }
+    /* Hangup and error conditions are always reported. */
+    afd_events |= CFW_AFD_POLL_DISCONNECT | CFW_AFD_POLL_ABORT |
+                  CFW_AFD_POLL_LOCAL_CLOSE | CFW_AFD_POLL_CONNECT_FAIL;
+    return afd_events;
+}
+
+static uint32_t cfw_iocp_afd_to_events(ULONG afd_events, int want_in,
+                                       int want_out, int *closed)
+{
+    uint32_t events = 0;
+
+    if (afd_events & CFW_AFD_POLL_LOCAL_CLOSE) {
+        *closed = 1;
+        return 0;
+    }
+    if (afd_events & (CFW_AFD_POLL_RECEIVE | CFW_AFD_POLL_ACCEPT |
+                      CFW_AFD_POLL_RECEIVE_EXPEDITED)) {
+        events |= CFW_POLL_IN;
+    }
+    if (afd_events & CFW_AFD_POLL_SEND) {
+        events |= CFW_POLL_OUT;
+    }
+    if (afd_events & CFW_AFD_POLL_DISCONNECT) {
+        /* Peer closed: the socket is readable (recv returns 0) and
+         * reports a hangup, matching WSAPoll POLLIN|POLLHUP. */
+        events |= CFW_POLL_IN | CFW_POLL_HUP;
+    }
+    if (afd_events & CFW_AFD_POLL_ABORT) {
+        events |= CFW_POLL_ERR | CFW_POLL_HUP;
+    }
+    if (afd_events & CFW_AFD_POLL_CONNECT_FAIL) {
+        events |= CFW_POLL_ERR;
+    }
+    return events &
+           ((want_in ? CFW_POLL_IN : 0) | (want_out ? CFW_POLL_OUT : 0) |
+            CFW_POLL_ERR | CFW_POLL_HUP);
+}
+
+static long cfw_iocp_find(const cfw_pollset_t *pollset, intptr_t handle)
+{
+    size_t i;
+
+    for (i = 0; i < pollset->count; i++) {
+        if (pollset->entries[i].handle == handle) {
+            return (long)i;
+        }
+    }
+    return -1;
+}
+
+static long cfw_iocp_find_afd(const cfw_pollset_t *pollset,
+                                 HANDLE afd_handle)
+{
+    size_t i;
+
+    for (i = 0; i < pollset->count; i++) {
+        if (pollset->entries[i].afd_handle == afd_handle) {
+            return (long)i;
+        }
+    }
+    return -1;
+}
+
+/* Drops entries flagged dead by LOCAL_CLOSE completions. Only called
+ * from arm(), when no request is outstanding, so mutation is safe. */
+static void cfw_iocp_compact_dead(cfw_pollset_t *pollset)
+{
+    size_t i = 0;
+
+    while (i < pollset->count) {
+        if (pollset->entries[i].dead) {
+            pollset->entries[i] = pollset->entries[pollset->count - 1];
+            pollset->count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+/* Cancels the outstanding AFD_POLL request so a fresh snapshot can be
+ * armed. Best-effort: a failure means the request already completed and
+ * its packet is queued for the next wait(). */
+static void cfw_iocp_cancel(cfw_pollset_t *pollset)
+{
+    cfw_io_status_block_t cancel_iosb;
+    cfw_ntstatus_t status;
+
+    if (pollset->poll_state != CFW_IOCP_PENDING ||
+        pollset->osb.Status != CFW_NT_PENDING) {
+        return;
+    }
+    memset(&cancel_iosb, 0, sizeof(cancel_iosb));
+    status = cfw_nt_cancel_io_file_ex(pollset->afd, &pollset->osb,
+                                      &cancel_iosb);
+    (void)status;
+}
+
+static size_t cfw_iocp_poll_info_bytes(size_t handles)
+{
+    return sizeof(cfw_afd_poll_info_t) +
+           (handles - 1) * sizeof(cfw_afd_poll_handle_info_t);
+}
+
+/* Builds a fresh AFD_POLL snapshot from the registration table and
+ * submits it. Only valid when poll_state == CFW_IOCP_IDLE; leaves the
+ * state IDLE when there is nothing to poll. */
+static cfw_status_t cfw_iocp_arm(cfw_pollset_t *pollset)
+{
+    cfw_ntstatus_t status;
+    size_t i;
+
+    cfw_iocp_compact_dead(pollset);
+    if (pollset->count == 0) {
+        return CFW_OK;
+    }
+    if (pollset->count > pollset->poll_cap) {
+        size_t new_cap = pollset->poll_cap == 0 ? 8 : pollset->poll_cap;
+        cfw_afd_poll_info_t *grown;
+
+        while (new_cap < pollset->count) {
+            new_cap *= 2;
+        }
+        grown = realloc(pollset->poll_info,
+                        cfw_iocp_poll_info_bytes(new_cap));
+        if (grown == NULL) {
+            return CFW_ERROR_NOMEM;
+        }
+        pollset->poll_info = grown;
+        pollset->poll_cap = new_cap;
+    }
+    pollset->poll_info->Timeout.QuadPart = INT64_MAX;
+    pollset->poll_info->NumberOfHandles = (ULONG)pollset->count;
+    pollset->poll_info->Exclusive = 0;
+    for (i = 0; i < pollset->count; i++) {
+        pollset->poll_info->Handles[i].Handle = pollset->entries[i].afd_handle;
+        pollset->poll_info->Handles[i].Events = cfw_iocp_events_to_afd(
+            (pollset->entries[i].want_in ? CFW_POLL_IN : 0) |
+            (pollset->entries[i].want_out ? CFW_POLL_OUT : 0));
+        pollset->poll_info->Handles[i].Status = 0;
+    }
+    pollset->osb.Status = CFW_NT_PENDING;
+    status = cfw_nt_device_io_control(
+        pollset->afd, NULL, NULL, &pollset->osb, &pollset->osb,
+        CFW_IOCTL_AFD_POLL, pollset->poll_info,
+        (ULONG)cfw_iocp_poll_info_bytes(pollset->count), pollset->poll_info,
+        (ULONG)cfw_iocp_poll_info_bytes(pollset->count));
+    if (status == CFW_NT_PENDING || CFW_NT_SUCCESS(status)) {
+        /* Both asynchronous and synchronous completions are delivered
+         * through the IOCP because the AFD handle is associated. */
+        pollset->poll_state = CFW_IOCP_PENDING;
+        return CFW_OK;
+    }
+    return CFW_ERROR_IO;
+}
+
+/* Marks the outstanding request for re-arming after any registration
+ * change. */
+static void cfw_iocp_note_change(cfw_pollset_t *pollset)
+{
+    if (pollset->poll_state == CFW_IOCP_PENDING) {
+        cfw_iocp_cancel(pollset);
+    }
+}
+
+cfw_status_t cfw_pollset_create(cfw_pollset_t **pollset)
+{
+    cfw_pollset_t *set;
+    cfw_status_t status;
+    HANDLE iocp;
+    HANDLE afd = NULL;
+
+    if (pollset == NULL) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    status = cfw_wsa_ensure();
+    if (status != CFW_OK) {
+        return status;
+    }
+    status = cfw_iocp_nt_ensure();
+    if (status != CFW_OK) {
+        return status;
+    }
+    iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    if (iocp == NULL) {
+        return CFW_ERROR_UNAVAILABLE;
+    }
+    /* \Device\Afd\Cfw: a named AFD endpoint used only as the poll ioctl
+     * target; the name is arbitrary (wepoll uses \Device\Afd\Wepoll). */
+    {
+        static const wchar_t afd_name[] = L"\\Device\\Afd\\Cfw";
+        cfw_unicode_string_t name;
+        cfw_object_attributes_t attrs;
+        cfw_io_status_block_t iosb;
+        cfw_ntstatus_t nt_status;
+
+        name.Length = (USHORT)(sizeof(afd_name) - sizeof(wchar_t));
+        name.MaximumLength = (USHORT)sizeof(afd_name);
+        name.Buffer = (PWCHAR)afd_name;
+        memset(&attrs, 0, sizeof(attrs));
+        attrs.Length = sizeof(attrs);
+        attrs.ObjectName = &name;
+        attrs.Attributes = 0;
+        memset(&iosb, 0, sizeof(iosb));
+        nt_status = cfw_nt_create_file(&afd, SYNCHRONIZE, &attrs, &iosb,
+                                       NULL, 0,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       FILE_OPEN, 0, NULL, 0);
+        if (!CFW_NT_SUCCESS(nt_status) || afd == NULL) {
+            CloseHandle(iocp);
+            return CFW_ERROR_UNAVAILABLE;
+        }
+    }
+    if (CreateIoCompletionPort(afd, iocp, 0, 0) == NULL) {
+        CloseHandle(afd);
+        CloseHandle(iocp);
+        return CFW_ERROR_UNAVAILABLE;
+    }
+    (void)SetFileCompletionNotificationModes(afd,
+                                             FILE_SKIP_SET_EVENT_ON_HANDLE);
+    set = calloc(1, sizeof(*set));
+    if (set == NULL) {
+        CloseHandle(afd);
+        CloseHandle(iocp);
+        return CFW_ERROR_NOMEM;
+    }
+    set->iocp = iocp;
+    set->afd = afd;
+    set->poll_state = CFW_IOCP_IDLE;
+    *pollset = set;
+    return CFW_OK;
+}
+
+void cfw_pollset_destroy(cfw_pollset_t *pollset)
+{
+    int expect_packet;
+
+    if (pollset == NULL) {
+        return;
+    }
+    expect_packet = pollset->poll_state == CFW_IOCP_PENDING;
+    cfw_iocp_cancel(pollset);
+    if (expect_packet) {
+        /* Wait for the single outstanding completion packet so the
+         * kernel's final write into osb/poll_info lands before the
+         * pollset is freed. On timeout, leak rather than risk a late
+         * write into freed memory. */
+        OVERLAPPED_ENTRY entry;
+        DWORD got = 0;
+
+        if (!GetQueuedCompletionStatusEx(pollset->iocp, &entry, 1, &got,
+                                       1000, FALSE) ||
+            got != 1 || entry.lpOverlapped != (OVERLAPPED *)&pollset->osb) {
+            return;
+        }
+    }
+    CloseHandle(pollset->afd);
+    CloseHandle(pollset->iocp);
+    free(pollset->entries);
+    free(pollset->poll_info);
+    free(pollset);
+}
+
+cfw_status_t cfw_pollset_add(cfw_pollset_t *pollset, intptr_t handle,
+                             uint32_t events, void *token)
+{
+    cfw_iocp_entry_t *entry;
+    SOCKET socket;
+    SOCKET base;
+
+    if (!cfw_pollset_handle_is_valid(handle) ||
+        !cfw_pollset_level_is_valid(events)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (cfw_iocp_find(pollset, handle) >= 0) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (pollset->count == pollset->capacity) {
+        size_t new_capacity = pollset->capacity == 0 ? 8 : pollset->capacity * 2;
+        cfw_iocp_entry_t *grown = realloc(pollset->entries,
+                                          new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            return CFW_ERROR_NOMEM;
+        }
+        pollset->entries = grown;
+        pollset->capacity = new_capacity;
+    }
+    socket = (SOCKET)(uintptr_t)handle;
+    base = cfw_iocp_base_socket(socket);
+    if (base == INVALID_SOCKET) {
+        if (WSAGetLastError() == WSAENOTSOCK) {
+            return CFW_ERROR_INVALID_ARGUMENT;
+        }
+        return CFW_ERROR_IO;
+    }
+    entry = &pollset->entries[pollset->count++];
+    entry->handle = handle;
+    entry->afd_handle = (HANDLE)(uintptr_t)base;
+    entry->want_in = (events & CFW_POLL_IN) != 0;
+    entry->want_out = (events & CFW_POLL_OUT) != 0;
+    entry->token = token;
+    entry->dead = 0;
+    cfw_iocp_note_change(pollset);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_pollset_modify(cfw_pollset_t *pollset, intptr_t handle,
+                                uint32_t events, void *token)
+{
+    long index;
+    cfw_iocp_entry_t *entry;
+
+    if (!cfw_pollset_handle_is_valid(handle) ||
+        !cfw_pollset_level_is_valid(events)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    index = cfw_iocp_find(pollset, handle);
+    if (index < 0) {
+        return CFW_ERROR_NOT_FOUND;
+    }
+    entry = &pollset->entries[index];
+    entry->want_in = (events & CFW_POLL_IN) != 0;
+    entry->want_out = (events & CFW_POLL_OUT) != 0;
+    entry->token = token;
+    cfw_iocp_note_change(pollset);
+    return CFW_OK;
+}
+
+cfw_status_t cfw_pollset_remove(cfw_pollset_t *pollset, intptr_t handle)
+{
+    long index = cfw_iocp_find(pollset, handle);
+
+    if (index < 0) {
+        return CFW_ERROR_NOT_FOUND;
+    }
+    pollset->entries[index] = pollset->entries[pollset->count - 1];
+    pollset->count--;
+    cfw_iocp_note_change(pollset);
+    return CFW_OK;
+}
+
+/* Processes one batch of completion packets. Our AFD_POLL request is
+ * the only I/O posted to this port, so lpOverlapped always points at
+ * pollset->osb; the check is defensive. Returns CFW_ERROR_IO when the
+ * request completed with a failure status. */
+static cfw_status_t cfw_iocp_collect(cfw_pollset_t *pollset,
+                                     const OVERLAPPED_ENTRY *completions,
+                                     DWORD completion_count,
+                                     cfw_poll_event_t *events,
+                                     size_t max_events, size_t *produced)
+{
+    DWORD i;
+
+    for (i = 0; i < completion_count; i++) {
+        cfw_afd_poll_info_t *info;
+        ULONG j;
+        ULONG handle_count;
+
+        if (completions[i].lpOverlapped != (OVERLAPPED *)&pollset->osb) {
+            continue;
+        }
+        pollset->poll_state = CFW_IOCP_IDLE;
+        if (pollset->osb.Status == CFW_NT_CANCELLED) {
+            /* Re-armed by the caller's next loop iteration. */
+            continue;
+        }
+        if (!CFW_NT_SUCCESS(pollset->osb.Status)) {
+            return CFW_ERROR_IO;
+        }
+        info = pollset->poll_info;
+        /* NumberOfHandles is kernel-written; clamp to the allocation
+         * defensively. */
+        handle_count = info->NumberOfHandles;
+        if (handle_count > (ULONG)pollset->poll_cap) {
+            handle_count = (ULONG)pollset->poll_cap;
+        }
+        for (j = 0; j < handle_count && *produced < max_events; j++) {
+            cfw_afd_poll_handle_info_t *hi = &info->Handles[j];
+            cfw_iocp_entry_t *entry;
+            uint32_t decoded;
+            int closed = 0;
+
+            if (hi->Events == 0) {
+                continue;
+            }
+            {
+                long entry_index = cfw_iocp_find_afd(pollset, hi->Handle);
+
+                if (entry_index < 0) {
+                    continue;
+                }
+                entry = &pollset->entries[entry_index];
+            }
+            decoded = cfw_iocp_afd_to_events(hi->Events, (int)entry->want_in,
+                                             (int)entry->want_out, &closed);
+            if (closed) {
+                entry->dead = 1;
+                continue;
+            }
+            if (decoded == 0) {
+                continue;
+            }
+            events[*produced].handle = entry->handle;
+            events[*produced].events = decoded;
+            events[*produced].token = entry->token;
+            (*produced)++;
+        }
+    }
+    return CFW_OK;
+}
+
+cfw_status_t cfw_pollset_wait(cfw_pollset_t *pollset,
+                              const cfw_timepoint_t *deadline,
+                              cfw_poll_event_t *events, size_t max_events,
+                              size_t *count)
+{
+    OVERLAPPED_ENTRY completions[8];
+    size_t produced = 0;
+    int timeout_ms;
+    cfw_status_t status;
+
+    if (pollset == NULL || events == NULL || count == NULL ||
+        max_events == 0 || max_events > INT32_MAX) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    status = cfw_pollset_timeout_ms(deadline, &timeout_ms);
+    if (status != CFW_OK) {
+        return status;
+    }
+    for (;;) {
+        DWORD drained;
+
+        /* Drain already-queued completions without blocking. This
+         * keeps the one-outstanding-request invariant: a packet left
+         * over from a failed arm is consumed before a new request is
+         * submitted, so osb/poll_info are never shared by two
+         * in-flight IRPs. */
+        for (;;) {
+            if (!GetQueuedCompletionStatusEx(pollset->iocp, completions, 8,
+                                             &drained, 0, FALSE)) {
+                break;
+            }
+            status = cfw_iocp_collect(pollset, completions, drained, events,
+                                      max_events, &produced);
+            if (status != CFW_OK) {
+                return status;
+            }
+            if (produced >= max_events) {
+                break;
+            }
+        }
+        if (produced > 0) {
+            *count = produced;
+            return CFW_OK;
+        }
+        if (pollset->poll_state == CFW_IOCP_IDLE) {
+            status = cfw_iocp_arm(pollset);
+            if (status != CFW_OK) {
+                return status;
+            }
+        }
+        if (pollset->poll_state == CFW_IOCP_IDLE) {
+            /* No live registrations: nothing can complete. */
+            if (timeout_ms < 0) {
+                Sleep(INFINITE);
+            } else if (timeout_ms > 0) {
+                Sleep((DWORD)timeout_ms);
+            }
+            *count = 0;
+            return CFW_ERROR_TIMEOUT;
+        }
+        {
+            DWORD gqcs_timeout = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+            DWORD completion_count = 0;
+            BOOL ok;
+
+            ok = GetQueuedCompletionStatusEx(
+                pollset->iocp, completions, 8, &completion_count,
+                gqcs_timeout, FALSE);
+            if (!ok) {
+                DWORD error = GetLastError();
+
+                if (error == WAIT_TIMEOUT) {
+                    *count = 0;
+                    return CFW_ERROR_TIMEOUT;
+                }
+                return CFW_ERROR_IO;
+            }
+            status = cfw_iocp_collect(pollset, completions, completion_count,
+                                      events, max_events, &produced);
+            if (status != CFW_OK) {
+                return status;
+            }
+        }
+        if (produced > 0) {
+            *count = produced;
+            return CFW_OK;
+        }
+        /* Nothing usable came back (cancelled request or empty decode);
+         * recompute the remaining budget and loop to re-arm/wait. */
+        status = cfw_pollset_timeout_ms(deadline, &timeout_ms);
+        if (status != CFW_OK) {
+            return status;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */

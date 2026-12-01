@@ -50,8 +50,9 @@ extern "C" {
  * Platform support: POSIX — io_uring on Linux when built with
  * CFW_ENABLE_IOURING (ADR 0091), epoll on other Linux/Android, kqueue
  * on macOS/BSD, poll() fallback elsewhere — and Windows via WSAPoll
- * (ADR 0072). On any platform without a backend every function
- * returns CFW_ERROR_UNAVAILABLE.
+ * (ADR 0072) or, when built with CFW_ENABLE_IOCP, an IOCP
+ * completion-port backend (ADR 0120). On any platform without a
+ * backend every function returns CFW_ERROR_UNAVAILABLE.
  */
 
 typedef enum cfw_poll_events {

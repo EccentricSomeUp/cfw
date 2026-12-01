@@ -55,6 +55,7 @@ macro(cfw_detect_platform)
             KQUEUE
             POLL
             IOURING
+            IOCP
             GETRANDOM
             ARC4RANDOM_BUF
             ACCEPT4
@@ -306,6 +307,12 @@ int main(void)
         # do not run on Windows and the rest stay 0 (ADR 0072).
         set(CFW_HAVE_GETADDRINFO 1)
         set(CFW_HAVE_TCP_NODELAY 1)
+        # The IOCP pollset backend (ADR 0120) uses only APIs present on
+        # every supported Windows target; ntdll entry points are resolved
+        # at runtime, so no compile probe is needed.
+        if(CFW_ENABLE_IOCP)
+            set(CFW_HAVE_IOCP 1)
+        endif()
     endif()
 
     foreach(_cfw_feature
@@ -313,6 +320,7 @@ int main(void)
             KQUEUE
             POLL
             IOURING
+            IOCP
             GETRANDOM
             ARC4RANDOM_BUF
             ACCEPT4

@@ -14,7 +14,7 @@ not yet implemented; "planned" means no contract exists yet.
 | Linux (glibc/musl) | Primary | `clock_gettime`, `getrandom`, `epoll`; the primary CI/dev-verified target |
 | macOS | POSIX-compatible | `clock_gettime`, `arc4random_buf`, `kqueue` backend (ADR 0052); verified on macOS CI |
 | FreeBSD/OpenBSD/NetBSD | POSIX-compatible | `clock_gettime`, `arc4random_buf`, `kqueue` backend (ADR 0052); FreeBSD verified on CI (debug preset via `vmactions/freebsd-vm`); OpenBSD/NetBSD not yet verified on a BSD host |
-| Windows (MSVC/MinGW) | Partial | core primitives, Winsock sockets, WSAPoll pollset, fd close, `cfw_http1_conn`, `cfw_server`, the HTTP/WebSocket clients, and TLS via OpenSSL 3 all implemented (ADRs 0072–0075); the full unit/integration/security test suite runs green on Windows (cleartext and TLS) in the release CI matrix, via the portable loopback helpers (ADR 0076), with `static_symlink_confinement` and `SO_REUSEPORT` clusters remaining POSIX-gated (fuzz-corpus replay is portable via a configure-time file list); IOCP remains deferred |
+| Windows (MSVC/MinGW) | Partial | core primitives, Winsock sockets, WSAPoll pollset, fd close, `cfw_http1_conn`, `cfw_server`, the HTTP/WebSocket clients, and TLS via OpenSSL 3 all implemented (ADRs 0072–0075); the full unit/integration/security test suite runs green on Windows (cleartext and TLS) in the release CI matrix, via the portable loopback helpers (ADR 0076), with `static_symlink_confinement` and `SO_REUSEPORT` clusters remaining POSIX-gated (fuzz-corpus replay is portable via a configure-time file list); IOCP pollset backend implemented as an opt-in (`CFW_ENABLE_IOCP`, ADR 0120, verified by the `windows-iocp` CI leg); WSAPoll remains the default pending a benchmark-driven flip |
 
 ## Compiler and language requirements
 
@@ -33,7 +33,7 @@ not yet implemented; "planned" means no contract exists yet.
 | File metadata | `stat`/`fstat`/`lseek` | `stat`/`fstat`/`lseek` | `stat`/`fstat`/`lseek` | `_stat64`/`_fstat64`/`_lseeki64` | `cfw_file_*` (implemented) |
 | Confined file open | `openat`/`O_NOFOLLOW` | `openat`/`O_NOFOLLOW` | `openat`/`O_NOFOLLOW` | lexical + `_fstat64` best-effort | `cfw_file_open_confined` internal (implemented, ADR 0037) |
 | Descriptor close | `close` | `close` | `close` | `closesocket` | `cfw_fd_close` (implemented on all targets) |
-| Polling/event loop | `epoll` | `kqueue` | `kqueue` | `WSAPoll` | `cfw_pollset_*` public API (implemented; ADRs 0014/0052/0069/0072) |
+| Polling/event loop | `epoll` | `kqueue` | `kqueue` | `WSAPoll` (default) or `IOCP` via `CFW_ENABLE_IOCP` | `cfw_pollset_*` public API (implemented; ADRs 0014/0052/0069/0072/0120) |
 | Sockets | `socket`/`accept4` | `socket`/`accept` | `socket`/`accept` | Winsock2 `socket`/`accept` | `cfw_net_*`/`cfw_addr_*` public API (implemented on POSIX and Windows; numeric IPs plus blocking getaddrinfo for name resolution; ADRs 0067/0072) |
 | HTTP/1.1 + server | yes | yes (POSIX) | yes (POSIX) | yes | `cfw_http1*`/`cfw_server` implemented on all targets (ADRs 0074/0075); TLS listener paths require a `CFW_ENABLE_TLS` build |
 | HTTP/1.1 client | yes | yes (POSIX) | yes (POSIX) | yes | `cfw_http_client_*` one-shot + keep-alive sessions, redirects, retries, streaming bodies (implemented, ADRs 0068/0078; TLS via client-role `cfw_tls_ctx_t`, ADR 0075) |

@@ -24,6 +24,16 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   and outbound protocol frames (SETTINGS/ACKs, RST_STREAM, GOAWAY,
   WINDOW_UPDATE). Known policy divergences are recorded in
   `tests/differential/known-divergences-h2.txt`.
+- Opt-in IOCP pollset backend for Windows (`CFW_ENABLE_IOCP=ON`,
+  ADR 0120): readiness events are delivered through a single
+  overlapped `AFD_POLL` ioctl on `\Device\Afd` associated with a
+  per-pollset completion port — the same private mechanism WSAPoll
+  wraps synchronously, used overlapped here so `cfw_pollset_wait`
+  blocks in `GetQueuedCompletionStatusEx`. Registration changes
+  cancel and re-arm the outstanding request; `SIO_BASE_HANDLE`
+  unwrapping keeps layered-service-provider sockets working.
+  WSAPoll remains the default Windows backend; a dedicated
+  `windows-iocp` CI leg runs the full suite against IOCP.
 
 ### Fixed
 
