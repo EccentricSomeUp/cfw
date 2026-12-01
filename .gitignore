@@ -43,3 +43,4 @@ __pycache__/
 Thumbs.db
 .idea/
 .vscode/
+cfw_test_srv*
