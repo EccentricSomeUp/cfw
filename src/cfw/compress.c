@@ -354,7 +354,7 @@ void cfw_compress_response(const cfw_http_request_head_t *head,
      * slot unless a Vary already lists it; bail when the scratch is
      * full (identity response is still correct). */
     if (!cfw_compress_vary_has_ae(res)) {
-        if (res->header_count + 1 >= res->header_capacity ||
+        if (res->header_count + 1 > res->header_capacity ||
             !cfw_compress_add(res, "vary", "Accept-Encoding")) {
             return;
         }
@@ -364,7 +364,7 @@ void cfw_compress_response(const cfw_http_request_head_t *head,
         return; /* identity: CPU cost exceeds benefit */
     }
     /* Content-Encoding needs a second slot; check before mutating. */
-    if (res->header_count + 1 >= res->header_capacity) {
+    if (res->header_count + 1 > res->header_capacity) {
         return;
     }
     cfw_buffer_clear(scratch);
