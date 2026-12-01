@@ -198,8 +198,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   peer actions — length-prefixed SEND / EOF (`SHUT_WR`) / CLOSE /
   WAIT ops — over `cfw_http1_conn` on a socketpair, reaching
   interleavings a single byte stream cannot express (half-body then
-  orderly EOF, pipelined requests, abrupt teardown). Wired into
-  `run.sh`, the CI fuzz matrix, Windows corpus replay, and
+  orderly EOF, pipelined requests, abrupt teardown). `fuzz_http2_seq`
+  applies the same script format to `cfw_http2_conn` with raw HTTP/2
+  payloads (preface, SETTINGS, HEADERS/DATA/RST_STREAM/WINDOW_UPDATE/
+  GOAWAY frames) and answers requests with a flow-control-window-
+  exceeding response, exercising window retries and stream teardown.
+  Both are wired into `run.sh`, the CI fuzz matrix (with
+  `dicts/h2.dict` for the h2 target), Windows corpus replay, and
   `cfw-fuzz-coverage.sh`.
 
 ### Simulation testing

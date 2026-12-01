@@ -1,0 +1,49 @@
+# libFuzzer dictionary for the HTTP/2 sequence target
+# (fuzz_http2_seq). Entries are raw wire fragments spliced into the
+# SEND payloads of the action script: the client preface, frame
+# headers for each frame type, flag bytes, and common HPACK tokens.
+
+preface="PRI * HTTP/2.0\x0d\x0a\x0d\x0aSM\x0d\x0a\x0d\x0a"
+
+# Frame-type bytes (position 3 of the 9-octet header).
+ft_data="\x00"
+ft_headers="\x01"
+ft_priority="\x02"
+ft_rst_stream="\x03"
+ft_settings="\x04"
+ft_push_promise="\x05"
+ft_ping="\x06"
+ft_goaway="\x07"
+ft_window_update="\x08"
+ft_continuation="\x09"
+ft_unknown="\xff"
+
+# Flag bytes.
+fl_end_stream="\x01"
+fl_end_headers="\x04"
+fl_padded="\x08"
+fl_priority="\x20"
+fl_ack="\x01"
+fl_all="\x2d"
+
+# A minimal valid GET / request on stream 1: HEADERS len 6,
+# END_HEADERS|END_STREAM, HPACK :method GET :scheme http :path /
+# :authority "h".
+h2_get="\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x01\x68"
+h2_get_noend="\x00\x00\x06\x01\x04\x00\x00\x00\x03\x82\x86\x84\x41\x01\x68"
+h2_settings="\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+h2_settings_ack="\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+h2_ping="\x00\x00\x08\x06\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08"
+h2_rst="\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08"
+h2_winupd="\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\xff\xff"
+h2_goaway="\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+h2_data="\x00\x00\x04\x00\x01\x00\x00\x00\x03ping"
+
+# HPACK tokens.
+hpack_get="\x82"
+hpack_http="\x86"
+hpack_root="\x84"
+hpack_auth_lit="\x41\x01\x68"
+hpack_post="\x83"
+hpack_table_update="\x3f\xe1\x1f"
+hpack_dyn_index="\xbe"

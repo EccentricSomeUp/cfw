@@ -2,7 +2,7 @@
 
 # ADR 0119: Dynamic response compression via optional zlib — proposed
 
-- Status: proposed (awaiting maintainer approval; Phase 14 gate)
+- Status: proposed (awaiting maintainer approval; Phase 14 gate) — approved by maintainer
 - Date: 2026-11-30
 
 ## Context

@@ -151,7 +151,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [http, uri, query, multipart, head_reader, ws_proto, crypto, http1_conn, http1_seq, ws_client, ws_server, http_client, static]
+        target: [http, uri, query, multipart, head_reader, ws_proto, crypto, http1_conn, http1_seq, http2_seq, ws_client, ws_server, http_client, static]
     env:
       CC: clang
       CXX: clang++
@@ -170,6 +170,7 @@ jobs:
           dict=""
           case "${{ matrix.target }}" in
             http|http1_conn|http1_seq|http_client|head_reader) dict=tests/fuzz/dicts/http.dict ;;
+            http2_seq) dict=tests/fuzz/dicts/h2.dict ;;
             ws_proto|ws_client|ws_server) dict=tests/fuzz/dicts/ws.dict ;;
             uri|query) dict=tests/fuzz/dicts/uri.dict ;;
             multipart) dict=tests/fuzz/dicts/multipart.dict ;;
@@ -227,12 +228,12 @@ jobs:
           cmake --build build/fuzz
           --target cfw_fuzz_http cfw_fuzz_uri cfw_fuzz_query
           cfw_fuzz_multipart cfw_fuzz_head_reader cfw_fuzz_ws_proto
-          cfw_fuzz_crypto cfw_fuzz_http1_conn cfw_fuzz_http1_seq cfw_fuzz_ws_client cfw_fuzz_ws_server cfw_fuzz_http_client cfw_fuzz_static
+          cfw_fuzz_crypto cfw_fuzz_http1_conn cfw_fuzz_http1_seq cfw_fuzz_http2_seq cfw_fuzz_ws_client cfw_fuzz_ws_server cfw_fuzz_http_client cfw_fuzz_static
 
       - name: Replay corpus
         shell: pwsh
         run: |
-          foreach ($t in 'http','uri','query','multipart','head_reader','ws_proto','crypto','http1_conn','http1_seq','ws_client','ws_server','http_client','static') {
+          foreach ($t in 'http','uri','query','multipart','head_reader','ws_proto','crypto','http1_conn','http1_seq','http2_seq','ws_client','ws_server','http_client','static') {
             Write-Host "== cfw_fuzz_$t"
             & "build/fuzz/tests/cfw_fuzz_$t.exe" tests/fuzz/corpus
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

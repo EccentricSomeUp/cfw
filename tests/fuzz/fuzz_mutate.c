@@ -266,6 +266,93 @@ static const cfw_fuzz_frag_t cfw_fuzz_ws_frags[] = {
     { (const uint8_t *)"\x88\x02\x03\xe8", 4 },
 };
 
+/* Binary HTTP/2 fragments: the client connection preface, complete
+ * frames (SETTINGS/HEADERS/DATA/RST_STREAM/WINDOW_UPDATE/PING/
+ * GOAWAY/PRIORITY/CONTINUATION), bare HPACK block pieces, and
+ * deliberately malformed headers. Fragments are spliced into the
+ * seq-script payload stream, so a fragment lands wherever the cut
+ * point falls — inside a frame, between frames, or inside the 3-byte
+ * action header (which havoc then repairs or discards). */
+static const cfw_fuzz_frag_t cfw_fuzz_h2_frags[] = {
+    /* client connection preface (24 octets) */
+    { (const uint8_t *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24 },
+    /* SETTINGS: empty, ACK, and a few payload shapes */
+    { (const uint8_t *)"\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9 },
+    { (const uint8_t *)"\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9 },
+    { (const uint8_t *)"\x00\x00\x06\x04\x00\x00\x00\x00\x00"
+                       "\x00\x04\x00\x10\x00\x00", 15 },
+    { (const uint8_t *)"\x00\x00\x06\x04\x00\x00\x00\x00\x00"
+                       "\x00\x01\x00\x00\x10\x00\x00", 15 },
+    /* HEADERS carrying a minimal GET / request (HPACK: indexed
+     * :method GET, :scheme http, :path /, literal :authority "h") */
+    { (const uint8_t *)"\x00\x00\x06\x01\x05\x00\x00\x00\x01"
+                       "\x82\x86\x84\x41\x01\x68", 15 },
+    /* same block without END_STREAM, streams 3 and 5 */
+    { (const uint8_t *)"\x00\x00\x06\x01\x04\x00\x00\x00\x03"
+                       "\x82\x86\x84\x41\x01\x68", 15 },
+    { (const uint8_t *)"\x00\x00\x06\x01\x04\x00\x00\x00\x05"
+                       "\x82\x86\x84\x41\x01\x68", 15 },
+    /* HEADERS with END_STREAM but no END_HEADERS, split across a
+     * CONTINUATION carrying the rest of the HPACK block */
+    { (const uint8_t *)"\x00\x00\x03\x01\x01\x00\x00\x00\x07"
+                       "\x82\x86\x84", 12 },
+    { (const uint8_t *)"\x00\x00\x03\x09\x04\x00\x00\x00\x07"
+                       "\x41\x01\x68", 12 },
+    /* HEADERS with PADDED and PRIORITY flags set: pad length 2,
+     * dependency stream 1 weight 255, 6-byte HPACK block, 2 pad */
+    { (const uint8_t *)"\x00\x00\x0e\x01\x2c\x00\x00\x00\x09"
+                       "\x02\x00\x00\x00\x01\xff\x82\x86\x84"
+                       "\x41\x01\x68\x00\x00", 23 },
+    /* POST variant: :method POST, literal :path /submit value */
+    { (const uint8_t *)"\x00\x00\x0e\x01\x05\x00\x00\x00\x0b"
+                       "\x83\x86\x44\x07/submit\x41\x01\x68", 23 },
+    /* DATA frames */
+    { (const uint8_t *)"\x00\x00\x04\x00\x01\x00\x00\x00\x03"
+                       "ping", 13 },
+    { (const uint8_t *)"\x00\x00\x00\x00\x00\x00\x00\x00\x01", 9 },
+    /* RST_STREAM: CANCEL and PROTOCOL_ERROR on stream 1 */
+    { (const uint8_t *)"\x00\x00\x04\x03\x00\x00\x00\x00\x01"
+                       "\x00\x00\x00\x08", 13 },
+    { (const uint8_t *)"\x00\x00\x04\x03\x00\x00\x00\x00\x01"
+                       "\x00\x00\x00\x01", 13 },
+    /* WINDOW_UPDATE: connection-level and stream-level */
+    { (const uint8_t *)"\x00\x00\x04\x08\x00\x00\x00\x00\x00"
+                       "\x7f\xff\xff\xff", 13 },
+    { (const uint8_t *)"\x00\x00\x04\x08\x00\x00\x00\x00\x01"
+                       "\x00\x10\x00\x00", 13 },
+    /* PING with and without ACK */
+    { (const uint8_t *)"\x00\x00\x08\x06\x00\x00\x00\x00\x00"
+                       "\x01\x02\x03\x04\x05\x06\x07\x08", 17 },
+    { (const uint8_t *)"\x00\x00\x08\x06\x01\x00\x00\x00\x00"
+                       "\x01\x02\x03\x04\x05\x06\x07\x08", 17 },
+    /* GOAWAY: clean and with a last-stream/error payload */
+    { (const uint8_t *)"\x00\x00\x08\x07\x00\x00\x00\x00\x00"
+                       "\x00\x00\x00\x01\x00\x00\x00\x00", 17 },
+    { (const uint8_t *)"\x00\x00\x0d\x07\x00\x00\x00\x00\x00"
+                       "\x00\x00\x00\x03\x00\x00\x00\x02"
+                       "debug", 22 },
+    /* PRIORITY (len 5, exclusive+dep+weight) on stream 1 */
+    { (const uint8_t *)"\x00\x00\x05\x02\x00\x00\x00\x00\x01"
+                       "\x00\x00\x00\x00\x10", 14 },
+    /* Malformed: unknown frame type, oversized length, bad flags */
+    { (const uint8_t *)"\xff\xff\xff\xff\x00\x00\x00\x00\x00", 9 },
+    { (const uint8_t *)"\x00\x00\x00\x63\x05\x00\x00\x00\x00\x01", 9 },
+    /* Bare HPACK pieces (land inside HEADERS payloads when spliced
+     * after a frame header) */
+    { (const uint8_t *)"\x82", 1 },
+    { (const uint8_t *)"\x86", 1 },
+    { (const uint8_t *)"\x84", 1 },
+    { (const uint8_t *)"\x41\x01\x68", 3 },
+    { (const uint8_t *)"\x01\x01\x68", 3 },   /* lit-wo-idx name 1 */
+    { (const uint8_t *)"\x11\x01\x68", 3 },   /* never-indexed name 1 */
+    { (const uint8_t *)"\x00\x05:path"
+                       "\x01/", 9 },          /* lit-wo-idx new name */
+    { (const uint8_t *)"\x3f\xe1\x1f", 3 },   /* dyn table size 4096 */
+    { (const uint8_t *)"\xbe", 1 },           /* indexed dynamic 62 */
+    { (const uint8_t *)"\x8a\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab"
+                       "\x90\xf4\xff", 11 }, /* huffman "www.example.com" */
+};
+
 static size_t cfw_fuzz_frag_count(cfw_fuzz_family_t family)
 {
     switch (family) {
@@ -287,6 +374,8 @@ static size_t cfw_fuzz_frag_count(cfw_fuzz_family_t family)
     case CFW_FUZZ_FAMILY_PATH:
         return sizeof(cfw_fuzz_path_frags) /
                sizeof(cfw_fuzz_path_frags[0]);
+    case CFW_FUZZ_FAMILY_H2:
+        return sizeof(cfw_fuzz_h2_frags) / sizeof(cfw_fuzz_h2_frags[0]);
     }
     return 0;
 }
@@ -310,6 +399,8 @@ static cfw_fuzz_frag_t cfw_fuzz_frag_at(cfw_fuzz_family_t family,
         return cfw_fuzz_ws_frags[index];
     case CFW_FUZZ_FAMILY_PATH:
         return cfw_fuzz_frag_from_text(cfw_fuzz_path_frags[index]);
+    case CFW_FUZZ_FAMILY_H2:
+        return cfw_fuzz_h2_frags[index];
     }
     {
         cfw_fuzz_frag_t empty = { NULL, 0 };

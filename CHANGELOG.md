@@ -24,6 +24,15 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   scripted client preface/SETTINGS/HEADERS frames, dribble-fed
   delivery, EOF/RST mid-stream, bounded-channel backpressure, and
   a seeded interleaving fuzz.
+- `cfw_fuzz_http2_seq` fuzz target: the `fuzz_http1_seq` action-script
+  format applied to `cfw_http2_conn` — SEND payloads are raw HTTP/2
+  bytes (preface, SETTINGS, HEADERS/DATA/RST_STREAM/WINDOW_UPDATE/
+  GOAWAY/PING/CONTINUATION frames) over a socketpair, with a canned
+  flow-control-window-exceeding response per request to exercise
+  window retries and stream teardown. Adds a `CFW_FUZZ_FAMILY_H2`
+  grammar-fragment mutator table and `dicts/h2.dict`; wired into
+  `run.sh`, the CI fuzz matrix, Windows corpus replay, and
+  `cfw-fuzz-coverage.sh`; seeded by `h2seq-NN-*.bin` corpus entries.
 
 ### Fixed
 

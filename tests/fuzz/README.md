@@ -16,7 +16,7 @@ The same directory is also the seed corpus for the coverage-guided
 libFuzzer targets (`fuzz_http`, `fuzz_uri`, `fuzz_query`,
 `fuzz_multipart`, `fuzz_head_reader`,
 `fuzz_ws_proto`, `fuzz_crypto`,
-`fuzz_http1_conn`, `fuzz_http1_seq`, `fuzz_ws_client`,
+`fuzz_http1_conn`, `fuzz_http1_seq`, `fuzz_http2_seq`, `fuzz_ws_client`,
 `fuzz_ws_server`, `fuzz_http_client`,
 `fuzz_static`; ADR 0077, built with `CFW_ENABLE_FUZZING=ON`).
 Crashes found by the fuzzer should be added here as regression seeds.
@@ -39,6 +39,13 @@ WAIT (idle iteration). This reaches interleavings a flat byte stream
 cannot express: half-bodies followed by orderly EOF, pipelined
 requests, and abrupt teardown mid-message.
 
+`h2seq-NN-*.bin` seeds target `fuzz_http2_seq`, the same action-script
+format over `cfw_http2_conn`: SEND payloads are raw HTTP/2 bytes
+(client preface, SETTINGS, HEADERS/DATA/RST_STREAM/WINDOW_UPDATE/
+GOAWAY/PING frames). The target answers each request header block
+with a 200 response whose body exceeds the flow-control window, so
+window-retry, stream-teardown, and half-close paths are exercised.
+
 `fuzz_static` interprets input as `"[METHOD ]path\nName: value\n..."`:
 the first line carries an optional method token (GET/HEAD honored;
 other tokens map to POST) and a path — a bare line with no space is a
@@ -57,7 +64,8 @@ grammar.
 `ws.dict` (frame opcodes, masking, length encodings), `uri.dict`
 (percent-encoding, delimiters, query forms), `multipart.dict`
 (boundaries, part headers), `static.dict` (traversal and encoding
-edge forms). Dictionaries reach deeper parser states faster than raw
+edge forms), `h2.dict` (HTTP/2 preface, frame types, flags, HPACK
+tokens). Dictionaries reach deeper parser states faster than raw
 byte mutation alone.
 
 `run.sh` executes every target with its dictionary, the shared
