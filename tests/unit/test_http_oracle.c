@@ -82,7 +82,9 @@ static void cfw_oracle_puts(cfw_oracle_buf_t *buf, const char *s)
 
 static void cfw_oracle_putc(cfw_oracle_buf_t *buf, char c)
 {
-    cfw_oracle_put(buf, &c, 1);
+    if (buf->size < sizeof(buf->data)) {
+        buf->data[buf->size++] = (uint8_t)c;
+    }
 }
 
 static void cfw_oracle_put_hex(cfw_oracle_buf_t *buf, size_t n, int upper)

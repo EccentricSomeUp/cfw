@@ -110,9 +110,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   200 response. Non-1.x majors now fail with a protocol error (400);
   1.x minor bumps are still treated as HTTP/1.1 per RFC 9110 §2.5.
   Found by the differential oracle.
-- Fixed the `test_http_oracle` stream emitter's variadic helper, which
-  tripped Clang `-Wformat-nonliteral` in the fuzz preset; emission now
-  uses literal `snprintf` formats.
+- Fixed the `test_http_oracle` stream emitter, which tripped Clang
+  `-Wformat-nonliteral` in the fuzz preset and GCC `-O2`
+  `-Wstringop-overread` in the release preset; emission now uses
+  literal `snprintf` formats and direct byte writes.
 
 ## [1.6.0] - 2026-11-30
 
