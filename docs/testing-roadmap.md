@@ -287,14 +287,17 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
 Full-suite runs are correct for releases but wasteful for iterative agent or
 human change loops. Support targeted runs at three levels:
 
-1. **Per-binary filters.** The harness already supports `--filter`; extend
-   naming so audit-linked tests are greppable by catalog entry (e.g.
-   `cfw_security_tests --filter smuggling`).
-2. **Change→test mapping.** A manifest (or generated file) mapping source
-   paths to the tests that exercise them — e.g. edits under `src/cfw/http*`
-   trigger unit + security + the relevant fuzz replay, while `src/cfw/ws*`
-   pulls the websocket suites. Agents and developers run only the mapped
-   subset; CI runs everything.
+1. **Per-binary filters.** *Landed:* `cfw_unit_tests`,
+   `cfw_security_tests`, and `cfw_integration_tests` all accept
+   `--filter TEXT` (substring match on suite/case names).
+2. **Change→test mapping.** *Landed:* `scripts/cfw-test-map.sh` maps
+   source paths to the tests that exercise them — e.g. edits under
+   `src/cfw/http*` suggest the http*/oracle/property unit filters,
+   `cfw_security_tests`, filtered integration legs (`chaos_*`,
+   `client_*`, `integration_*`, `ws_client_*`), fuzz replay targets,
+   and the differential oracle; `src/cfw/server.c` escalates to the
+   whole integration binary. Agents and developers run only the
+   mapped subset; CI runs everything.
 3. **Preset tiers.** *Landed:* the `quick` configure/build/test
    presets build Debug without examples
    (`CFW_BUILD_EXAMPLES=OFF`); inner-loop verification is

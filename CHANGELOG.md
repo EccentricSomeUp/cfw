@@ -19,6 +19,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `--filter TEXT` support for `cfw_security_tests` and
+  `cfw_integration_tests` (substring match on case names), matching
+  the unit harness. `scripts/cfw-test-map.sh` now emits filtered
+  integration legs (`chaos_*`, `client_*`, `integration_*`,
+  `ws_client_*`) per changed area instead of always suggesting the
+  whole binary, and `src/cfw/http1_conn.c`/HTTP/2 client paths map to
+  their proper suites.
 - Mutation-survivor regression tests: chunked size lines missing CR
   are now rejected when the LF arrives as the first byte of a later
   input span; `cfw_http1_conn_next_event` covers invalid-fd

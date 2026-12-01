@@ -134,8 +134,8 @@ so a single token usually selects a whole suite:
 ```sh
 ./build/debug/tests/cfw_unit_tests --filter http2        # all http2_* suites
 ./build/debug/tests/cfw_unit_tests --filter http_proxy   # one suite
-./build/debug/tests/cfw_integration_tests                # no filter support;
-                                                       # run whole binary
+./build/debug/tests/cfw_security_tests --filter smuggling
+./build/debug/tests/cfw_integration_tests --filter chaos  # case-name substring
 ```
 
 Use the change→test map below for quick local iteration; the full
@@ -144,8 +144,9 @@ with the suite prefix shown in `--list` output.
 
 `scripts/cfw-test-map.sh [file ...]` automates this table: given changed
 paths (or the working-tree diff with no args) it prints the narrowest
-suggested commands — unit filters, `cfw_security_tests`, the
-integration ctest regex, fuzz corpus replay targets, and the
+suggested commands — unit filters, `cfw_security_tests`, filtered
+`cfw_integration_tests` legs (`chaos_*`, `client_*`, `integration_*`,
+`ws_client_*` case-name prefixes), fuzz corpus replay targets, and the
 differential oracle for HTTP/1.x parser changes. Build files and public
 headers (`CMakeLists.txt`, `include/cfw/cfw.h`, presets) escalate to
 the full suite automatically.

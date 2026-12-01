@@ -29,6 +29,7 @@ fi
 unit_filters=""
 security=0
 integration=0
+integration_filters=""
 fuzz_replay=""
 diff_oracle=0
 full=0
@@ -37,6 +38,13 @@ add_filter() {
     case " $unit_filters " in
         *" $1 "*) ;;
         *) unit_filters="$unit_filters $1" ;;
+    esac
+}
+
+add_ifilter() {
+    case " $integration_filters " in
+        *" $1 "*) ;;
+        *) integration_filters="$integration_filters $1" ;;
     esac
 }
 
@@ -55,16 +63,29 @@ for f in "$@"; do
             security=1
             add_fuzz http http1_conn head_reader
             diff_oracle=1
+            add_ifilter chaos
+            add_ifilter integration_
             ;;
-        src/cfw/http2*.c|src/cfw/hpack.c|include/cfw/http2*.h|include/cfw/hpack.h|tests/unit/test_http2*.c|tests/unit/test_hpack.c)
+        src/cfw/http1_conn.c|include/cfw/http1_conn.h|tests/unit/test_http1_conn.c)
+            add_filter http1_conn
+            add_filter http1
+            security=1
+            add_fuzz http1_conn
+            diff_oracle=1
+            add_ifilter chaos
+            add_ifilter integration_
+            ;;
+        src/cfw/http2_app.c|src/cfw/http2_conn.c|src/cfw/http2_frame.c|src/cfw/hpack.c|include/cfw/http2_app.h|include/cfw/http2_conn.h|include/cfw/http2_frame.h|include/cfw/hpack.h|tests/unit/test_http2_app.c|tests/unit/test_http2_conn.c|tests/unit/test_http2_frame.c|tests/unit/test_hpack.c)
             add_filter http2
             add_filter h2
             add_filter hpack
             add_fuzz http1_conn
+            add_ifilter chaos
             ;;
         src/cfw/ws*.c|include/cfw/ws*.h|tests/unit/test_ws*.c)
             add_filter ws
             add_fuzz ws_proto ws_client ws_server
+            add_ifilter ws_client
             ;;
         src/cfw/server.c|include/cfw/server.h|tests/unit/test_server.c|tests/integration/*)
             add_filter server
@@ -74,23 +95,25 @@ for f in "$@"; do
         src/cfw/dispatch.c|src/cfw/route.c|include/cfw/dispatch.h|include/cfw/route.h|tests/unit/test_dispatch.c|tests/unit/test_route.c)
             add_filter dispatch
             add_filter route
+            add_ifilter integration_
             ;;
         src/cfw/static.c|include/cfw/static.h|tests/unit/test_static.c)
             add_filter static
             ;;
         src/cfw/tls.c|include/cfw/tls.h|tests/unit/test_tls.c|examples/tls_server.c|examples/mtls_authz.c)
             add_filter tls
+            add_ifilter ws_client
             ;;
         src/cfw/net.c|src/cfw/pollset.c|src/cfw/fd.c|include/cfw/net.h|include/cfw/pollset.h|include/cfw/fd.h)
             add_filter net
             add_filter pollset
             add_filter fd
-            integration=1
+            add_ifilter chaos
             ;;
         src/cfw/thread.c|src/cfw/sync.c|include/cfw/thread.h|include/cfw/sync.h|tests/unit/test_thread.c|tests/unit/test_sync.c)
             add_filter thread
             add_filter sync
-            integration=1
+            add_ifilter chaos
             ;;
         src/cfw/platform.c|include/cfw/platform.h|tests/unit/test_platform.c)
             add_filter platform
@@ -117,7 +140,7 @@ for f in "$@"; do
             add_filter http_proxy
             add_filter http2_client
             add_filter proxy
-            integration=1
+            add_ifilter client_
             ;;
         src/cfw/log.c|src/cfw/metrics.c|src/cfw/trace.c|src/cfw/tracer.c|include/cfw/log.h|include/cfw/metrics.h|include/cfw/trace.h|include/cfw/tracer.h)
             add_filter log
@@ -203,6 +226,14 @@ fi
 if [ "$integration" -eq 1 ]; then
     echo "ctest --test-dir build/debug -R cfw_integration --output-on-failure"
     echo
+elif [ -n "$integration_filters" ]; then
+    # cfw_integration_tests and cfw_security_tests accept --filter
+    # (substring match on the case name); suite prefixes are
+    # chaos_*, client_*, integration_*, ws_client_*.
+    for filt in $integration_filters; do
+        echo "./build/debug/tests/cfw_integration_tests --filter $filt"
+    done
+    echo
 fi
 
 if [ -n "$fuzz_replay" ]; then
@@ -219,8 +250,8 @@ if [ "$diff_oracle" -eq 1 ]; then
 fi
 
 if [ -z "$unit_filters" ] && [ "$security" -eq 0 ] && \
-   [ "$integration" -eq 0 ] && [ -z "$fuzz_replay" ] && \
-   [ "$diff_oracle" -eq 0 ]; then
+   [ "$integration" -eq 0 ] && [ -z "$integration_filters" ] && \
+   [ -z "$fuzz_replay" ] && [ "$diff_oracle" -eq 0 ]; then
     echo "# no targeted mapping; run the debug suite"
     echo "ctest --preset debug --output-on-failure"
 fi
