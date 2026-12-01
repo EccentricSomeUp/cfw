@@ -232,10 +232,107 @@ static int test_prop_hpack_headers(void)
     return failures;
 }
 
+
+static int test_prop_hpack_eviction_roundtrip(void)
+{
+    /* Enough headers to overflow the 4096-byte dynamic table several
+     * times over: encoder and decoder must evict identically or the
+     * tail of the block desynchronizes. */
+    enum { NH = 160 };
+    char names[NH][20];
+    char values[NH][72];
+    size_t nn[NH], vn[NH];
+    cfw_hpack_encoder_t *enc = NULL;
+    cfw_hpack_decoder_t *dec = NULL;
+    cfw_hpack_encoder_options_t eopts;
+    cfw_hpack_decoder_options_t dopts;
+    static unsigned char block[65536];
+    static cfw_hpack_header_t headers[NH];
+    cfw_test_prng_t rng;
+    unsigned char *pos;
+    size_t count = 0;
+    size_t seed_i;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS / 4 && failures == 0;
+         seed_i++) {
+        rng.state = UINT64_C(0xE71C7) + seed_i * UINT64_C(0x9E3779B1);
+        memset(&eopts, 0, sizeof(eopts));
+        memset(&dopts, 0, sizeof(dopts));
+        CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &eopts),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &dopts),
+                           CFW_OK);
+
+        for (size_t h = 0; h < NH; h++) {
+            static const char nc[] =
+                "abcdefghijklmnopqrstuvwxyz0123456789-";
+            nn[h] = 8 + cfw_test_prng_below(&rng, 10);
+            for (size_t i = 0; i < nn[h]; i++) {
+                names[h][i] = nc[cfw_test_prng_below(
+                    &rng, sizeof(nc) - 1)];
+            }
+            names[h][nn[h]] = '\0';
+            /* Long values guarantee table pressure. */
+            vn[h] = 40 + cfw_test_prng_below(&rng, 24);
+            for (size_t i = 0; i < vn[h]; i++) {
+                unsigned char c;
+                do {
+                    c = (unsigned char)cfw_test_prng_next(&rng);
+                } while (c < 0x20 || c > 0x7E);
+                values[h][i] = (char)c;
+            }
+            values[h][vn[h]] = '\0';
+        }
+
+        pos = block;
+        for (size_t h = 0; h < NH; h++) {
+            cfw_strview_t n, v;
+            size_t written = 0;
+            n.data = names[h];
+            n.size = nn[h];
+            v.data = values[h];
+            v.size = vn[h];
+            CFW_TEST_ASSERT_EQ(cfw_hpack_encode_header(
+                                   enc, n, v, pos,
+                                   sizeof(block) - (size_t)(pos - block),
+                                   &written),
+                               CFW_OK);
+            pos += written;
+        }
+        CFW_TEST_ASSERT_EQ(cfw_hpack_decode(
+                               dec, block, (size_t)(pos - block),
+                               headers, NH, &count),
+                           CFW_OK);
+        if (count != NH) {
+            fprintf(stderr, "prop hpack-evict count seed=%zu "
+                    "count=%zu nh=%d\n", seed_i, count, NH);
+            failures++;
+        } else {
+            for (size_t h = 0; h < NH && failures == 0; h++) {
+                if (headers[h].name.size != nn[h] ||
+                    memcmp(headers[h].name.data, names[h], nn[h]) ||
+                    headers[h].value.size != vn[h] ||
+                    memcmp(headers[h].value.data, values[h], vn[h])) {
+                    fprintf(stderr, "prop hpack-evict field %zu "
+                            "mismatch seed=%zu\n", h, seed_i);
+                    failures++;
+                }
+            }
+        }
+        cfw_hpack_encoder_destroy(enc);
+        cfw_hpack_decoder_destroy(dec);
+        enc = NULL;
+        dec = NULL;
+    }
+    return failures;
+}
+
 const cfw_test_case cfw_test_prop_hpack_cases[] = {
     {"prop_hpack_int_roundtrip", test_prop_hpack_int_roundtrip},
     {"prop_hpack_huffman_roundtrip",
      test_prop_hpack_huffman_roundtrip},
     {"prop_hpack_headers", test_prop_hpack_headers},
+    {"prop_hpack_eviction_roundtrip", test_prop_hpack_eviction_roundtrip},
     {NULL, NULL},
 };
