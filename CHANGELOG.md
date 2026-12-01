@@ -12,6 +12,7 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Property-test framework: shared splitmix64 PRNG and predicate-based prefix shrinker in `tests/unit/test_prop.h`; Huffman and chunked round-trips now shrink counterexamples; new `prop_view` suite covers span/strview geometry and equality/affix invariants.
 - Property-based HPACK and URI/query tests
   (`tests/unit/test_prop_hpack.c`, `tests/unit/test_prop_parse.c`):
   the seeded generator now covers HPACK integer prefix round-trips
