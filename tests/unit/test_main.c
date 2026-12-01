@@ -40,6 +40,7 @@ extern const cfw_test_case cfw_test_platform_cases[];
 extern const cfw_test_case cfw_test_pollset_cases[];
 extern const cfw_test_case cfw_test_prop_codec_cases[];
 extern const cfw_test_case cfw_test_prop_hpack_cases[];
+extern const cfw_test_case cfw_test_prop_httpfmt_cases[];
 extern const cfw_test_case cfw_test_prop_parse_cases[];
 extern const cfw_test_case cfw_test_prop_route_cases[];
 extern const cfw_test_case cfw_test_prop_view_cases[];
@@ -111,6 +112,7 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"pollset", cfw_test_pollset_cases},
     {"prop_codec", cfw_test_prop_codec_cases},
     {"prop_hpack", cfw_test_prop_hpack_cases},
+    {"prop_httpfmt", cfw_test_prop_httpfmt_cases},
     {"prop_parse", cfw_test_prop_parse_cases},
     {"prop_route", cfw_test_prop_route_cases},
     {"prop_view", cfw_test_prop_view_cases},
