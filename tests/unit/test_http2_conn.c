@@ -451,6 +451,18 @@ static int test_h2_conn_protocol_errors(void)
     CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_test_h2_teardown(pair, &conn);
+
+    /* Stream id 0x80000000 is the reserved boundary: invalid. */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                          CFW_H2_FLAG_END_HEADERS, 0x80000000u,
+                          cfw_test_h2_headers_block,
+                          sizeof(cfw_test_h2_headers_block));
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_test_h2_teardown(pair, &conn);
     return 0;
 }
 

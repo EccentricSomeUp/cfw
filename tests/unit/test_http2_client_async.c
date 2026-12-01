@@ -1102,6 +1102,9 @@ cleanup:
 static int test_h2cl_connect_refused(void)
 {
     cfw_test_h2cl_server_t srv;
+
+    /* Destroying NULL is a no-op. */
+    cfw_http2_client_destroy(NULL);
     cfw_http2_client_t *client = NULL;
     cfw_addr_t addr;
     cfw_http2_client_request_t req;

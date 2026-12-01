@@ -1641,6 +1641,44 @@ cleanup:
 static int cfw_test_http_proxy_tls_downstream(void);
 #endif
 
+static int cfw_test_http_proxy_max_upstreams(void)
+{
+    cfw_http_proxy_options_t opts;
+    cfw_http_proxy_upstream_t table[65];
+    cfw_http_proxy_t *proxy = NULL;
+    uint16_t port;
+    size_t i;
+    int rc = 1;
+
+    memset(&opts, 0, sizeof(opts));
+    memset(table, 0, sizeof(table));
+    port = cfw_hp_test_free_port();
+    CFW_HP_ASSERT(port != 0);
+    for (i = 0; i < 65; i++) {
+        table[i].host = "127.0.0.1";
+        table[i].port = port;
+    }
+
+    /* Exactly CFW_HP_MAX_UPSTREAMS (64) is accepted. */
+    opts.upstreams = table;
+    opts.upstream_count = 64;
+    CFW_HP_ASSERT(cfw_http_proxy_create(&proxy, &opts) == CFW_OK);
+    cfw_http_proxy_destroy(proxy);
+    proxy = NULL;
+
+    /* One past the cap is rejected. */
+    opts.upstream_count = 65;
+    CFW_HP_ASSERT(cfw_http_proxy_create(&proxy, &opts) ==
+                  CFW_ERROR_INVALID_ARGUMENT);
+    CFW_HP_ASSERT(proxy == NULL);
+    rc = 0;
+cleanup:
+    if (proxy != NULL) {
+        cfw_http_proxy_destroy(proxy);
+    }
+    return rc;
+}
+
 const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_get_200", cfw_test_http_proxy_get_200},
     {"http_proxy_post_body", cfw_test_http_proxy_post_body},
@@ -1666,6 +1704,7 @@ const cfw_test_case cfw_test_http_proxy_cases[] = {
     {"http_proxy_h2_post", cfw_test_http_proxy_h2_post},
     {"http_proxy_mixed_protocols",
      cfw_test_http_proxy_mixed_protocols},
+    {"http_proxy_max_upstreams", cfw_test_http_proxy_max_upstreams},
 #if CFW_HAVE_TLS
     {"http_proxy_tls_downstream", cfw_test_http_proxy_tls_downstream},
 #endif

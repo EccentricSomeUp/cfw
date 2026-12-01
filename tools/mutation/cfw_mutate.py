@@ -53,6 +53,25 @@ DEFAULT_FILES = [
     "src/cfw/multipart.c",
     "src/cfw/uri.c",
     "src/cfw/cookie.c",
+    "src/cfw/query.c",
+    "src/cfw/codec.c",
+    "src/cfw/strview.c",
+    "src/cfw/signed.c",
+    "src/cfw/validate.c",
+    "src/cfw/csrf.c",
+    "src/cfw/session.c",
+    "src/cfw/security_headers.c",
+    "src/cfw/route.c",
+    "src/cfw/static.c",
+    "src/cfw/buffer.c",
+    "src/cfw/arena.c",
+    "src/cfw/checked_arithmetic.c",
+    "src/cfw/time.c",
+    "src/cfw/fs.c",
+    "src/cfw/random.c",
+    "src/cfw/ratelimit.c",
+    "src/cfw/error_response.c",
+    "src/cfw/status.c",
 ]
 
 # file -> unit-test --filter substrings. The filter matches suite or
@@ -93,7 +112,33 @@ FILE_FILTERS = {
     "src/cfw/http_async.c": ["http_async"],
     "src/cfw/http_proxy.c": ["http_proxy"],
     "src/cfw/tls.c": ["tls"],
-    "src/cfw/ws_client.c": ["ws"],
+    "src/cfw/ws_client.c": [],
+    "src/cfw/http_client.c": ["http_client"],
+    "src/cfw/http2_client.c": ["http2_client"],
+    "src/cfw/http2_client_async.c": ["http2_client_async", "http2"],
+    "src/cfw/http2_conn.c": ["http2_conn", "http2"],
+    "src/cfw/http2_app.c": ["http2_app", "http2"],
+    "src/cfw/server.c": ["server"],
+    "src/cfw/net.c": ["net"],
+    "src/cfw/pollset.c": ["pollset"],
+    "src/cfw/sync.c": ["sync"],
+    "src/cfw/thread.c": ["thread"],
+    "src/cfw/span.c": ["span"],
+    "src/cfw/trace.c": ["trace", "tracer"],
+    "src/cfw/tracer.c": ["tracer", "trace"],
+}
+
+# Files whose behavior is only exercised by a non-unit test binary.
+# Maps source path -> (build target, binary path relative to the
+# build dir, filter substrings or None to run the whole binary).
+FILE_ORACLES = {
+    # ws_client has no unit suite; its coverage lives in the
+    # integration binary (ws_client suite shares the binary with
+    # chaos/http_client/pipeline, which have no --filter support).
+    "src/cfw/ws_client.c": ("cfw_integration_tests",
+                            os.path.join("tests",
+                                         "cfw_integration_tests"),
+                            None),
 }
 
 # Ordered operator mutations. Multi-char operators must precede the
@@ -421,11 +466,12 @@ def repair_logic_parens(text, mut_off):
     return text
 
 
-def build_and_test(build_dir, filters, timeout):
-    """Incremental build + filtered unit run. Returns
+def build_and_test(build_dir, filters, timeout, target="cfw_unit_tests",
+                   bin_rel=UNIT_BIN):
+    """Incremental build + filtered test run. Returns
     'killed' | 'survived' | 'invalid' | 'timeout'."""
     b = subprocess.run(
-        ["cmake", "--build", build_dir, "--target", "cfw_unit_tests",
+        ["cmake", "--build", build_dir, "--target", target,
          "--parallel"],
         cwd=REPO, capture_output=True, text=True)
     if b.returncode != 0:
@@ -433,7 +479,7 @@ def build_and_test(build_dir, filters, timeout):
         print("    build failed:\n" + "\n".join(
             "      " + l for l in tail.splitlines()))
         return "invalid"
-    binpath = os.path.join(build_dir, UNIT_BIN)
+    binpath = os.path.join(build_dir, bin_rel)
     if not filters:
         filters = [None]
     for f in filters:
@@ -494,8 +540,14 @@ def main():
                 print(f"  L{line}: {old} -> {new}")
             continue
 
-        filters = ([args.filter] if args.filter
-                   else FILE_FILTERS.get(rel, [None]))
+        if rel in FILE_ORACLES:
+            target, bin_rel, oracle_filters = FILE_ORACLES[rel]
+            filters = ([args.filter] if args.filter
+                       else oracle_filters)
+        else:
+            target, bin_rel = "cfw_unit_tests", UNIT_BIN
+            filters = ([args.filter] if args.filter
+                       else FILE_FILTERS.get(rel, [None]))
         file_res = {"killed": 0, "survived": 0, "invalid": 0,
                     "timeout": 0}
         for idx, (off, old, new) in enumerate(sites, 1):
@@ -508,7 +560,7 @@ def main():
                 fh.write(mutated)
             try:
                 verdict = build_and_test(args.build_dir, filters,
-                                         args.timeout)
+                                         args.timeout, target, bin_rel)
             finally:
                 with open(path, "w", encoding="utf-8") as fh:
                     fh.write(text)

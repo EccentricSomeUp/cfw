@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        preset: [debug, release, sanitizers, tsan, shared, debug-tls]
+        preset: [debug, debug-clang, release, sanitizers, tsan, shared, debug-tls]
         # macOS ships LibreSSL, which lacks OpenSSL 3 APIs used by
         # cfw_tls (e.g. SSL_get1_peer_certificate); TLS CI is
         # OpenSSL-only for now. TSan is verified on Ubuntu/Clang only.
@@ -374,7 +374,9 @@ jobs:
   # rebuilds cfw_unit_tests, and runs the mapped unit filters — a
   # direct kill-rate signal for whether the suite exercises the
   # mutated logic. Nightly + manual only; full runs are too slow for
-  # per-commit CI.
+  # per-commit CI. DEFAULT_FILES covers the parser/dispatch core plus
+  # the triaged security-adjacent utilities; wider tiers are run
+  # manually via --files.
   mutation:
     name: nightly mutation sample
     runs-on: ubuntu-latest

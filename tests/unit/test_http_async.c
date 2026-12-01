@@ -150,6 +150,7 @@ static int cfw_test_http_async_get_200(void)
     cfw_addr_t addr;
     cfw_http_async_request_t req;
     cfw_test_result_t result;
+    cfw_http_header_t custom_hdr;
     int rc = 1;
 
     memset(&httpd, 0, sizeof(httpd));
@@ -175,6 +176,11 @@ static int cfw_test_http_async_get_200(void)
     req.host = "example.test";
     req.method = CFW_HTTP_METHOD_GET;
     req.target = "/index.html";
+    /* A valid custom header must be accepted and forwarded. */
+    cfw_strview_from_cstr(&custom_hdr.name, "X-Test");
+    cfw_strview_from_cstr(&custom_hdr.value, "yes");
+    req.headers = &custom_hdr;
+    req.header_count = 1;
     req.done = cfw_test_done;
     req.user = &result;
 
@@ -192,6 +198,7 @@ static int cfw_test_http_async_get_200(void)
     CFW_HA_ASSERT(strstr(httpd.capture, "GET /index.html") != NULL);
     CFW_HA_ASSERT(strstr(httpd.capture, "connection: close") !=
                     NULL);
+    CFW_HA_ASSERT(strstr(httpd.capture, "X-Test: yes") != NULL);
     rc = 0;
 
 cleanup:

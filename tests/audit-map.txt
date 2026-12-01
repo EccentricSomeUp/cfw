@@ -34,6 +34,7 @@
 2 test:h2_conn_data_and_flow_control
 2 test:ws_message_too_big
 2 test:ws_message_at_max_size
+2 test:http_proxy_max_upstreams
 2 file:tests/unit/test_checked_arithmetic.c
 2 preset:sanitizers
 
@@ -70,6 +71,8 @@
 4 test:arena_invalid_arguments
 4 test:pollset_invalid_arguments
 4 test:ws_send_null_data
+4 test:h2cl_connect_refused
+4 test:http_async_get_200
 4 test:hpack_decoder_create_options
 4 test:abi_version
 4 file:scripts/cfw-abi-check.sh

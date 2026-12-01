@@ -42,7 +42,20 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 - `tools/mutation/cfw_mutate.py` now repairs `&&`/`||` mutants that
   would trip `-Werror=parentheses` by parenthesizing the tighter
   `&&` runs exactly as GCC suggests, converting former "invalid"
-  build failures into real kill/survive verdicts.
+  build failures into real kill/survive verdicts. `FILE_ORACLES` now
+  routes files whose tests live outside the unit binary (e.g.
+  `ws_client.c` → `cfw_integration_tests`) to the correct oracle.
+- Mutation batch over the async/proxy/client tier
+  (`http_async.c`, `http_proxy.c`, `proxy.c`, `ws_client.c`,
+  `http_client.c`, `http2_client.c`, `http2_client_async.c`,
+  `http2_conn.c`): 36/64 killed, 0 invalid after the repair pass.
+  New kill tests cover the `http_async` custom-header argument
+  check, `http_proxy` `CFW_HP_MAX_UPSTREAMS` boundary (64 accepted /
+  65 rejected), HTTP/2 client `destroy(NULL)`, and the HTTP/2
+  `stream_id == 0x80000000` frame boundary.
+- New `debug-clang` configure/build/test preset and a matching
+  `presets` CI matrix leg, so the suite is verified under both GCC
+  and Clang (compiler-matrix roadmap item).
 
 ### Fixed
 

@@ -17,6 +17,18 @@
       }
     },
     {
+      "name": "debug-clang",
+      "displayName": "Debug (Clang)",
+      "binaryDir": "${sourceDir}/build/debug-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CFW_ENABLE_WERROR": "ON",
+        "CFW_ENABLE_SANITIZERS": "OFF"
+      }
+    },
+    {
       "name": "quick",
       "displayName": "Quick inner-loop tier (no examples, Debug)",
       "binaryDir": "${sourceDir}/build/quick",
@@ -114,6 +126,10 @@
       "configurePreset": "debug"
     },
     {
+      "name": "debug-clang",
+      "configurePreset": "debug-clang"
+    },
+    {
       "name": "quick",
       "configurePreset": "quick"
     },
@@ -150,6 +166,14 @@
     {
       "name": "debug",
       "configurePreset": "debug",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug-clang",
+      "configurePreset": "debug-clang",
       "configuration": "Debug",
       "output": {
         "outputOnFailure": true
