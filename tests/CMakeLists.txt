@@ -423,7 +423,7 @@ endif()
 # entry points still run under ASan/UBSan for corpus replay and manual
 # fuzzing.
 if(CFW_ENABLE_FUZZING)
-    set(_cfw_fuzz_targets http uri query multipart head_reader ws_proto crypto http1_conn http1_seq http2_seq ws_client ws_server http_client static)
+    set(_cfw_fuzz_targets http uri query multipart head_reader ws_proto crypto http1_conn http1_seq http2_seq ws_client ws_server http_client static compress)
     # Targets with grammar-fragment custom mutators (ADR 0104); crypto
     # keeps libFuzzer's built-in engine.
     set(_cfw_fuzz_mutate_targets http uri query multipart head_reader

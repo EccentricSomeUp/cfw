@@ -113,7 +113,8 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CFW_ENABLE_WERROR": "ON",
         "CFW_ENABLE_SANITIZERS": "OFF",
-        "CFW_ENABLE_FUZZING": "ON"
+        "CFW_ENABLE_FUZZING": "ON",
+        "CFW_ENABLE_ZLIB": "ON"
       }
     },
     {

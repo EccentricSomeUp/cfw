@@ -18,7 +18,7 @@ libFuzzer targets (`fuzz_http`, `fuzz_uri`, `fuzz_query`,
 `fuzz_ws_proto`, `fuzz_crypto`,
 `fuzz_http1_conn`, `fuzz_http1_seq`, `fuzz_http2_seq`, `fuzz_ws_client`,
 `fuzz_ws_server`, `fuzz_http_client`,
-`fuzz_static`; ADR 0077, built with `CFW_ENABLE_FUZZING=ON`).
+`fuzz_static`, `fuzz_compress`; ADR 0077, built with `CFW_ENABLE_FUZZING=ON`).
 Crashes found by the fuzzer should be added here as regression seeds.
 
 When adding entries:
@@ -56,6 +56,13 @@ If-Range, Accept-Encoding). An empty line ends the header block. The
 mount root is `corpus/` itself, so paths like `/01-get-basic.http`
 serve real corpus files. `static-NN-*.seed` entries document the
 grammar.
+
+`fuzz_compress` targets the ADR 0119 response-compression path:
+input is `[flags:1][accept-encoding value]` — flag bits select HEAD
+vs GET, a pre-seeded Content-Encoding, and a streaming body; the
+rest becomes the Accept-Encoding field value (CR/LF stripped). The
+target asserts gzip magic whenever a gzip content-encoding is
+emitted.
 
 ## Grammar dictionaries
 

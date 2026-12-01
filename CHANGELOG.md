@@ -46,6 +46,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `CFW_ERROR_UNAVAILABLE` when compression is requested without
   zlib. Exported CMake config now `find_dependency(ZLIB)` for
   zlib-enabled installs.
+- `cfw_fuzz_compress` fuzz target for the ADR 0119 negotiation and
+  response-rewrite path (`[flags][Accept-Encoding value]` script
+  format, gzip-magic post-condition); the `fuzz` preset now enables
+  `CFW_ENABLE_ZLIB` so the full path is exercised. Wired into
+  `run.sh`, the CI fuzz matrix, Windows corpus replay, and
+  `cfw-fuzz-coverage.sh`; seeded by `compress-NN-*.bin` corpus
+  entries.
 
 ### Fixed
 
