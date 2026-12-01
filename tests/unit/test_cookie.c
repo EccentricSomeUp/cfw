@@ -113,6 +113,14 @@ static int test_cookie_parse_empty_and_lenient(void)
                        CFW_OK);
     CFW_TEST_ASSERT_EQ(count, 1);
     CFW_TEST_ASSERT_TRUE(cfw_test_view_is(&pairs[0].value, "a=b=c"));
+
+    /* '#' (0x23), ']' (0x5D), and ':' (0x3A) sit on the boundaries of
+     * the cookie-octet ranges and must all be accepted in values. */
+    h = cfw_test_view("a=b#c]:d");
+    CFW_TEST_ASSERT_EQ(cfw_cookie_parse(&h, pairs, 4, &count, NULL),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1);
+    CFW_TEST_ASSERT_TRUE(cfw_test_view_is(&pairs[0].value, "b#c]:d"));
     return 0;
 }
 

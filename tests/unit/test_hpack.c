@@ -882,6 +882,95 @@ static int test_hpack_encode_errors(void)
     return 0;
 }
 
+static int test_hpack_decoder_create_options(void)
+{
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    unsigned char block[8];
+    cfw_hpack_header_t headers[4];
+    size_t count = 0;
+
+    /* NULL options selects defaults (documented contract). */
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, NULL), CFW_OK);
+    cfw_hpack_decoder_destroy(dec);
+
+    /* max_decoded_bytes == 0 means "use the default", not "decode
+     * nothing": a small header block must still succeed. */
+    memset(&opts, 0, sizeof(opts));
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &opts), CFW_OK);
+    block[0] = 0x82; /* indexed :method GET (static index 2) */
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 4,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1u);
+    cfw_hpack_decoder_destroy(dec);
+    return 0;
+}
+
+static int test_hpack_decode_oversized_evicts_all(void)
+{
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    unsigned char block[256];
+    cfw_hpack_header_t headers[8];
+    size_t count = 0;
+    size_t pos = 0;
+    int bad = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_table_size = 128;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &opts), CFW_OK);
+
+    /* Three incremental-indexing inserts ("a"="b", "c"="d", "e"="f").
+     * Each entry costs 1+1+32 = 34 bytes; 3 * 34 = 102 <= 128. */
+    {
+        static const unsigned char ins[] = {
+            0x40, 0x01, 'a', 0x01, 'b',
+            0x40, 0x01, 'c', 0x01, 'd',
+            0x40, 0x01, 'e', 0x01, 'f',
+        };
+        memcpy(block, ins, sizeof(ins));
+        pos = sizeof(ins);
+    }
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, pos, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 3u);
+
+    /* Dynamic index 62 = newest entry ("e"="f"). */
+    block[0] = 0xbe;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1u);
+    bad |= cfw_test_expect_header(&headers[0], "e", "f");
+
+    /* An entry larger than the whole table must empty the dynamic
+     * table (RFC 7541 4.4): 100-byte name + 1-byte value + 32
+     * overhead = 133 > 128. */
+    pos = 0;
+    block[pos++] = 0x40; /* literal inc-indexing, new name */
+    block[pos++] = 100;  /* name length (7-bit prefix) */
+    memset(block + pos, 'a', 100);
+    pos += 100;
+    block[pos++] = 0x01; /* value length */
+    block[pos++] = 'g';
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, pos, headers, 8,
+                                      &count),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(count, 1u);
+
+    /* The table is now empty: dynamic index 62 is out of range. */
+    block[0] = 0xbe;
+    CFW_TEST_ASSERT_EQ(cfw_hpack_decode(dec, block, 1, headers, 8,
+                                      &count),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    cfw_hpack_decoder_destroy(dec);
+    CFW_TEST_ASSERT_EQ(bad, 0);
+    return 0;
+}
+
 const cfw_test_case cfw_test_hpack_cases[] = {
     {"hpack_integer_roundtrip", test_hpack_integer_roundtrip},
     {"hpack_huffman_rfc_vectors", test_hpack_huffman_rfc_vectors},
@@ -893,6 +982,10 @@ const cfw_test_case cfw_test_hpack_cases[] = {
      test_hpack_decode_literal_indexing},
     {"hpack_decode_size_update", test_hpack_decode_size_update},
     {"hpack_decode_errors", test_hpack_decode_errors},
+    {"hpack_decoder_create_options",
+     test_hpack_decoder_create_options},
+    {"hpack_decode_oversized_evicts_all",
+     test_hpack_decode_oversized_evicts_all},
     {"hpack_encode_static_and_literal",
      test_hpack_encode_static_and_literal},
     {"hpack_encode_dynamic_reuse", test_hpack_encode_dynamic_reuse},

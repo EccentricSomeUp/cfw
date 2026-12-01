@@ -10,6 +10,40 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- `fuzz_static` input grammar upgrade: inputs are now
+  `"[METHOD ]path\nName: value\n..."` — the first line carries an
+  optional method token (GET/HEAD honored, anything else maps to POST)
+  and later lines become request headers, reaching the static
+  conditional-request surface (`Range`, `If-Match`,
+  `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`,
+  `If-Range`, `Accept-Encoding`). The harness now drains installed
+  body streams to EOF (releasing mount slots) and enables the
+  precompressed and sendfile mount options; `static.dict` gained
+  method/header tokens, `fuzz_mutate.c` splices full request-line
+  fragments, and `static-NN-*.seed` corpus entries document the
+  grammar. src/cfw/static.c function coverage under corpus replay went
+  from ~15 uncovered functions to 1 (`cfw_static_trim`).
+- Mutation-testing coverage extended to `ws.c`, `hpack.c`,
+  `http2_frame.c`, `multipart.c`, `uri.c`, and `cookie.c` with
+  per-file unit-filter maps in `tools/mutation/cfw_mutate.py`; the
+  nightly `mutation` CI job now samples all ten parser/dispatch files.
+
+### Fixed
+
+- Surviving-mutant regressions: WS message of exactly
+  `max_message_size` (single-frame and fragmented) is now asserted
+  accepted (`ws_message_at_max_size`); `cfw_ws_send` NULL-data
+  argument validation pinned (`ws_send_null_data`); URI percent-decoding
+  hex-digit boundary (`'a'`/`'9'`) and the truncated `%`-at-end-of-input
+  read-past-`len` case covered; cookie-octet boundary bytes (`#`, `]`,
+  `:`) covered; HPACK decoder NULL-options creation, explicit
+  `max_decoded_bytes = 0` defaulting, and oversized-entry dynamic-table
+  eviction covered. Four sampled mutants were proven equivalent
+  (redundant/unreachable guards) and two are result-equivalent
+  one-byte over-reads visible only to sanitizers.
+
 ## [1.6.1] - 2026-12-01
 
 ### Added

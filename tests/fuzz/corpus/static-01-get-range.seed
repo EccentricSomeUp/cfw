@@ -1,0 +1,2 @@
+GET /01-get-basic.http
+Range: bytes=0-10

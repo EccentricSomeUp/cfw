@@ -47,6 +47,12 @@ DEFAULT_FILES = [
     "src/cfw/http1_conn.c",
     "src/cfw/http.c",
     "src/cfw/dispatch.c",
+    "src/cfw/ws.c",
+    "src/cfw/hpack.c",
+    "src/cfw/http2_frame.c",
+    "src/cfw/multipart.c",
+    "src/cfw/uri.c",
+    "src/cfw/cookie.c",
 ]
 
 # file -> unit-test --filter substrings. The filter matches suite or
@@ -56,6 +62,17 @@ FILE_FILTERS = {
     "src/cfw/http1_conn.c": ["http1_conn", "server"],
     "src/cfw/http.c": ["http", "dispatch", "server"],
     "src/cfw/dispatch.c": ["dispatch", "server", "route"],
+    "src/cfw/ws.c": ["ws"],
+    "src/cfw/hpack.c": ["hpack", "http2"],
+    "src/cfw/http2_frame.c": ["http2_frame", "hpack", "http2"],
+    "src/cfw/multipart.c": ["multipart"],
+    "src/cfw/uri.c": ["uri"],
+    "src/cfw/query.c": ["query", "uri"],
+    "src/cfw/cookie.c": ["cookie"],
+    "src/cfw/codec.c": ["codec"],
+    "src/cfw/signed.c": ["signed"],
+    "src/cfw/validate.c": ["validate"],
+    "src/cfw/strview.c": ["strview"],
 }
 
 # Ordered operator mutations. Multi-char operators must precede the

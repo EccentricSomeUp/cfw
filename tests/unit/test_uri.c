@@ -30,6 +30,13 @@ static int test_uri_decode_basic(void)
     CFW_TEST_ASSERT_EQ(out_len, 2);
     CFW_TEST_ASSERT_TRUE(memcmp(dst, "//", 3) == 0);
 
+    /* 'a' and '9' are hex digits in both positions. */
+    CFW_TEST_ASSERT_EQ(cfw_uri_decode("%a0%1a%Fa%af%09", 15,
+                                      dst, sizeof(dst), &out_len, 0),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(out_len, 5);
+    CFW_TEST_ASSERT_TRUE(memcmp(dst, "\xA0\x1A\xFA\xAF\x09", 6) == 0);
+
     /* Empty input. */
     CFW_TEST_ASSERT_EQ(cfw_uri_decode("", 0, dst, sizeof(dst),
                                       &out_len, 0),
@@ -113,6 +120,15 @@ static int test_uri_decode_malformed(void)
                                       &out_len, 0),
                        CFW_ERROR_INVALID_ARGUMENT);
     CFW_TEST_ASSERT_EQ(cfw_uri_decode("a%2", 3, dst, sizeof(dst),
+                                      &out_len, 0),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    /* A '%' at len-2 must not read src[len]: the byte past the view
+     * is none of the decoder's business even when it is a hex digit
+     * (here '9' in "%29" sits at index 2, outside len == 2). */
+    CFW_TEST_ASSERT_EQ(cfw_uri_decode("%29", 2, dst, sizeof(dst),
+                                      &out_len, 0),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_uri_decode("ab%2c", 4, dst, sizeof(dst),
                                       &out_len, 0),
                        CFW_ERROR_INVALID_ARGUMENT);
     return 0;

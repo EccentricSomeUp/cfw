@@ -223,6 +223,13 @@ static const char *const cfw_fuzz_path_frags[] = {
     "....//....//",                 "/./.././",
     "/%2e%2e%2f%2e%2e%2fetc%2fpasswd",
     "..\\",                         "/..\\",
+    /* fuzz_static request-line + header grammar: first line is
+     * "[METHOD ]path", later lines are "Name: value" headers. */
+    "GET /index.html\nRange: bytes=0-10",
+    "HEAD /\nIf-None-Match: *",
+    "GET /\nAccept-Encoding: gzip, br",
+    "POST /x\nIf-Match: \"abc\"",
+    "GET /a%2e%2e/b\nIf-Range: \"v1\"\nRange: bytes=-5",
 };
 
 /* Binary WS fragments — frame headers, length forms, mask keys,

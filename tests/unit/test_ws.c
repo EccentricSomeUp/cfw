@@ -897,6 +897,87 @@ static int test_ws_message_too_big(void)
     return 0;
 }
 
+static int test_ws_message_at_max_size(void)
+{
+    cfw_test_ws_state *st = &cfw_test_ws_st;
+    cfw_fd_t client;
+    char response[8192];
+    uint8_t frame[256];
+    size_t flen;
+    size_t used = 0;
+
+    /* Boundary: a message of exactly max_message_size must be
+     * accepted — both as one frame and fragmented across the
+     * assembly buffer. max+1 still fails (ws_message_too_big). */
+    cfw_test_ws_setup(st);
+    st->echo = 1;
+    st->max_message_size = 8;
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_ws_connect(&client,
+                                           cfw_server_port(&st->server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_ws_handshake(&st->server, &client,
+                                             response,
+                                             sizeof(response)),
+                       0);
+
+    /* Single frame, len == max. */
+    flen = cfw_test_ws_masked_frame(frame, 1, 0x2,
+                                    "01234567", 8);
+    CFW_TEST_ASSERT_EQ(cfw_test_ws_send(&client, frame, flen), 0);
+    CFW_TEST_ASSERT_TRUE(cfw_test_ws_recv_until(
+                             &st->server, &client, response,
+                             sizeof(response), "01234567", &used) > 0);
+    CFW_TEST_ASSERT_EQ(st->messages, 1);
+    CFW_TEST_ASSERT_EQ(st->last_payload_len, 8);
+
+    /* Fragmented text message, 5 + 3 == max. */
+    flen = cfw_test_ws_masked_frame(frame, 0, 0x1, "hello", 5);
+    CFW_TEST_ASSERT_EQ(cfw_test_ws_send(&client, frame, flen), 0);
+    flen = cfw_test_ws_masked_frame(frame, 1, 0x0, "bye", 3);
+    CFW_TEST_ASSERT_EQ(cfw_test_ws_send(&client, frame, flen), 0);
+    CFW_TEST_ASSERT_TRUE(cfw_test_ws_recv_until(
+                             &st->server, &client, response,
+                             sizeof(response), "hellobye", &used) > 0);
+    CFW_TEST_ASSERT_EQ(st->messages, 2);
+    CFW_TEST_ASSERT_EQ(st->last_opcode, CFW_WS_OPCODE_TEXT);
+    CFW_TEST_ASSERT_EQ(st->last_payload_len, 8);
+
+    cfw_fd_close(&client);
+    cfw_test_ws_teardown(st);
+    return 0;
+}
+
+static int test_ws_send_null_data(void)
+{
+    cfw_test_ws_state *st = &cfw_test_ws_st;
+    cfw_fd_t client;
+    char response[8192];
+
+    cfw_test_ws_setup(st);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_ws_connect(&client,
+                                           cfw_server_port(&st->server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_ws_handshake(&st->server, &client,
+                                             response,
+                                             sizeof(response)),
+                       0);
+    CFW_TEST_ASSERT_TRUE(st->ws != NULL);
+
+    /* Non-empty payload with NULL data is rejected; an empty message
+     * is legal and must not be caught by the NULL-data guard. */
+    CFW_TEST_ASSERT_EQ(cfw_ws_send_text(st->ws, NULL, 4),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_ws_send_binary(st->ws, NULL, 0),
+                       CFW_OK);
+    CFW_TEST_ASSERT_FALSE(cfw_ws_is_closed(st->ws));
+
+    cfw_fd_close(&client);
+    cfw_test_ws_teardown(st);
+    return 0;
+}
+
 static int test_ws_send_close_from_app(void)
 {
     cfw_test_ws_state *st = &cfw_test_ws_st;
@@ -1679,6 +1760,8 @@ const cfw_test_case cfw_test_ws_cases[] = {
     {"ws_unmasked_rejected", test_ws_unmasked_rejected},
     {"ws_invalid_utf8_rejected", test_ws_invalid_utf8_rejected},
     {"ws_message_too_big", test_ws_message_too_big},
+    {"ws_message_at_max_size", test_ws_message_at_max_size},
+    {"ws_send_null_data", test_ws_send_null_data},
     {"ws_send_close_from_app", test_ws_send_close_from_app},
     {"ws_continuation_without_start",
      test_ws_continuation_without_start},

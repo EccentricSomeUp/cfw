@@ -39,6 +39,17 @@ WAIT (idle iteration). This reaches interleavings a flat byte stream
 cannot express: half-bodies followed by orderly EOF, pipelined
 requests, and abrupt teardown mid-message.
 
+`fuzz_static` interprets input as `"[METHOD ]path\nName: value\n..."`:
+the first line carries an optional method token (GET/HEAD honored;
+other tokens map to POST) and a path — a bare line with no space is a
+GET path for legacy seeds — and each following `Name: value` line
+becomes a request header, reaching the conditional-request surface
+(Range, If-Match/If-None-Match, If-Modified-Since/If-Unmodified-Since,
+If-Range, Accept-Encoding). An empty line ends the header block. The
+mount root is `corpus/` itself, so paths like `/01-get-basic.http`
+serve real corpus files. `static-NN-*.seed` entries document the
+grammar.
+
 ## Grammar dictionaries
 
 `dicts/` holds libFuzzer dictionaries (`-dict=`) per grammar family:
