@@ -242,8 +242,11 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   (`CFW_BENCH_MIN_RPS`). Noise-tolerant by design — it catches
   order-of-magnitude regressions, not drift. Per-runner baselines or
   a nightly trend job remain open.
-- **Flake management.** Track per-test pass rates over time; statistically
-  auto-quarantine flaky tests so they do not erode trust in the suite.
+- **Flake management.** *Partially landed:* `scripts/cfw-flake-check.sh`
+  re-runs the unit/security/integration binaries and tallies per-test
+  failures into `build/flake-report.txt`; the nightly `flake` CI job
+  uploads the report as an artifact so pass rates can be tracked over
+  time. Statistical auto-quarantine remains open.
 
 ## Far-future / differentiators
 

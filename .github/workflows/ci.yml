@@ -422,3 +422,33 @@ jobs:
 
       - name: Run soak check
         run: scripts/cfw-soak.sh build/sanitizers 500000 3
+  # Flake management (testing roadmap): re-runs the debug test
+  # binaries and tallies per-test failures so intermittent failures
+  # surface as a pass-rate report instead of eroding trust. Nightly
+  # + manual only.
+  flake:
+    name: nightly flake check
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure debug
+        run: cmake --preset debug
+
+      - name: Build tests
+        run: >
+          cmake --build --preset debug
+          --target cfw_unit_tests cfw_security_tests cfw_integration_tests
+
+      - name: Run flake check
+        run: scripts/cfw-flake-check.sh build/debug 10
+
+      - name: Upload flake report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flake-report
+          path: build/flake-report.txt
+          if-no-files-found: warn
+
