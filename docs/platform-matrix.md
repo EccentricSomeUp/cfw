@@ -33,6 +33,7 @@ not yet implemented; "planned" means no contract exists yet.
 | File metadata | `stat`/`fstat`/`lseek` | `stat`/`fstat`/`lseek` | `stat`/`fstat`/`lseek` | `_stat64`/`_fstat64`/`_lseeki64` | `cfw_file_*` (implemented) |
 | Confined file open | `openat`/`O_NOFOLLOW` | `openat`/`O_NOFOLLOW` | `openat`/`O_NOFOLLOW` | lexical + `_fstat64` best-effort | `cfw_file_open_confined` internal (implemented, ADR 0037) |
 | Descriptor close | `close` | `close` | `close` | `closesocket` | `cfw_fd_close` (implemented on all targets) |
+| Descriptor passing | `SCM_RIGHTS` | `SCM_RIGHTS` | `SCM_RIGHTS` | `WSADuplicateSocket`+`WSAPROTOCOL_INFO` | `cfw_fd_pass_*` (implemented; ADRs 0107/0122 — Windows needs the receiver PID via `cfw_fd_pass_send_to`) |
 | Polling/event loop | `epoll` | `kqueue` | `kqueue` | `WSAPoll` (default) or `IOCP` via `CFW_ENABLE_IOCP` | `cfw_pollset_*` public API (implemented; ADRs 0014/0052/0069/0072/0120) |
 | Sockets | `socket`/`accept4` | `socket`/`accept` | `socket`/`accept` | Winsock2 `socket`/`accept` | `cfw_net_*`/`cfw_addr_*` public API (implemented on POSIX and Windows; numeric IPs plus blocking getaddrinfo for name resolution; ADRs 0067/0072) |
 | HTTP/1.1 + server | yes | yes (POSIX) | yes (POSIX) | yes | `cfw_http1*`/`cfw_server` implemented on all targets (ADRs 0074/0075); TLS listener paths require a `CFW_ENABLE_TLS` build |
