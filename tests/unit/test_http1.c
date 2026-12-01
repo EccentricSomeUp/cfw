@@ -555,11 +555,106 @@ static int test_http1_pending_compaction(void)
     return 0;
 }
 
+
+static int test_http1_init_and_feed_validation(void)
+{
+    cfw_http1_server_options_t options = {4096, 0, 65536};
+    cfw_http1_server_t server;
+    cfw_span_t span;
+    cfw_span_t nulldata;
+    static const char data[] = "GET / HTTP/1.1\r\n\r\n";
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(NULL, &options),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    {
+        cfw_http1_server_options_t o2 = options;
+        o2.max_head_size = 0;
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &o2),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        o2 = options;
+        o2.max_pending_size = 0;
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &o2),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+
+    cfw_span_init(&span, data, sizeof(data) - 1);
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(NULL, &span),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(&server, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    memset(&nulldata, 0, sizeof(nulldata));
+    nulldata.size = 5;
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(&server, &nulldata),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    /* A zero-length feed is a no-op, not an error. */
+    cfw_span_init(&span, data, 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(&server, &span), CFW_OK);
+    cfw_http1_server_free(&server);
+    return 0;
+}
+
+static int test_http1_connection_ows_tokens(void)
+{
+    /* OWS around comma-separated Connection tokens must not break
+     * token matching: "close" followed by space+comma still closes,
+     * and a leading empty element does not swallow the real token. */
+    cfw_http1_server_options_t options = {4096, 0, 65536};
+    cfw_http1_server_t server;
+    cfw_http1_event_t events[8];
+    int count;
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_feed_str(
+                           &server,
+                           "GET / HTTP/1.1\r\n"
+                           "Connection: close ,\r\n\r\n"),
+                       CFW_OK);
+    count = cfw_test_drain(&server, events, 8);
+    CFW_TEST_ASSERT_EQ(count, 2);
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_next_event(&server, &events[0]),
+                       CFW_ERROR_WOULDBLOCK);
+    CFW_TEST_ASSERT_EQ(cfw_test_feed_str(&server, "GET /2 HTTP/1.1\r\n\r\n"),
+                       CFW_ERROR_WOULDBLOCK);
+    cfw_http1_server_free(&server);
+
+    /* Leading comma + whitespace before the token. */
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_feed_str(
+                           &server,
+                           "GET / HTTP/1.1\r\n"
+                           "Connection: , close\r\n\r\n"),
+                       CFW_OK);
+    count = cfw_test_drain(&server, events, 8);
+    CFW_TEST_ASSERT_EQ(count, 2);
+    CFW_TEST_ASSERT_EQ(cfw_test_feed_str(&server, "GET /2 HTTP/1.1\r\n\r\n"),
+                       CFW_ERROR_WOULDBLOCK);
+    cfw_http1_server_free(&server);
+
+    /* HTTP/1.0 keep-alive with OWS padding still stays open. */
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_feed_str(
+                           &server,
+                           "GET / HTTP/1.0\r\n"
+                           "Connection: keep-alive , \t\r\n\r\n"),
+                       CFW_OK);
+    count = cfw_test_drain(&server, events, 8);
+    CFW_TEST_ASSERT_EQ(count, 2);
+    CFW_TEST_ASSERT_EQ(cfw_test_feed_str(&server, "GET /2 HTTP/1.0\r\n\r\n"),
+                       CFW_OK);
+    cfw_http1_server_free(&server);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http1_cases[] = {
     {"http1_simple_get_keepalive", test_http1_simple_get_keepalive},
     {"http1_content_length_body", test_http1_content_length_body},
     {"http1_chunked_body", test_http1_chunked_body},
     {"http1_pipelined_requests", test_http1_pipelined_requests},
+    {"http1_init_and_feed_validation", test_http1_init_and_feed_validation},
+    {"http1_connection_ows_tokens", test_http1_connection_ows_tokens},
     {"http1_connection_close_and_http10", test_http1_connection_close_and_http10},
     {"http1_protocol_errors", test_http1_protocol_errors},
     {"http1_version_policy", test_http1_version_policy},

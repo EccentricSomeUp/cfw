@@ -1427,8 +1427,141 @@ static int test_dispatch_route_policy_validation(void)
     return 0;
 }
 
+
+static int test_dispatch_arg_validation(void)
+{
+    cfw_response_t res;
+    cfw_request_t req;
+    cfw_strview_t name;
+    cfw_strview_t value;
+    cfw_strview_t badname;
+    char buf[256];
+    size_t written = 0;
+
+    memset(&res, 0, sizeof(res));
+    memset(&req, 0, sizeof(req));
+    cfw_strview_from_cstr(&name, "X-Test");
+    cfw_strview_from_cstr(&value, "v");
+
+    /* cfw_response_header_add: every invalid combination rejected. */
+    CFW_TEST_ASSERT_EQ(cfw_response_header_add(NULL, &name, &value),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_response_header_add(&res, NULL, &value),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_response_header_add(&res, &name, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    {
+        cfw_strview_t empty;
+        cfw_strview_from_cstr(&empty, "");
+        CFW_TEST_ASSERT_EQ(cfw_response_header_add(&res, &empty, &value),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        badname.data = NULL;
+        badname.size = 3;
+        CFW_TEST_ASSERT_EQ(cfw_response_header_add(&res, &badname, &value),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
+    /* A well-formed add still works. */
+    {
+        cfw_http_header_t slot[1];
+        memset(&res, 0, sizeof(res));
+        res.headers = slot;
+        res.header_capacity = 1;
+        CFW_TEST_ASSERT_EQ(cfw_response_header_add(&res, &name, &value),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(res.header_count, 1);
+    }
+
+    /* cfw_request_header: NULL/single-NULL arguments rejected. */
+    CFW_TEST_ASSERT_EQ(cfw_request_header(NULL, &name, &value),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_request_header(&req, NULL, &value),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_request_header(&req, &name, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    {
+        cfw_strview_t empty;
+        cfw_strview_from_cstr(&empty, "");
+        CFW_TEST_ASSERT_EQ(cfw_request_header(&req, &empty, &value),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        badname.data = NULL;
+        badname.size = 3;
+        CFW_TEST_ASSERT_EQ(cfw_request_header(&req, &badname, &value),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
+
+    /* cfw_dispatch_response_head_format: arg checks, including the
+     * header_count!=0 && headers==NULL guard. */
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_response_head_format(
+                           NULL, &res, buf, sizeof(buf), &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_response_head_format(
+                           &req, NULL, buf, sizeof(buf), &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_response_head_format(
+                           &req, &res, NULL, sizeof(buf), &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_response_head_format(
+                           &req, &res, buf, sizeof(buf), NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    memset(&res, 0, sizeof(res));
+    res.header_count = 1; /* headers stays NULL */
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_response_head_format(
+                           &req, &res, buf, sizeof(buf), &written),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* params=NULL with param_capacity=0 is valid: extraction is
+     * optional, not an argument error. */
+    {
+        cfw_arena_t *arena = cfw_arena_create(8192);
+        cfw_router_t router;
+        cfw_dispatch_t dispatch;
+        cfw_dispatch_options_t options;
+        cfw_test_handler_state handler = {0, CFW_HTTP_STATUS_OK, "ok"};
+        cfw_http_request_head_t head;
+        cfw_http_header_t res_headers[8];
+        cfw_span_t body;
+        cfw_response_t dres;
+        cfw_strview_t hview;
+        static const char head_text[] =
+            "GET /x HTTP/1.1\r\nHost: h\r\n\r\n";
+
+        CFW_TEST_ASSERT_TRUE(arena != NULL);
+        CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
+        CFW_TEST_ASSERT_EQ(
+            cfw_test_router_add(&router, CFW_HTTP_METHOD_GET, "/x", NULL), 0);
+        memset(&options, 0, sizeof(options));
+        options.router = &router;
+        options.handler = cfw_test_handler;
+        options.handler_user = &handler;
+        options.max_middleware = 4;
+        CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&dispatch, arena, &options),
+                           CFW_OK);
+        hview.data = head_text;
+        hview.size = sizeof(head_text) - 1;
+        memset(&head, 0, sizeof(head));
+        /* Parse via the same path the helper uses. */
+        {
+            cfw_strview_t hv = hview;
+            CFW_TEST_ASSERT_EQ(cfw_http_request_head_parse(&hv, &head),
+                               CFW_OK);
+        }
+        memset(&body, 0, sizeof(body));
+        memset(&dres, 0, sizeof(dres));
+        dres.headers = res_headers;
+        dres.header_capacity = 8;
+        CFW_TEST_ASSERT_EQ(cfw_dispatch_request_ex2(
+                               &dispatch, &head, &body, res_headers, 8,
+                               NULL, 0, &dres, NULL, NULL),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(handler.calls, 1);
+        cfw_arena_destroy(arena);
+    }
+    return 0;
+}
+
 const cfw_test_case cfw_test_dispatch_cases[] = {
     {"dispatch_basic", test_dispatch_basic},
+    {"dispatch_arg_validation", test_dispatch_arg_validation},
     {"dispatch_middleware_order_cancel", test_dispatch_middleware_order_cancel},
     {"dispatch_no_route_and_errors", test_dispatch_no_route_and_errors},
     {"dispatch_middleware_unmatched", test_dispatch_middleware_unmatched},

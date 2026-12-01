@@ -271,6 +271,42 @@ static int test_http1_conn_init_validation(void)
     CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
                        CFW_OK);
     cfw_http1_conn_free(&conn);
+
+    cfw_fd_close(&client_fd);
+
+    /* NULL options must be rejected without consuming server_fd. */
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+    cfw_http1_conn_free(&conn);
+    cfw_fd_close(&client_fd);
+    return 0;
+}
+
+static int test_http1_conn_next_event_args(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    cfw_http1_event_t event;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_next_event(NULL, &event),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_next_event(&conn, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    /* A closed connection must report WOULDBLOCK, never read. */
+    cfw_http1_conn_close(&conn);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_next_event(&conn, &event),
+                       CFW_ERROR_WOULDBLOCK);
+
+    cfw_http1_conn_free(&conn);
     cfw_fd_close(&client_fd);
     return 0;
 }
@@ -533,6 +569,7 @@ const cfw_test_case cfw_test_http1_conn_cases[] = {
     {"http1_conn_protocol_error", test_http1_conn_protocol_error},
     {"http1_conn_queue_limits", test_http1_conn_queue_limits},
     {"http1_conn_init_validation", test_http1_conn_init_validation},
+    {"http1_conn_next_event_args", test_http1_conn_next_event_args},
     {"http1_conn_wouldblock_storm", test_http1_conn_wouldblock_storm},
     {"http1_conn_queue_arg_validation",
      test_http1_conn_queue_arg_validation},

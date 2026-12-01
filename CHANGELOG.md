@@ -12,6 +12,7 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Mutation-testing hardening: deep batch over the HTTP/1.x parser/dispatch core (117 mutants) plus targeted kills for surviving boundary and argument-validation mutants — version-token separator junk, single-position IMF-date corruption, `cfw_http1_server` init/feed argument checks, Connection-header OWS token trimming, `cfw_http1_conn` init/`next_event` argument and closed-fd paths, and dispatch header/format argument guards. The mutation tool now also runs the generative property suites (`prop_codec`, `prop_hpack`, `prop_parse`, `prop_view`, `prop_route`) as oracles for their respective sources.
 - Property-test framework: shared splitmix64 PRNG and predicate-based prefix shrinker in `tests/unit/test_prop.h`; Huffman and chunked round-trips now shrink counterexamples; new `prop_view` suite covers span/strview geometry and equality/affix invariants.
 - Property-based HPACK and URI/query tests
   (`tests/unit/test_prop_hpack.c`, `tests/unit/test_prop_parse.c`):

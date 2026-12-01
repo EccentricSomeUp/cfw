@@ -172,9 +172,11 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   pair-splitting, Cookie-header pair (including DQUOTE-wrapped
   values), chunked-transfer round-trip under random feed
   fragmentation, and generated multipart bodies with randomized
-  part metadata and binary payloads. A minimal-prefix shrinker landed
-  for the codec round-trips; generalizing it and span/strview
-  generators remain open.
+  part metadata and binary payloads. The shared shrinker and PRNG
+  now live in `tests/unit/test_prop.h`; Huffman and chunked
+  round-trips shrink counterexamples to a minimal failing prefix,
+  and `test_prop_view.c` covers span/strview geometry plus
+  equality/affix invariants.
 - **Request-smuggling oracle — landed for HTTP/1.x wire parsing.**
   `tests/unit/test_http_oracle.c` generates adversarial CL/TE,
   duplicate-length, chunked-framing, obs-fold, and pipelining streams;

@@ -130,6 +130,8 @@ static int test_http_version_parse_and_format(void)
         static const char *bad[] = {
             "HTTP/1", "HTTP/1.", "HTTP/.1", "HTTP/1.1x", "http/1.1",
             "HTTP/01.1", "HTTP/1.01", "HTTP/999.1", "1.1", "",
+            /* Junk where the major/minor separator dot belongs. */
+            "HTTP/1x1", "HTTP/12x34",
         };
         size_t i;
         for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -937,6 +939,22 @@ static int test_http_date_parse(void)
     view = cfw_test_view("Sun, 06 Nov 1994 08:49:37 GMT");
     CFW_TEST_ASSERT_EQ(cfw_http_date_parse(&view, &out), CFW_OK);
     CFW_TEST_ASSERT_EQ(out, 784111777);
+
+    /* Corrupting any single IMF-fixdate separator must fail: the
+     * format check is a conjunction over every fixed position. */
+    {
+        static const char base[] = "Sun, 06 Nov 1994 08:49:37 GMT";
+        static const size_t seps[] = {3, 4, 7, 10, 16, 19, 22, 25};
+        char corrupt[sizeof(base)];
+        size_t i;
+        for (i = 0; i < sizeof(seps) / sizeof(seps[0]); i++) {
+            memcpy(corrupt, base, sizeof(base));
+            corrupt[seps[i]] = 'X';
+            view = cfw_test_view(corrupt);
+            CFW_TEST_ASSERT_EQ(cfw_http_date_parse_at(&view, 0, &out),
+                               CFW_ERROR_INVALID_ARGUMENT);
+        }
+    }
 
     /* Rejections: malformed fields, impossible dates, trailing data,
      * and invalid arguments. */
