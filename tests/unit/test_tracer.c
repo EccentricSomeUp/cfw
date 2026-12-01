@@ -107,6 +107,22 @@ static int test_tracer_lifecycle(void)
     memset(&opts, 0, sizeof(opts));
     opts.max_spans = 4;
     CFW_TEST_ASSERT_EQ(cfw_tracer_create(&opts, &tracer), CFW_OK);
+
+    /* Span-kind bounds: CONSUMER (5) is the highest valid kind, 6 is
+     * rejected. */
+    {
+        cfw_span_start_options_t sopts;
+        cfw_trace_span_t *span = NULL;
+        memset(&sopts, 0, sizeof(sopts));
+        sopts.name = "kind.consumer";
+        sopts.kind = CFW_SPAN_KIND_CONSUMER;
+        CFW_TEST_ASSERT_EQ(cfw_span_start(tracer, &sopts, &span),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(cfw_span_end(span), CFW_OK);
+        sopts.kind = (cfw_span_kind_t)6;
+        CFW_TEST_ASSERT_EQ(cfw_span_start(tracer, &sopts, &span),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
     cfw_tracer_destroy(tracer);
     return 0;
 }

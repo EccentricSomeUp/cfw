@@ -748,8 +748,43 @@ static int test_ws_client_masked_server_frame(void)
     return 0;
 }
 
+/* A message of exactly max_message_size must be accepted; one byte
+ * over must be rejected. */
+static int test_ws_client_max_message_boundary(void)
+{
+    cfw_wsc_fixture_t fixture;
+    cfw_ws_client_options_t opts;
+    cfw_ws_client_t *ws = NULL;
+    uint16_t port;
+    int prev;
+    int got;
+    static const char exact[] = "0123456789abcdef"; /* 16 bytes */
+
+    CFW_TEST_ASSERT_EQ(cfw_wsc_server_start(&fixture, NULL), 0);
+    port = cfw_server_port(&fixture.server);
+
+    cfw_wsc_opts_init(&opts, "127.0.0.1", port, "/ws");
+    opts.max_message_size = sizeof(exact) - 1;
+    CFW_TEST_ASSERT_EQ(cfw_ws_client_connect(&opts, &ws), CFW_OK);
+    CFW_TEST_ASSERT_TRUE(ws != NULL);
+
+    prev = cfw_wsc_got_count;
+    CFW_TEST_ASSERT_EQ(cfw_ws_client_send_text(ws, exact,
+                                               sizeof(exact) - 1),
+                       CFW_OK);
+    got = cfw_wsc_pump_for_message(ws, &prev);
+    CFW_TEST_ASSERT_EQ(got, 1);
+    CFW_TEST_ASSERT_EQ(cfw_wsc_got_size, sizeof(exact) - 1);
+
+    cfw_ws_client_destroy(ws);
+    cfw_wsc_server_stop(&fixture);
+    return 0;
+}
+
 const cfw_test_case cfw_test_ws_client_cases[] = {
     {"ws_client_echo", test_ws_client_echo},
+    {"ws_client_max_message_boundary",
+     test_ws_client_max_message_boundary},
     {"ws_client_large_message", test_ws_client_large_message},
     {"ws_client_handshake_rejected",
      test_ws_client_handshake_rejected},

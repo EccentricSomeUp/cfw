@@ -54,16 +54,26 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   65 rejected), HTTP/2 client `destroy(NULL)`, and the HTTP/2
   `stream_id == 0x80000000` frame boundary.
 - Mutation batch over the server/net/pollset/sync/thread/span/trace/
-  tracer tier plus `http2_app.c`: 53/100 killed, 0 invalid. New kill
-  tests cover the HTTP/2 client transport seam roundtrip
-  (`h2_client_transport_roundtrip`, exercising `transport->read`/
-  `write`/`close` instead of raw `cfw_net_*`) and absolute-form
-  `https://` request targets reduced to `:path`
-  (`h2cl_absolute_form_target`). `cfw_mutate.py` gains `FILE_BUILD_DIRS`
-  so feature-gated sources (e.g. `tls.c` → `build/debug-tls`) are
-  mutated against the build that actually compiles them — the default
-  `debug` preset sets `CFW_HAVE_TLS=0` and silently excluded `tls.c`
-  from every prior sample.
+  tracer tier plus `http2_app.c` (53/100 killed, 0 invalid), `tls.c`
+  re-run against `build/debug-tls` via the new `FILE_BUILD_DIRS`
+  mapping (the default `debug` preset sets `CFW_HAVE_TLS=0` and had
+  silently excluded `tls.c` from every prior sample), and a
+  `ws_client.c` re-run through the `FILE_ORACLES` integration oracle
+  (real kill rate 6/10 vs. the previous 0/8 false survivors). New
+  kill tests cover the HTTP/2 client transport seam roundtrip
+  (`h2_client_transport_roundtrip`), absolute-form `https://`
+  request targets (`h2cl_absolute_form_target`), TLS server ctx
+  creation with a mismatched certificate/key pair, TLS session blobs
+  with trailing bytes, TLS WANT_READ/WANT_WRITE flag exclusivity
+  during handshake stalls, span-kind upper bound
+  (`CFW_SPAN_KIND_CONSUMER` accepted, 6 rejected), and the WebSocket
+  client `max_message_size` exact-boundary echo. The remaining
+  survivors are classified: platform-dead `#if` branches
+  (Windows/iouring/kqueue/poll backends), `_Static_assert` bounds,
+  defensive OOM checks, OOB-read-only loop bounds, and a small set
+  of hard survivors needing fault-injection fixtures (TLS
+  sendfile WOULDBLOCK direction flags, `http2_app` pipelined
+  head-buffer bytes, `server` TLS-sniff preface decision).
 - New `debug-clang` configure/build/test preset and a matching
   `presets` CI matrix leg, so the suite is verified under both GCC
   and Clang (compiler-matrix roadmap item).

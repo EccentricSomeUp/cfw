@@ -276,6 +276,21 @@ static int test_tls_ctx_invalid_args(void)
         CFW_TEST_ASSERT_EQ(cfw_tls_ctx_create(&o, &ctx),
                            CFW_ERROR_INVALID_ARGUMENT);
     }
+
+    /* A valid key that does not match the certificate must be
+     * rejected: the private-key check cannot be skipped. */
+    {
+        char cert[512];
+        char key[512];
+        tls_path(cert, sizeof(cert), "server.crt");
+        tls_path(key, sizeof(key), "client.key");
+        memset(&o, 0, sizeof(o));
+        o.role = CFW_TLS_SERVER;
+        o.cert_file = cert;
+        o.key_file = key;
+        CFW_TEST_ASSERT(cfw_tls_ctx_create(&o, &ctx) != CFW_OK);
+        CFW_TEST_ASSERT(ctx == NULL);
+    }
     return 0;
 }
 
@@ -343,7 +358,20 @@ static int test_tls_wouldblock_progression(void)
                 cfw_tls_conn_want_write(client)) {
                 saw_want = 1;
             }
-            (void)cfw_tls_handshake(server);
+            /* SSL_ERROR_WANT_READ and WANT_WRITE are distinct; both
+             * flags must never be set for the same error. The server
+             * side stalls on WANT_READ while the client waits on
+             * WANT_WRITE, so check both directions. */
+            {
+                cfw_status_t sst = cfw_tls_handshake(server);
+                if (sst == CFW_ERROR_WOULDBLOCK) {
+                    CFW_TEST_ASSERT_FALSE(
+                        cfw_tls_conn_want_read(server) &&
+                        cfw_tls_conn_want_write(server));
+                }
+            }
+            CFW_TEST_ASSERT_FALSE(cfw_tls_conn_want_read(client) &&
+                                  cfw_tls_conn_want_write(client));
         } else {
             goto done;
         }
@@ -913,8 +941,14 @@ static int test_tls_session_resumption(void)
     tls_teardown(server, client);
 
     /* Second connection on the same ctxs: install the session before
-     * the handshake and expect resumption. */
+     * the handshake and expect resumption. A session blob with trailing
+     * bytes must be rejected outright. */
     CFW_TEST_ASSERT(tls_pair(sctx, cctx, &server2, &client2) == 0);
+    CFW_TEST_ASSERT(session_len < sizeof(session));
+    session[session_len] = 0xA5;
+    CFW_TEST_ASSERT(cfw_tls_conn_set_session(client2, session,
+                                             session_len + 1) ==
+                    CFW_ERROR_INVALID_ARGUMENT);
     CFW_TEST_ASSERT(cfw_tls_conn_set_session(client2, session,
                                              session_len) == CFW_OK);
     CFW_TEST_ASSERT(tls_drive(server2, client2) == 0);

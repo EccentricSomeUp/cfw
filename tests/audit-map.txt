@@ -109,6 +109,7 @@
 6 test:ratelimit_burst_and_refill
 6 test:log_rate_limit
 6 test:ws_soak
+6 test:ws_client_max_message_boundary
 6 test:server_soak
 
 # 7. Platform portability audit
