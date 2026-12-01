@@ -764,12 +764,16 @@ static int cfw_static_ae_token_ieq(const unsigned char *tok,
                                    size_t len, const char *word)
 {
     size_t i;
+    size_t wlen = strlen(word);
+    if (len != wlen) {
+        return 0;
+    }
     for (i = 0; i < len; i++) {
         if (!cfw_static_ieq((char)tok[i], word[i])) {
             return 0;
         }
     }
-    return word[len] == '\0';
+    return 1;
 }
 
 /* Scans one element's parameter section for a q parameter whose
