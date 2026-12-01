@@ -921,6 +921,10 @@ static int test_dispatch_request_id_adopt(void)
         "GET /x HTTP/1.1\r\n"
         "X-Request-Id: bad id\r\n"
         "\r\n";
+    static const char head_tilde[] =
+        "GET /x HTTP/1.1\r\n"
+        "X-Request-Id: tilde~id\r\n"
+        "\r\n";
 
     CFW_TEST_ASSERT_TRUE(arena != NULL);
     CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
@@ -950,6 +954,15 @@ static int test_dispatch_request_id_adopt(void)
                            &res, "X-Request-Id", &echoed),
                        1);
     CFW_TEST_ASSERT_EQ(echoed.size, 11);
+
+    /* The 0x7E boundary character '~' is valid and adopted verbatim. */
+    memset(&id_state, 0, sizeof(id_state));
+    CFW_TEST_ASSERT_EQ(cfw_test_dispatch_run_ex(
+                           &dispatch, head_tilde, res_headers, 8,
+                           params, 8, &res, NULL),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(id_state.seen_len, 8);
+    CFW_TEST_ASSERT_TRUE(strcmp(id_state.seen, "tilde~id") == 0);
 
     /* An ID containing a space is rejected; generation takes over. */
     memset(&id_state, 0, sizeof(id_state));
@@ -1491,6 +1504,11 @@ static int test_dispatch_arg_validation(void)
 
     /* cfw_dispatch_response_head_format: arg checks, including the
      * header_count!=0 && headers==NULL guard. */
+    /* Fully valid req/res so a missed arg check reaches the buffer
+     * write (and crashes) rather than failing earlier validation. */
+    req.version.major = 1;
+    req.version.minor = 1;
+    res.status = CFW_HTTP_STATUS_OK;
     CFW_TEST_ASSERT_EQ(cfw_dispatch_response_head_format(
                            NULL, &res, buf, sizeof(buf), &written),
                        CFW_ERROR_INVALID_ARGUMENT);

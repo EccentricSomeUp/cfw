@@ -551,6 +551,9 @@ static int test_http_chunked_decode(void)
         {"0\r\nX-Trailer: yes\r\n\r\n", "", 0},
         {"a;foo=bar\r\n0123456789\r\n0\r\n\r\n", "0123456789", 10},
         {"1\r\nX\r\n1\r\nY\r\n0\r\n\r\n", "XY", 2},
+        /* Extension bytes may be any printable ASCII, including the
+         * 0x20/0x7E boundaries. */
+        {"1;a b~c\r\nX\r\n0\r\n\r\n", "X", 1},
     };
     static const char *invalid[] = {
         "Z\r\n",                    /* bad hex */
@@ -559,6 +562,8 @@ static int test_http_chunked_decode(void)
         "4;\r\nWiki\r\n0\r\n\r\n",  /* empty extension */
         "0\r\nBad Trailer\r\n\r\n", /* trailer without colon */
         "0\r\nX: a\rb\r\n\r\n",     /* CTL in trailer value */
+        "1;a\x01" "b\r\nX\r\n0\r\n\r\n", /* CTL in extension */
+        "1;a\x7F" "b\r\nX\r\n0\r\n\r\n", /* DEL in extension */
     };
     size_t i;
     size_t piece;
