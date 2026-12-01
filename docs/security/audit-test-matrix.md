@@ -69,7 +69,7 @@ the same suites, **tsan** = ThreadSanitizer preset runs.
 | Coverage | Where |
 | --- | --- |
 | Slowloris, dribble, oversized input | integration `chaos_slowloris`, `chaos_dribble_*`, `chaos_oversized_head`, `chaos_chunked_flood`, `chaos_connection_ceiling` |
-| Header/body/queue caps | unit `http*` limit cases, `http_async` pending-overflow, `http2_client_async` bounds, `ratelimit` |
+| Header/body/queue caps | unit `http*` limit cases, `http1_pending_compaction`, `http_async` pending-overflow, `http2_client_async` bounds, `ratelimit` |
 | FD exhaustion | integration `chaos_fd_reclaim`, `chaos_connection_ceiling` |
 | Logging amplification | unit `log/*` rate-limit/redaction cases |
 

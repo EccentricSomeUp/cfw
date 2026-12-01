@@ -92,6 +92,7 @@
 6 test:chaos_connection_ceiling
 6 test:chaos_fd_reclaim
 6 test:http1_resource_limits
+6 test:http1_pending_compaction
 6 test:http_async_pending_overflow
 6 test:http_proxy_body_too_large
 6 test:server_max_connections

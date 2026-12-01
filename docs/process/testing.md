@@ -253,12 +253,14 @@ python3 tools/mutation/cfw_mutate.py --files src/cfw/http.c \
     --max-per-file 20 --json /tmp/mutants.json
 ```
 
-It is not a CI gate — expect ~30-60s per mutant. The mutator edits
-`src/cfw` files in place while running: do not run it concurrently
-with other builds or test runs, and never while you have uncommitted
-work you haven't reviewed (it restores each file after every
-mutant, but a killed run could leave one applied — `git diff` will
-show it). Run it before
+It is not a per-commit CI gate — expect ~30-60s per mutant. The
+nightly/manual `mutation` CI job runs a bounded sample
+(`--max-per-file 8`) across the parser/dispatch core and uploads the
+JSON report as an artifact. The mutator edits `src/cfw` files in
+place while running: do not run it concurrently with other builds or
+test runs, and never while you have uncommitted work you haven't
+reviewed (it restores each file after every mutant, but a killed run
+could leave one applied — `git diff` will show it). Run it before
 releases or after changing parser- and security-critical code, and
 investigate SURVIVED mutants: each one is either an untested path or
 a test asserting the wrong thing. TIMEOUT counts as detected (a hang

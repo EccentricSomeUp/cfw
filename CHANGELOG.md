@@ -81,6 +81,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   bodies, and connection termination against `cfw_http1_server` over
   4,000 generated adversarial streams plus fixed smuggling vectors,
   with randomized incremental feeds.
+- Nightly/manual mutation-testing CI job: runs a bounded
+  `tools/mutation/cfw_mutate.py` sample across the parser/dispatch
+  core and uploads the JSON kill-rate report. The runner now includes
+  the `http_oracle` suite for `src/cfw/http1.c` mutations.
+- `http1_pending_compaction` regression test: feeds keep-alive input
+  one byte at a time past `max_pending_size` and asserts consumed
+  bytes are compacted out of the pending buffer, covering a surviving
+  `cfw_http1_pending_reserve` mutant.
 
 ### Fixed
 

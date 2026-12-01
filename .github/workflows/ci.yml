@@ -361,6 +361,38 @@ jobs:
       - name: Run performance budget check
         run: scripts/cfw-bench-check.sh
 
+  # Mutation testing (testing roadmap): bounded nightly sample across
+  # the parser/dispatch core. The tool mutates one operator at a time,
+  # rebuilds cfw_unit_tests, and runs the mapped unit filters — a
+  # direct kill-rate signal for whether the suite exercises the
+  # mutated logic. Nightly + manual only; full runs are too slow for
+  # per-commit CI.
+  mutation:
+    name: nightly mutation sample
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure debug
+        run: cmake --preset debug
+
+      - name: Build unit tests
+        run: cmake --build --preset debug --target cfw_unit_tests
+
+      - name: Run mutation sample
+        run: >
+          python3 tools/mutation/cfw_mutate.py
+          --max-per-file 8 --timeout 120
+          --json build/mutation.json
+
+      - name: Upload mutation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report
+          path: build/mutation.json
+          if-no-files-found: warn
+
   # Soak: sanitizer-instrumented ctest once, then sustained cfw_bench
   # keep-alive traffic so LSan/ASan see allocator behavior the short
   # suites miss. Nightly + manual only — minutes of runtime, not a

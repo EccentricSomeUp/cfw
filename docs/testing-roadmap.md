@@ -98,13 +98,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
 
 ### Test-strength measurement
 
-- **Mutation testing.** *Tooling landed:* `tools/mutation/cfw_mutate.py`
-  flips comparison/logical operators in `src/cfw/*.c`, rebuilds
-  incrementally, and reports per-file kill rates against the unit
-  suite — a stdlib-only stand-in for Mull/mutagen, run manually
-  pre-release. Remaining: a scheduled/nightly CI job that tracks
-  kill-rate trends per module, and surviving-mutant triage into new
-  tests.
+- **Mutation testing.** *Tooling and scheduled sampling landed:*
+  `tools/mutation/cfw_mutate.py` flips comparison/logical operators in
+  `src/cfw/*.c`, rebuilds incrementally, and reports per-file kill rates
+  against the unit suite — a stdlib-only stand-in for Mull/mutagen.
+  The `mutation` CI job runs a bounded nightly/manual sample across the
+  parser/dispatch core and uploads `mutation.json`. Remaining:
+  surviving-mutant triage into new tests and longer trend runs.
 - **Branch coverage gates.** *Landed:* the `coverage`
   configure preset (Clang `-fprofile-instr-generate`),
   `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a

@@ -52,7 +52,7 @@ DEFAULT_FILES = [
 # file -> unit-test --filter substrings. The filter matches suite or
 # case names; several filters run the binary once each.
 FILE_FILTERS = {
-    "src/cfw/http1.c": ["http1", "server"],
+    "src/cfw/http1.c": ["http1", "server", "oracle"],
     "src/cfw/http1_conn.c": ["http1_conn", "server"],
     "src/cfw/http.c": ["http", "dispatch", "server"],
     "src/cfw/dispatch.c": ["dispatch", "server", "route"],

@@ -520,6 +520,41 @@ static int test_http1_limit_boundaries(void)
     return 0;
 }
 
+/* Pending-buffer compaction: consumed head/body bytes must be moved out
+ * of the pending buffer on the next feed. Without compaction, pending.size
+ * grows with total connection input even though pending_pos keeps the
+ * logical pending length small, so max_pending_size stops bounding the
+ * retained allocation on long-lived keep-alive connections. */
+static int test_http1_pending_compaction(void)
+{
+    cfw_http1_server_options_t options = {4096, 0, 256};
+    cfw_http1_server_t server;
+    cfw_http1_event_t events[8];
+    static const char request[] = "GET / HTTP/1.1\r\n\r\n";
+    size_t total = sizeof(request) - 1;
+    size_t fed = 0;
+    int count;
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_server_init(&server, &options), CFW_OK);
+
+    /* Feed well past max_pending_size in one-byte pieces. Each feed is
+     * followed by a full drain, so only the current byte should remain
+     * buffered; consumed bytes must be compacted away. */
+    while (fed < 4 * options.max_pending_size) {
+        cfw_span_t span;
+        cfw_span_init(&span, request + (fed % total), 1);
+        CFW_TEST_ASSERT_EQ(cfw_http1_server_feed(&server, &span), CFW_OK);
+        fed++;
+        count = cfw_test_drain(&server, events, 8);
+        CFW_TEST_ASSERT_TRUE(count >= 0);
+        CFW_TEST_ASSERT_TRUE(server.pending.size <= options.max_pending_size);
+        CFW_TEST_ASSERT_TRUE(server.pending_pos <= server.pending.size);
+    }
+
+    cfw_http1_server_free(&server);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http1_cases[] = {
     {"http1_simple_get_keepalive", test_http1_simple_get_keepalive},
     {"http1_content_length_body", test_http1_content_length_body},
@@ -531,5 +566,6 @@ const cfw_test_case cfw_test_http1_cases[] = {
     {"http1_resource_limits", test_http1_resource_limits},
     {"http1_body_too_large_chunked", test_http1_body_too_large_chunked},
     {"http1_limit_boundaries", test_http1_limit_boundaries},
+    {"http1_pending_compaction", test_http1_pending_compaction},
     {NULL, NULL},
 };
