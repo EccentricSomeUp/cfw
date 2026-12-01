@@ -90,6 +90,19 @@ static int test_metrics_counter_gauge(void)
     CFW_TEST_ASSERT_EQ(cfw_metrics_counter_add(NULL, cid, 1),
                        CFW_ERROR_INVALID_ARGUMENT);
 
+    /* Single-NULL arguments are rejected without dereferencing the
+     * valid pointer. */
+    CFW_TEST_ASSERT_EQ(cfw_metrics_register(NULL, CFW_METRIC_COUNTER,
+                                           "x", NULL, 0, &cid),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_register(m, CFW_METRIC_COUNTER,
+                                           "no_id", NULL, 0, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_visit(NULL, cfw_test_collect_fn, &c),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_metrics_visit(m, NULL, &c),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
     memset(&c, 0, sizeof(c));
     CFW_TEST_ASSERT_EQ(cfw_metrics_visit(m, cfw_test_collect_fn, &c), CFW_OK);
     CFW_TEST_ASSERT_EQ(c.n, 2);

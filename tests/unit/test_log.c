@@ -2,6 +2,7 @@
 
 #include <cfw/cfw.h>
 
+#include "private/time_hook.h"
 #include "test_harness.h"
 
 #include <stdio.h>
@@ -204,6 +205,65 @@ static int test_log_min_level_setter_and_message_throttle(void)
     return 0;
 }
 
+static int64_t cfw_test_log_now_ns = 1000000000LL;
+
+static cfw_status_t cfw_test_log_now(cfw_timepoint_t *timepoint)
+{
+    timepoint->nanoseconds = cfw_test_log_now_ns;
+    return CFW_OK;
+}
+
+static int test_log_trace_level_accepted(void)
+{
+    cfw_logger_t logger;
+    cfw_test_sink_t sink;
+    cfw_strview_t msg;
+
+    cfw_test_logger_setup(&logger, &sink);
+
+    /* TRACE is the lowest valid level: the boundary must be accepted
+     * by both the setter and the message path. */
+    cfw_logger_set_min_level(&logger, CFW_LOG_TRACE);
+    CFW_TEST_ASSERT_EQ(logger.min_level, CFW_LOG_TRACE);
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&msg, "t"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_log_message(&logger, CFW_LOG_TRACE, &msg),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_log(&logger, CFW_LOG_TRACE, "t"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(sink.count, 2);
+    return 0;
+}
+
+static int test_log_rate_limit_window_reset(void)
+{
+    cfw_logger_t logger;
+    cfw_test_sink_t sink;
+    cfw_strview_t msg;
+
+    cfw_test_log_now_ns = 1000000000LL;
+    cfw_time_set_now_hook(cfw_test_log_now);
+    cfw_test_logger_setup(&logger, &sink);
+    cfw_logger_set_rate_limit(&logger, 1);
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&msg, "m"), CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(cfw_log_message(&logger, CFW_LOG_ERROR, &msg),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_log_message(&logger, CFW_LOG_ERROR, &msg),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(sink.count, 1);
+    CFW_TEST_ASSERT_EQ(cfw_logger_dropped_count(&logger), 1);
+
+    /* Once virtual time passes the one-second window the limiter must
+     * reset and admit a fresh message. */
+    cfw_test_log_now_ns += INT64_C(1000000001);
+    CFW_TEST_ASSERT_EQ(cfw_log_message(&logger, CFW_LOG_ERROR, &msg),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(sink.count, 2);
+    CFW_TEST_ASSERT_EQ(cfw_logger_dropped_count(&logger), 1);
+
+    cfw_time_set_now_hook(NULL);
+    return 0;
+}
+
 const cfw_test_case cfw_test_log_cases[] = {
     {"log_init_defaults", test_log_init_defaults},
     {"log_level_filtering", test_log_level_filtering},
@@ -215,5 +275,7 @@ const cfw_test_case cfw_test_log_cases[] = {
      test_log_min_level_setter_and_message_throttle},
     {"log_long_message_is_bounded_and_marked",
      test_log_long_message_is_bounded_and_marked},
+    {"log_trace_level_accepted", test_log_trace_level_accepted},
+    {"log_rate_limit_window_reset", test_log_rate_limit_window_reset},
     {NULL, NULL},
 };

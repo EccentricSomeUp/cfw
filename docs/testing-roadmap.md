@@ -114,9 +114,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   whose tests live outside the unit binary (e.g. `ws_client.c` →
   `cfw_integration_tests`) to the correct oracle, and `&&`/`||`
   mutants are auto-parenthesized so `-Werror=parentheses` no longer
-  hides them as "invalid". Remaining: triage of the
-  server/net/pollset/sync/thread/span/trace/tracer tier and longer
-  trend runs.
+  hides them as "invalid". The server/net/pollset/sync/thread/span/
+  trace/tracer tier, `tls.c`/`http2_app.c`, and the utility tier
+  (config, crypto, fd, fdpass, log, metrics, platform) have also been
+  sampled and triaged; every src/cfw file now has either a sampled
+  kill-rate or a documented reason it was excluded (`version.c` has
+  no mutable operators). Remaining: longer trend runs and the small
+  set of classified hard survivors (fault-injection fixtures).
 - **Branch coverage gates.** *Landed:* the `coverage`
   configure preset (Clang `-fprofile-instr-generate`),
   `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a

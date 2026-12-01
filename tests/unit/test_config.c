@@ -245,11 +245,24 @@ static int test_config_env_get(void)
     return 0;
 }
 
+static int test_config_argv_single_dash(void)
+{
+    /* A single-dash token is positional, not an option terminator:
+     * scanning must continue past "-v" to find "--port". */
+    const char *argv[] = {"prog", "-v", "--port", "8080"};
+    const char *v = NULL;
+
+    CFW_TEST_ASSERT_EQ(cfw_config_argv_find(4, argv, "port", &v), 1);
+    CFW_TEST_ASSERT_STR_EQ(v, "8080");
+    return 0;
+}
+
 const cfw_test_case cfw_test_config_cases[] = {
     {"config_u64", test_config_u64},
     {"config_i64", test_config_i64},
     {"config_bool", test_config_bool},
     {"config_argv_find", test_config_argv_find},
+    {"config_argv_single_dash", test_config_argv_single_dash},
     {"config_env_get", test_config_env_get},
     {NULL, NULL},
 };

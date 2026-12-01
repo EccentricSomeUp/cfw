@@ -236,6 +236,35 @@ static int test_hmac_empty_key_and_data(void)
     return 0;
 }
 
+static int test_crypto_null_args(void)
+{
+    unsigned char out[CFW_HMAC_SHA256_DIGEST_SIZE];
+    unsigned char ref[CFW_HMAC_SHA256_DIGEST_SIZE];
+    cfw_sha256_ctx_t sctx;
+
+    /* Single-NULL arguments are ignored, never dereferenced. */
+    memset(out, 0xA5, sizeof(out));
+    cfw_sha256_final(NULL, out);
+    cfw_sha256_init(&sctx);
+    cfw_sha256_final(&sctx, NULL);
+    cfw_hmac_sha256("k", 1, "d", 1, NULL);
+
+    /* NULL data with size 0 is valid and must still compute. */
+    memset(out, 0, sizeof(out));
+    cfw_hmac_sha256("k", 1, NULL, 0, out);
+    cfw_hmac_sha256("k", 1, "", 0, ref);
+    CFW_TEST_ASSERT_EQ(memcmp(out, ref, sizeof(out)), 0);
+    {
+        int nonzero = 0;
+        size_t i;
+        for (i = 0; i < sizeof(out); i++) {
+            nonzero |= out[i];
+        }
+        CFW_TEST_ASSERT_TRUE(nonzero != 0);
+    }
+    return 0;
+}
+
 static int test_hmac_streaming_equivalence(void)
 {
     /* Chunked updates of odd sizes must match the one-shot HMAC, for
@@ -300,6 +329,7 @@ const cfw_test_case cfw_test_crypto_cases[] = {
     {"hmac_long_key", test_hmac_long_key},
     {"hmac_empty_key_and_data", test_hmac_empty_key_and_data},
     {"hmac_streaming_equivalence", test_hmac_streaming_equivalence},
+    {"crypto_null_args", test_crypto_null_args},
     {"secure_equal", test_secure_equal},
     {NULL, NULL},
 };

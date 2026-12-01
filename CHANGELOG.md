@@ -72,8 +72,26 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   (Windows/iouring/kqueue/poll backends), `_Static_assert` bounds,
   defensive OOM checks, OOB-read-only loop bounds, and a small set
   of hard survivors needing fault-injection fixtures (TLS
-  sendfile WOULDBLOCK direction flags, `http2_app` pipelined
-  head-buffer bytes, `server` TLS-sniff preface decision).
+  sendfile WOULDBLOCK direction flags, `server` TLS-sniff preface
+  decision). The `http2_app` pipelined head-buffer survivor was
+  subsequently killed by asserting that regular headers reach the
+  handler when `:authority` is present, and the `ws_client.c`
+  survivors were fully classified: the `max_message_size` boundary
+  mutant is killed by `ws_client_max_message_boundary`, while the
+  forbidden-header loop bound, masked-write early return, and
+  `snprintf` length check are provably equivalent (single-iteration
+  loop, redundant inner guard, and unreachable `n == 0`).
+- Mutation batch over the remaining unsampled utility tier
+  (`config.c`, `crypto.c`, `fd.c`, `fdpass.c`, `log.c`, `metrics.c`,
+  `platform.c`; 38/65 killed, 0 invalid). New kill tests cover the
+  `cfw_config_argv_find` single-dash positional case, SHA-256/HMAC
+  single-NULL argument guards, the log TRACE-level boundary, the
+  rate-limit window reset across the one-second boundary (via the
+  private virtual-clock hook), and single-NULL `metrics` register /
+  visit arguments. Survivors are classified as equivalent
+  (masked/OOB-only/constant-folded `#if` branches) or hard
+  (crafted `SCM_RIGHTS` ancillary data, OOM-injection paths,
+  `fd == 0` wrapping).
 - New `debug-clang` configure/build/test preset and a matching
   `presets` CI matrix leg, so the suite is verified under both GCC
   and Clang (compiler-matrix roadmap item).
