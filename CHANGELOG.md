@@ -30,6 +30,9 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Mutation runner supports multiple kill oracles per source file;
+  `cfw_sim_tests` now acts as a second oracle alongside the unit
+  suite for `http1.c`, `http1_conn.c`, and `http.c`.
 - `--filter TEXT` support for `cfw_security_tests` and
   `cfw_integration_tests` (substring match on case names), matching
   the unit harness. `scripts/cfw-test-map.sh` now emits filtered

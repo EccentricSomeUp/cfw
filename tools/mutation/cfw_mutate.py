@@ -134,17 +134,37 @@ FILE_FILTERS = {
     "src/cfw/tracer.c": ["tracer", "trace"],
 }
 
-# Files whose behavior is only exercised by a non-unit test binary.
-# Maps source path -> (build target, binary path relative to the
-# build dir, filter substrings or None to run the whole binary).
+# Files whose behavior is exercised by non-unit test binaries, or by
+# several binaries at once. Maps source path -> list of
+# (build target, binary path relative to the build dir, filter
+# substrings or None to run the whole binary). A mutant is killed if
+# ANY oracle fails; 'invalid' requires every oracle's build to fail.
 FILE_ORACLES = {
     # ws_client has no unit suite; its coverage lives in the
     # integration binary (ws_client suite shares the binary with
     # chaos/http_client/pipeline, which have no --filter support).
-    "src/cfw/ws_client.c": ("cfw_integration_tests",
-                            os.path.join("tests",
-                                         "cfw_integration_tests"),
-                            None),
+    "src/cfw/ws_client.c": [("cfw_integration_tests",
+                             os.path.join("tests",
+                                          "cfw_integration_tests"),
+                             None)],
+    # The sim suite (ADR 0121 Phase A) replays http1_conn over a
+    # virtual network with a seeded interleaving fuzz — a second,
+    # differently-shaped oracle for the HTTP/1.x parser core.
+    "src/cfw/http1_conn.c": [("cfw_unit_tests", UNIT_BIN,
+                              ["http1_conn", "server"]),
+                             ("cfw_sim_tests",
+                              os.path.join("tests", "cfw_sim_tests"),
+                              None)],
+    "src/cfw/http1.c": [("cfw_unit_tests", UNIT_BIN,
+                         ["http1", "server", "oracle"]),
+                        ("cfw_sim_tests",
+                         os.path.join("tests", "cfw_sim_tests"),
+                         None)],
+    "src/cfw/http.c": [("cfw_unit_tests", UNIT_BIN,
+                        ["http", "dispatch", "server", "prop_parse"]),
+                       ("cfw_sim_tests",
+                        os.path.join("tests", "cfw_sim_tests"),
+                        None)],
 }
 
 # Files that only compile into a non-default build configuration.
@@ -556,13 +576,10 @@ def main():
             continue
 
         if rel in FILE_ORACLES:
-            target, bin_rel, oracle_filters = FILE_ORACLES[rel]
-            filters = ([args.filter] if args.filter
-                       else oracle_filters)
+            oracle_specs = FILE_ORACLES[rel]
         else:
-            target, bin_rel = "cfw_unit_tests", UNIT_BIN
-            filters = ([args.filter] if args.filter
-                       else FILE_FILTERS.get(rel, [None]))
+            oracle_specs = [("cfw_unit_tests", UNIT_BIN,
+                             FILE_FILTERS.get(rel, [None]))]
         file_res = {"killed": 0, "survived": 0, "invalid": 0,
                     "timeout": 0}
         file_build_dir = FILE_BUILD_DIRS.get(rel, args.build_dir)
@@ -574,15 +591,33 @@ def main():
             label = f"{rel}:{line} {old}->{new}"
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(mutated)
+            verdicts = []
             try:
-                verdict = build_and_test(file_build_dir, filters,
-                                         args.timeout, target, bin_rel)
+                for target, bin_rel, oracle_filters in oracle_specs:
+                    filters = ([args.filter] if args.filter
+                               else oracle_filters)
+                    verdicts.append(build_and_test(
+                        file_build_dir, filters, args.timeout,
+                        target, bin_rel))
             finally:
                 with open(path, "w", encoding="utf-8") as fh:
                     fh.write(text)
+            # A mutant is killed if any oracle kills it; invalid only
+            # when every oracle's build fails; timeout if no kill but
+            # any oracle timed out.
+            if "killed" in verdicts:
+                verdict = "killed"
+            elif all(v == "invalid" for v in verdicts):
+                verdict = "invalid"
+            elif "timeout" in verdicts:
+                verdict = "timeout"
+            else:
+                verdict = "survived"
             file_res[verdict] += 1
             totals[verdict] += 1
-            print(f"  [{idx}/{len(sites)}] {label}: {verdict}")
+            extra = "" if len(verdicts) == 1 else \
+                f" (oracles: {','.join(verdicts)})"
+            print(f"  [{idx}/{len(sites)}] {label}: {verdict}{extra}")
         killable = file_res["killed"] + file_res["survived"] + \
             file_res["timeout"]
         rate = (100.0 * (file_res["killed"] + file_res["timeout"]) /
