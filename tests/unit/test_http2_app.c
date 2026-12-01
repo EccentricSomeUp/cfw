@@ -225,6 +225,7 @@ typedef struct {
     int use_stream;
     int stream_calls;
     int stream_end_calls;
+    int saw_accept;
 } cfw_test_h2a_handler_state;
 
 static cfw_status_t cfw_test_h2a_stream_fn(void *user, cfw_span_t *chunk,
@@ -257,6 +258,14 @@ static cfw_status_t cfw_test_h2a_handler(cfw_request_t *req,
 {
     cfw_test_h2a_handler_state *st = user;
     st->calls++;
+    {
+        cfw_strview_t hn, hv;
+        cfw_strview_from_cstr(&hn, "accept");
+        hv.data = NULL;
+        hv.size = 0;
+        st->saw_accept =
+            cfw_request_header(req, &hn, &hv) == CFW_OK && hv.size > 0;
+    }
     res->status = st->status;
     {
         cfw_strview_t hn, hv;
@@ -526,6 +535,7 @@ static int test_h2a_get_response(void)
     CFW_TEST_ASSERT_EQ(strcmp(done.last_target, "/hello"), 0);
     CFW_TEST_ASSERT_EQ(done.last_resp_bytes, 5u);
     CFW_TEST_ASSERT_EQ(done.last_req_bytes, 0u);
+    CFW_TEST_ASSERT_TRUE(handler.saw_accept);
     cfw_test_h2a_teardown(&fx);
     cfw_test_h2a_dispatch_free(&d);
     return 0;
