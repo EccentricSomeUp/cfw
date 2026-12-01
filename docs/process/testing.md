@@ -80,13 +80,14 @@ Requirements:
 
 ## Current harness
 
-The harness lives in `tests/unit/test_harness.h` and is shared by three
+The harness lives in `tests/unit/test_harness.h` and is shared by four
 test binaries: `cfw_unit_tests` (unit suites, registered in
 `tests/unit/test_main.c`), `cfw_integration_tests` (end-to-end pipeline
-over real loopback TCP), and `cfw_security_tests` (request-smuggling and
-framing-abuse regressions). A fourth binary, `cfw_cpp_consumer`, is a
-standalone C++ header/link smoke test built when a C++ compiler is
-available.
+over real loopback TCP), `cfw_security_tests` (request-smuggling and
+framing-abuse regressions), and `cfw_sim_tests` (deterministic
+virtual-network scenarios under `tests/sim/`, ADR 0121 Phase A). A
+fifth binary, `cfw_cpp_consumer`, is a standalone C++ header/link
+smoke test built when a C++ compiler is available.
 
 Useful commands:
 
@@ -136,6 +137,7 @@ so a single token usually selects a whole suite:
 ./build/debug/tests/cfw_unit_tests --filter http_proxy   # one suite
 ./build/debug/tests/cfw_security_tests --filter smuggling
 ./build/debug/tests/cfw_integration_tests --filter chaos  # case-name substring
+./build/debug/tests/cfw_sim_tests --filter sim_conn       # virtual-network scenarios
 ```
 
 Use the change→test map below for quick local iteration; the full
@@ -146,7 +148,8 @@ with the suite prefix shown in `--list` output.
 paths (or the working-tree diff with no args) it prints the narrowest
 suggested commands — unit filters, `cfw_security_tests`, filtered
 `cfw_integration_tests` legs (`chaos_*`, `client_*`, `integration_*`,
-`ws_client_*` case-name prefixes), fuzz corpus replay targets, and the
+`ws_client_*` case-name prefixes), `cfw_sim_tests` for HTTP/1.x
+connection-layer changes, fuzz corpus replay targets, and the
 differential oracle for HTTP/1.x parser changes. Build files and public
 headers (`CMakeLists.txt`, `include/cfw/cfw.h`, presets) escalate to
 the full suite automatically.

@@ -15,6 +15,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 - ADR 0121 (proposed): deterministic simulation harness — a
   test-only virtual clock, virtual network, and seeded scheduler
   under `tests/sim/`, phased from `cfw_http1_conn` to `cfw_server_t`.
+- Phase A of the simulation harness landed: `cfw_sim_tests`
+  (`tests/sim/`, suite `sim_conn`) drives `cfw_http1_conn` over
+  in-memory virtual-network channels — byte fragmentation,
+  backpressure, EOF/RST injection, pipelining, and a seeded
+  interleaving fuzz — with no kernel sockets or sleeps.
 
 ### Fixed
 

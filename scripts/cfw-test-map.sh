@@ -30,6 +30,7 @@ unit_filters=""
 security=0
 integration=0
 integration_filters=""
+sim=0
 fuzz_replay=""
 diff_oracle=0
 full=0
@@ -65,6 +66,7 @@ for f in "$@"; do
             diff_oracle=1
             add_ifilter chaos
             add_ifilter integration_
+            sim=1
             ;;
         src/cfw/http1_conn.c|include/cfw/http1_conn.h|tests/unit/test_http1_conn.c)
             add_filter http1_conn
@@ -74,6 +76,7 @@ for f in "$@"; do
             diff_oracle=1
             add_ifilter chaos
             add_ifilter integration_
+            sim=1
             ;;
         src/cfw/http2_app.c|src/cfw/http2_conn.c|src/cfw/http2_frame.c|src/cfw/hpack.c|include/cfw/http2_app.h|include/cfw/http2_conn.h|include/cfw/http2_frame.h|include/cfw/hpack.h|tests/unit/test_http2_app.c|tests/unit/test_http2_conn.c|tests/unit/test_http2_frame.c|tests/unit/test_hpack.c)
             add_filter http2
@@ -180,6 +183,9 @@ for f in "$@"; do
         CMakeLists.txt|CMakePresets.json|tests/CMakeLists.txt|cmake/*|include/cfw/cfw.h|include/cfw/export.h|include/cfw/config.h)
             full=1
             ;;
+        tests/sim/*)
+            sim=1
+            ;;
         tests/*)
             # Test-only changes: run the touched suite's neighbors is
             # overkill; the file itself tells us little, so suggest the
@@ -236,6 +242,11 @@ elif [ -n "$integration_filters" ]; then
     echo
 fi
 
+if [ "$sim" -eq 1 ]; then
+    echo "./build/debug/tests/cfw_sim_tests"
+    echo
+fi
+
 if [ -n "$fuzz_replay" ]; then
     echo "# corpus replay (build fuzz preset first: cmake --preset fuzz && cmake --build --preset fuzz)"
     for t in $fuzz_replay; do
@@ -251,7 +262,7 @@ fi
 
 if [ -z "$unit_filters" ] && [ "$security" -eq 0 ] && \
    [ "$integration" -eq 0 ] && [ -z "$integration_filters" ] && \
-   [ -z "$fuzz_replay" ] && [ "$diff_oracle" -eq 0 ]; then
+   [ "$sim" -eq 0 ] && [ -z "$fuzz_replay" ] && [ "$diff_oracle" -eq 0 ]; then
     echo "# no targeted mapping; run the debug suite"
     echo "ctest --preset debug --output-on-failure"
 fi

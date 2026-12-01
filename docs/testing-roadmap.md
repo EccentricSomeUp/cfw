@@ -216,9 +216,16 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   symbol-hidden `cfw_time_set_now_hook` seam and
   `tests/unit/test_vclock.c` exercises request-timeout,
   keep-alive-timeout, and repeated deadline advancement
-  deterministically over real loopback sockets. The virtual *network*
-  scheduler and interleaving fuzzing remain open pending ADR 0121
-  acceptance.
+  deterministically over real loopback sockets. *Phase A landed:*
+  `tests/sim/` (`cfw_sim_tests`, suite `sim_conn`) drives
+  `cfw_http1_conn` over in-memory VirtualNet channels — byte
+  fragmentation, bounded-channel backpressure, EOF/RST injection,
+  pipelining, protocol errors, and a 96-seed × 64-step interleaving
+  fuzz asserting protocol invariants — with no kernel sockets and no
+  scheduler (single-connection scenarios are deterministic by
+  construction). VirtualClock lands with Phase B (`cfw_server_t`
+  timeouts); the virtual pollset and multi-endpoint scheduler remain
+  open pending ADR 0121 acceptance.
 - This is how graceful-shutdown, fd-leak, and cancellation logic gets real
   confidence without flaky timing tests.
 

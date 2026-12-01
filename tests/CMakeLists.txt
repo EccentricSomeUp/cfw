@@ -211,6 +211,26 @@ cfw_apply_sanitizer_flags(cfw_security_tests)
 
 add_test(NAME cfw_security COMMAND cfw_security_tests)
 
+# Deterministic simulation suite (ADR 0121, Phase A): drives
+# cfw_http1_conn_t over an in-memory virtual link — no kernel sockets
+# carry test traffic, so runs are fully deterministic and replayable.
+add_executable(cfw_sim_tests
+    sim/main.c
+    sim/test_sim_conn.c
+)
+
+target_include_directories(cfw_sim_tests PRIVATE
+    unit
+    ${CMAKE_SOURCE_DIR}/src/cfw
+)
+target_link_libraries(cfw_sim_tests PRIVATE cfw)
+
+cfw_apply_strict_flags(cfw_sim_tests)
+cfw_apply_hardening_flags(cfw_sim_tests)
+cfw_apply_sanitizer_flags(cfw_sim_tests)
+
+add_test(NAME cfw_sim COMMAND cfw_sim_tests)
+
 # Poll-backend variant: compiles the pollset suite against the poll()
 # fallback (CFW_POLLF_BACKEND=poll) so the non-epoll/kqueue path is
 # verified on every POSIX CI host.

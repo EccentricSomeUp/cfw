@@ -2,8 +2,15 @@
 
 # ADR 0121: Deterministic simulation harness — proposed
 
-- Status: proposed
+- Status: proposed — Phase A partially landed
 - Date: 2026-12-01
+- Update: 2026-12-01 — VirtualNet channels and the seeded interleaving
+  fuzz landed as `tests/sim/` (`cfw_sim_tests`, suite `sim_conn`)
+  without kernel sockets carrying test traffic. VirtualClock was
+  deferred: `cfw_http1_conn` never consults the clock, so Phase A is
+  deterministic by construction; the clock seam becomes relevant in
+  Phase B (`cfw_server_t` timeouts). The scheduler remains a Phase B
+  concern — single-connection scenarios need none.
 
 ## Context
 
