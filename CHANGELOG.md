@@ -10,6 +10,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-01
+
 ### Added
 
 - Property-based codec tests (`tests/unit/test_prop_codec.c`): a

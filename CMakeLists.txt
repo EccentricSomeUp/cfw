@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(cfw
-    VERSION 1.6.1
+    VERSION 1.6.2
     DESCRIPTION "A security-focused, dependency-free C web framework"
     LANGUAGES C
 )
