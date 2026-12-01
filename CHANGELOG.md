@@ -12,6 +12,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- Property-based codec tests (`tests/unit/test_prop_codec.c`): a
+  seeded splitmix64 generator drives randomized inputs through
+  `cfw_hex`/`cfw_base64`/`cfw_base64url` encode→decode round-trips
+  (8 seeds × 256 cases each) plus an odd-length hex rejection
+  property. Deterministic seeds print seed/iteration on mismatch for
+  reproduction — the first step of the generative-testing roadmap
+  item.
 - `fuzz_static` input grammar upgrade: inputs are now
   `"[METHOD ]path\nName: value\n..."` — the first line carries an
   optional method token (GET/HEAD honored, anything else maps to POST)
@@ -98,6 +105,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Fixed
 
+- Test leak: `test_ratelimit_arguments` overwrote the live
+  `cfw_ratelimit_t *` when asserting the exact `CFW_RL_MAX_RATE`
+  boundary, leaking the earlier instance (caught by LSan in the
+  sanitizers preset during the v1.6.2 release run).
 - Surviving-mutant regressions: WS message of exactly
   `max_message_size` (single-frame and fragmented) is now asserted
   accepted (`ws_message_at_max_size`); `cfw_ws_send` NULL-data
