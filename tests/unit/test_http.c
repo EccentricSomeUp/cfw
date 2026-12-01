@@ -871,6 +871,13 @@ static int test_http_date_format(void)
                        CFW_OK);
     CFW_TEST_ASSERT_STR_EQ(out, "Tue, 29 Feb 2000 12:34:56 GMT");
 
+    /* Upper boundary: 9999-12-31 23:59:59 UTC is the last formattable
+     * instant; one second later is rejected below. */
+    CFW_TEST_ASSERT_EQ(cfw_http_date_format(253402300799LL, out,
+                                            sizeof(out)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_STR_EQ(out, "Fri, 31 Dec 9999 23:59:59 GMT");
+
     CFW_TEST_ASSERT_EQ(cfw_http_date_format(-1, out, sizeof(out)),
                        CFW_ERROR_INVALID_ARGUMENT);
     CFW_TEST_ASSERT_EQ(cfw_http_date_format(253402300800LL, out,
@@ -916,6 +923,14 @@ static int test_http_date_parse(void)
     CFW_TEST_ASSERT_EQ(cfw_http_date_parse_at(&view, 946684800, &out),
                        CFW_OK);
     CFW_TEST_ASSERT_EQ(out, 26729377);
+
+    /* RFC 850 boundary: a two-digit year exactly 50 years after `now`
+     * is not "more than 50 years in the future", so it stays in the
+     * current century even when the month/day/time is not later. */
+    view = cfw_test_view("Saturday, 01-Jan-50 00:00:00 GMT");
+    CFW_TEST_ASSERT_EQ(cfw_http_date_parse_at(&view, 946684800, &out),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(out, 2524608000);
 
     /* The wall-clock wrapper accepts absolute formats without needing
      * the RFC 850 reference time. */

@@ -89,6 +89,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   one byte at a time past `max_pending_size` and asserts consumed
   bytes are compacted out of the pending buffer, covering a surviving
   `cfw_http1_pending_reserve` mutant.
+- `http_date_format`/`http_date_parse` boundary regressions: cover the
+  maximum formattable HTTP-date instant and the RFC 850 two-digit-year
+  pivot exactly 50 years after the reference time, killing two
+  surviving `src/cfw/http.c` mutants.
 
 ### Fixed
 
