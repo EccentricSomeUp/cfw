@@ -10,6 +10,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-01
+
 ### Added
 
 - Deep-core mutation triage round 2: chunked-extension printable-ASCII boundary cases (space/`~` accepted; CTL/DEL rejected), request-ID `~` (0x7E) adoption boundary, and fully-valid argument fixtures so missed argument checks reach the buffer write.
