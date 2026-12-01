@@ -93,6 +93,9 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   maximum formattable HTTP-date instant and the RFC 850 two-digit-year
   pivot exactly 50 years after the reference time, killing two
   surviving `src/cfw/http.c` mutants.
+- `dispatch_request_id_echo_with_other_header` regression test: proves
+  request-ID echo is appended when the handler already emitted an
+  unrelated response header, killing a surviving `cfw_dispatch` mutant.
 
 ### Fixed
 

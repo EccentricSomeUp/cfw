@@ -776,6 +776,21 @@ static cfw_status_t cfw_test_id_pin_handler(cfw_request_t *req,
     return CFW_OK;
 }
 
+/* Handler that emits an unrelated response header: the request-ID echo
+ * must still be appended after it. */
+static cfw_status_t cfw_test_id_other_header_handler(cfw_request_t *req,
+                                                     cfw_response_t *res,
+                                                     void *user)
+{
+    cfw_strview_t name = cfw_test_sv("X-Other");
+    cfw_strview_t value = cfw_test_sv("yes");
+    (void)req;
+    (void)user;
+    res->status = CFW_HTTP_STATUS_OK;
+    (void)cfw_response_header_add(res, &name, &value);
+    return CFW_OK;
+}
+
 static int cfw_test_response_header_value(const cfw_response_t *res,
                                           const char *name,
                                           cfw_strview_t *value)
@@ -1021,6 +1036,52 @@ static int test_dispatch_request_id_disabled_and_dedup(void)
     CFW_TEST_ASSERT_EQ(cfw_test_response_header_value(
                            &res, "X-Request-Id", NULL),
                        1);
+
+    cfw_arena_destroy(arena);
+    return 0;
+}
+
+static int test_dispatch_request_id_echo_with_other_header(void)
+{
+    cfw_arena_t *arena = cfw_arena_create(8192);
+    cfw_router_t router;
+    cfw_dispatch_t dispatch;
+    cfw_dispatch_options_t options;
+    cfw_http_header_t res_headers[8];
+    cfw_route_param_t params[8];
+    cfw_response_t res;
+    cfw_strview_t echoed = {NULL, 0};
+    static const char head[] =
+        "GET /x HTTP/1.1\r\n"
+        "X-Request-Id: corr-42\r\n"
+        "\r\n";
+
+    CFW_TEST_ASSERT_TRUE(arena != NULL);
+    CFW_TEST_ASSERT_EQ(cfw_router_init(&router, arena), CFW_OK);
+    CFW_TEST_ASSERT_EQ(
+        cfw_test_router_add(&router, CFW_HTTP_METHOD_GET, "/x", NULL), 0);
+
+    memset(&options, 0, sizeof(options));
+    options.router = &router;
+    options.handler = cfw_test_id_other_header_handler;
+    options.max_middleware = 4;
+    options.request_id_adopt = 1;
+    options.request_id_echo = 1;
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_init(&dispatch, arena, &options),
+                       CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(cfw_test_dispatch_run_ex(
+                           &dispatch, head, res_headers, 8, params, 8,
+                           &res, NULL),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_response_header_value(
+                           &res, "X-Other", NULL),
+                       1);
+    CFW_TEST_ASSERT_EQ(cfw_test_response_header_value(
+                           &res, "X-Request-Id", &echoed),
+                       1);
+    CFW_TEST_ASSERT_EQ(echoed.size, 7);
+    CFW_TEST_ASSERT_TRUE(memcmp(echoed.data, "corr-42", 7) == 0);
 
     cfw_arena_destroy(arena);
     return 0;
@@ -1381,6 +1442,8 @@ const cfw_test_case cfw_test_dispatch_cases[] = {
     {"dispatch_request_id_adopt", test_dispatch_request_id_adopt},
     {"dispatch_request_id_disabled_and_dedup",
      test_dispatch_request_id_disabled_and_dedup},
+    {"dispatch_request_id_echo_with_other_header",
+     test_dispatch_request_id_echo_with_other_header},
     {"dispatch_request_id_custom_and_init",
      test_dispatch_request_id_custom_and_init},
     {"dispatch_request_id_copy_out_truncation",
