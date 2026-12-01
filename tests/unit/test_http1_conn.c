@@ -563,6 +563,126 @@ static int test_http1_conn_flush_wouldblock_raw(void)
     return 0;
 }
 
+/* An invalid fd with no failure flag must surface WOULDBLOCK, not fall
+ * through to a transport read that fails with IO. A `||` -> `&&`
+ * mutation on the fd/failed guard lets the read path run on a dead
+ * descriptor. */
+static int test_http1_conn_invalid_fd_wouldblock(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    cfw_http1_event_t event;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+
+    /* Invalidate the conn-owned descriptor without tripping `failed`. */
+    cfw_fd_close(&conn.fd);
+    cfw_fd_init(&conn.fd);
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_next_event(&conn, &event),
+                       CFW_ERROR_WOULDBLOCK);
+
+    cfw_http1_conn_free(&conn);
+    cfw_fd_close(&client_fd);
+    return 0;
+}
+
+/* Raw-socket EOF (no custom transport): an orderly peer close must mark
+ * input_closed and keep reporting WOULDBLOCK. A `got == 0` -> `got != 0`
+ * mutation on the raw recv branch leaves all flags clear, dropping into
+ * the fatal "unreachable" IO path. */
+static int test_http1_conn_raw_eof_wouldblock(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    cfw_http1_event_t event;
+    static const char response[] =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    char buffer[256];
+    intptr_t n;
+    int i;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(cfw_test_client_send(&client_fd,
+                                            "GET / HTTP/1.1\r\n\r\n"), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_conn_next_event(&conn, &event), CFW_OK);
+    CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_HEAD);
+    CFW_TEST_ASSERT_EQ(cfw_test_conn_next_event(&conn, &event), CFW_OK);
+    CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_MESSAGE_DONE);
+
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, response,
+                                             sizeof(response) - 1),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_flush(&conn), CFW_OK);
+
+    /* Drain the response before closing so the FIN is not lost to RST. */
+    n = cfw_test_client_recv(&client_fd, buffer, sizeof(buffer));
+    CFW_TEST_ASSERT_TRUE(n > 0);
+
+    cfw_fd_close(&client_fd);
+    for (i = 0; i < 200; i++) {
+        CFW_TEST_ASSERT_EQ(cfw_http1_conn_next_event(&conn, &event),
+                           CFW_ERROR_WOULDBLOCK);
+        cfw_test_sleep_us(1000);
+    }
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_pending_out(&conn), 0);
+
+    cfw_http1_conn_free(&conn);
+    return 0;
+}
+
+/* close_after_write must be armed only at MESSAGE_DONE for a
+ * non-keep-alive connection. Arming it at the HEAD event closes the
+ * socket when the peer half-closes mid-body, before the error response
+ * can be written. A `==` -> `!=` mutation on the event-kind check sets
+ * the flag on every non-DONE event. */
+static int test_http1_conn_eof_mid_body_stays_open(void)
+{
+    cfw_fd_t server_fd;
+    cfw_fd_t client_fd;
+    cfw_http1_conn_t conn;
+    cfw_http1_conn_options_t options = cfw_test_conn_options();
+    cfw_http1_event_t event;
+    static const char partial[] =
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n"
+        "Connection: close\r\n\r\n12345";
+    int i;
+
+    CFW_TEST_ASSERT_EQ(cfw_test_tcp_pair(&server_fd, &client_fd), 0);
+    CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
+                       CFW_OK);
+
+    CFW_TEST_ASSERT_EQ(cfw_test_client_send(&client_fd, partial), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_conn_next_event(&conn, &event), CFW_OK);
+    CFW_TEST_ASSERT_EQ(event.kind, CFW_HTTP1_EV_HEAD);
+
+    /* Peer half-closes with the body incomplete. The conn must mark the
+     * input closed but stay open so an error response can still be
+     * queued and flushed. */
+    cfw_fd_close(&client_fd);
+    for (i = 0; i < 200; i++) {
+        cfw_status_t st = cfw_http1_conn_next_event(&conn, &event);
+        CFW_TEST_ASSERT_TRUE(st == CFW_OK || st == CFW_ERROR_WOULDBLOCK);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            break;
+        }
+        cfw_test_sleep_us(1000);
+    }
+    CFW_TEST_ASSERT_FALSE(cfw_http1_conn_is_closed(&conn));
+
+    cfw_http1_conn_free(&conn);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http1_conn_cases[] = {
     {"http1_conn_request_response", test_http1_conn_request_response},
     {"http1_conn_close_after_response", test_http1_conn_close_after_response},
@@ -576,5 +696,10 @@ const cfw_test_case cfw_test_http1_conn_cases[] = {
     {"http1_conn_transport_eof", test_http1_conn_transport_eof},
     {"http1_conn_flush_wouldblock_raw",
      test_http1_conn_flush_wouldblock_raw},
+    {"http1_conn_invalid_fd_wouldblock",
+     test_http1_conn_invalid_fd_wouldblock},
+    {"http1_conn_raw_eof_wouldblock", test_http1_conn_raw_eof_wouldblock},
+    {"http1_conn_eof_mid_body_stays_open",
+     test_http1_conn_eof_mid_body_stays_open},
     {NULL, NULL},
 };

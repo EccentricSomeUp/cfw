@@ -604,6 +604,32 @@ static int test_http_chunked_decode(void)
                            CFW_ERROR_INVALID_ARGUMENT);
     }
 
+    /* A size line missing its CR must also fail when the LF arrives as
+     * the first byte of a later input span: the decoder then checks the
+     * last buffered byte (nl == 0 path). Without the check, stripping
+     * that byte would turn "4x" / "4 " into a valid size line. */
+    {
+        static const char *split_invalid[] = {
+            "4x\nWiki\r\n0\r\n\r\n",
+            "4 \nWiki\r\n0\r\n\r\n",
+            "4\t\nWiki\r\n0\r\n\r\n",
+        };
+        for (i = 0; i < sizeof(split_invalid) / sizeof(split_invalid[0]);
+             i++) {
+            char collected[64];
+            size_t collected_len;
+            int finished;
+            for (piece = 1; piece <= 3; piece++) {
+                CFW_TEST_ASSERT_EQ(
+                    cfw_test_chunked_feed(split_invalid[i],
+                                          strlen(split_invalid[i]), piece,
+                                          collected, &collected_len,
+                                          &finished),
+                    CFW_ERROR_INVALID_ARGUMENT);
+            }
+        }
+    }
+
     /* Pipelined bytes after the terminal chunk are left unconsumed. */
     {
         static const char pipelined[] =

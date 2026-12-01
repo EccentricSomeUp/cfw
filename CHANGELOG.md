@@ -10,6 +10,21 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Fixed
+
+- `cfw_http_version_parse` no longer reads past the token when the
+  version digits run to the end of the span without a `.` separator
+  (dead `digits_major == 0` clause removed; the bound is now checked
+  before `token->data[i]`).
+
+### Added
+
+- Mutation-survivor regression tests: chunked size lines missing CR
+  are now rejected when the LF arrives as the first byte of a later
+  input span; `cfw_http1_conn_next_event` covers invalid-fd
+  WOULDBLOCK, raw-socket EOF, and EOF mid-body on a non-keep-alive
+  connection (close-after-write must arm only at MESSAGE_DONE).
+
 ## [1.6.3] - 2026-12-01
 
 ### Added

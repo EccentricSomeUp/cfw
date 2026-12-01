@@ -135,8 +135,11 @@ cfw_status_t cfw_http_version_parse(const cfw_strview_t *token,
             digits_major++;
             i++;
         }
-        if ((digits_major == 0 && i >= token->size) ||
-            token->data[i] != '.' ||
+        /* digits_major is always >= 1 here: the prefix check requires
+         * token->data[5] to be a digit. Check the bound before reading
+         * token->data[i] — i may equal token->size when the token is
+         * all digits with no dot. */
+        if (i >= token->size || token->data[i] != '.' ||
             (digits_major > 1 && token->data[major_start] == '0')) {
             return CFW_ERROR_INVALID_ARGUMENT;
         }
