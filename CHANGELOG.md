@@ -16,7 +16,8 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   (`tests/unit/test_prop_hpack.c`, `tests/unit/test_prop_parse.c`):
   the seeded generator now covers HPACK integer prefix round-trips
   (edge-weighted values through every continuation tier), Huffman
-  string round-trips, URI percent-expansion, escape-free decode
+  string round-trips, random header-block sequences through the
+  HPACK dynamic table, URI percent-expansion, escape-free decode
   identity, query pair splitting, and Cookie-header pair parsing
   (including DQUOTE-wrapped values), and `prop_chunked_roundtrip`
   feeding randomly-chunked bodies through `cfw_http_chunked_decode`

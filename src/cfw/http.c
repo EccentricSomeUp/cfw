@@ -135,7 +135,7 @@ cfw_status_t cfw_http_version_parse(const cfw_strview_t *token,
             digits_major++;
             i++;
         }
-        if (digits_major == 0 || i >= token->size ||
+        if ((digits_major == 0 && i >= token->size) ||
             token->data[i] != '.' ||
             (digits_major > 1 && token->data[major_start] == '0')) {
             return CFW_ERROR_INVALID_ARGUMENT;

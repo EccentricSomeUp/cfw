@@ -138,9 +138,119 @@ static int test_prop_hpack_huffman_roundtrip(void)
     return failures;
 }
 
+static int test_prop_hpack_headers(void)
+{
+    /* Random header sequences encoded then decoded must round-trip
+     * field-for-field through the dynamic table. */
+    char names[8][24];
+    char values[8][40];
+    size_t nn[8], vn[8];
+    cfw_hpack_encoder_t *enc = NULL;
+    cfw_hpack_decoder_t *dec = NULL;
+    cfw_hpack_encoder_options_t eopts;
+    cfw_hpack_decoder_options_t dopts;
+    unsigned char block[8192];
+    cfw_hpack_header_t headers[16];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS / 2 && failures == 0;
+         seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0xEA1E55) + seed_i * UINT64_C(0x9E3779B1);
+        for (iter = 0; iter < CFW_PROP_ITERS / 4; iter++) {
+            unsigned nh = 1 + (unsigned)cfw_test_prng_below(&rng, 8);
+            unsigned char *pos;
+            size_t count = 0, hi;
+            int bad = 0;
+            unsigned h;
+
+            memset(&eopts, 0, sizeof(eopts));
+            memset(&dopts, 0, sizeof(dopts));
+            CFW_TEST_ASSERT_EQ(cfw_hpack_encoder_create(&enc, &eopts),
+                               CFW_OK);
+            CFW_TEST_ASSERT_EQ(cfw_hpack_decoder_create(&dec, &dopts),
+                               CFW_OK);
+
+            for (h = 0; h < nh; h++) {
+                /* Name: 1..16 lowercase token chars (HTTP/2 field
+                 * names must be lowercase). */
+                static const char nc[] =
+                    "abcdefghijklmnopqrstuvwxyz0123456789-";
+                nn[h] = 1 + cfw_test_prng_below(&rng, 16);
+                for (hi = 0; hi < nn[h]; hi++) {
+                    names[h][hi] = nc[cfw_test_prng_below(
+                        &rng, sizeof(nc) - 1)];
+                }
+                names[h][nn[h]] = '\0';
+                /* Value: 0..32 printable chars, no NUL. */
+                vn[h] = cfw_test_prng_below(&rng, 33);
+                for (hi = 0; hi < vn[h]; hi++) {
+                    unsigned char c;
+                    do {
+                        c = (unsigned char)cfw_test_prng_next(&rng);
+                    } while (c < 0x20 || c > 0x7E);
+                    values[h][hi] = (char)c;
+                }
+                values[h][vn[h]] = '\0';
+            }
+
+            pos = block;
+            for (h = 0; h < nh; h++) {
+                cfw_strview_t n, v;
+                size_t written = 0;
+                n.data = names[h];
+                n.size = nn[h];
+                v.data = values[h];
+                v.size = vn[h];
+                CFW_TEST_ASSERT_EQ(cfw_hpack_encode_header(
+                                       enc, n, v, pos,
+                                       sizeof(block) - (size_t)(pos - block),
+                                       &written),
+                                   CFW_OK);
+                pos += written;
+            }
+            CFW_TEST_ASSERT_EQ(cfw_hpack_decode(
+                                   dec, block, (size_t)(pos - block),
+                                   headers, 16, &count),
+                               CFW_OK);
+            if (count != nh) {
+                bad = 1;
+            }
+            for (hi = 0; hi < count && hi < nh && !bad; hi++) {
+                if (headers[hi].name.size != nn[hi] ||
+                    memcmp(headers[hi].name.data, names[hi], nn[hi]) ||
+                    headers[hi].value.size != vn[hi] ||
+                    memcmp(headers[hi].value.data, values[hi], vn[hi])) {
+                    bad = 1;
+                }
+            }
+            cfw_hpack_encoder_destroy(enc);
+            cfw_hpack_decoder_destroy(dec);
+            enc = NULL;
+            dec = NULL;
+            if (bad) {
+                fprintf(stderr, "prop hpack-headers mismatch seed=%zu "
+                        "iter=%zu nh=%u count=%zu\n",
+                        seed_i, iter, nh, count);
+                failures++;
+                break;
+            }
+        }
+        if (enc != NULL) {
+            cfw_hpack_encoder_destroy(enc);
+        }
+        if (dec != NULL) {
+            cfw_hpack_decoder_destroy(dec);
+        }
+    }
+    return failures;
+}
+
 const cfw_test_case cfw_test_prop_hpack_cases[] = {
     {"prop_hpack_int_roundtrip", test_prop_hpack_int_roundtrip},
     {"prop_hpack_huffman_roundtrip",
      test_prop_hpack_huffman_roundtrip},
+    {"prop_hpack_headers", test_prop_hpack_headers},
     {NULL, NULL},
 };
