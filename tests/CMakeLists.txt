@@ -217,6 +217,7 @@ add_test(NAME cfw_security COMMAND cfw_security_tests)
 add_executable(cfw_sim_tests
     sim/main.c
     sim/test_sim_conn.c
+    sim/test_sim_h2.c
 )
 
 target_include_directories(cfw_sim_tests PRIVATE

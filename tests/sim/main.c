@@ -6,6 +6,7 @@
 #include <string.h>
 
 extern const cfw_test_case cfw_test_sim_conn_cases[];
+extern const cfw_test_case cfw_test_sim_h2_cases[];
 
 typedef struct cfw_test_suite {
     const char *name;
@@ -14,6 +15,7 @@ typedef struct cfw_test_suite {
 
 static const cfw_test_suite cfw_sim_suites[] = {
     {"sim_conn", cfw_test_sim_conn_cases},
+    {"sim_h2", cfw_test_sim_h2_cases},
 };
 
 static int cfw_test_matches(const char *suite_name, const char *case_name,

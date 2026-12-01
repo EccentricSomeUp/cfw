@@ -19,7 +19,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   (`tests/sim/`, suite `sim_conn`) drives `cfw_http1_conn` over
   in-memory virtual-network channels — byte fragmentation,
   backpressure, EOF/RST injection, pipelining, and a seeded
-  interleaving fuzz — with no kernel sockets or sleeps.
+  interleaving fuzz — with no kernel sockets or sleeps. The same
+  harness now also covers `cfw_http2_conn` (suite `sim_h2`):
+  scripted client preface/SETTINGS/HEADERS frames, dribble-fed
+  delivery, EOF/RST mid-stream, bounded-channel backpressure, and
+  a seeded interleaving fuzz.
 
 ### Fixed
 

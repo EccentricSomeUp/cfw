@@ -4,6 +4,11 @@
 
 - Status: proposed — Phase A partially landed
 - Date: 2026-12-01
+- Update: 2026-12-01 — The harness now also drives
+  `cfw_http2_conn` (suite `sim_h2`): scripted client preface,
+  SETTINGS, and HPACK-encoded HEADERS frames, dribble-fed delivery,
+  EOF/RST mid-stream, bounded-channel backpressure, and a seeded
+  interleaving fuzz over two request corpora.
 - Update: 2026-12-01 — VirtualNet channels and the seeded interleaving
   fuzz landed as `tests/sim/` (`cfw_sim_tests`, suite `sim_conn`)
   without kernel sockets carrying test traffic. VirtualClock was
