@@ -25,7 +25,6 @@
 
 #include <cfw/http1.h>
 
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -86,16 +85,24 @@ static void cfw_oracle_putc(cfw_oracle_buf_t *buf, char c)
     cfw_oracle_put(buf, &c, 1);
 }
 
-static void cfw_oracle_printf(cfw_oracle_buf_t *buf, const char *fmt, ...)
+static void cfw_oracle_put_hex(cfw_oracle_buf_t *buf, size_t n, int upper)
 {
-    char tmp[128];
-    va_list ap;
-    int n;
-    va_start(ap, fmt);
-    n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n > 0) {
-        cfw_oracle_put(buf, tmp, (size_t)n < sizeof(tmp) ? (size_t)n
+    char tmp[32];
+    int w = upper ? snprintf(tmp, sizeof(tmp), "%zX", n)
+                  : snprintf(tmp, sizeof(tmp), "%zx", n);
+    if (w > 0) {
+        cfw_oracle_put(buf, tmp, (size_t)w < sizeof(tmp) ? (size_t)w
+                                                      : sizeof(tmp) - 1);
+    }
+}
+
+static void cfw_oracle_put_chunk_ext(cfw_oracle_buf_t *buf, size_t n,
+                                     int ext)
+{
+    char tmp[48];
+    int w = snprintf(tmp, sizeof(tmp), "%zx;ext=%d", n, ext);
+    if (w > 0) {
+        cfw_oracle_put(buf, tmp, (size_t)w < sizeof(tmp) ? (size_t)w
                                                       : sizeof(tmp) - 1);
     }
 }
@@ -1118,12 +1125,12 @@ static void cfw_or_emit_chunked_body(cfw_oracle_buf_t *b,
         size_t j;
         /* chunk-size line, sometimes with extension / uppercase. */
         if (cfw_oracle_below(rng, 4) == 0) {
-            cfw_oracle_printf(b, "%zx;ext=%d", n,
-                              (int)cfw_oracle_below(rng, 100));
+            cfw_oracle_put_chunk_ext(b, n,
+                                     (int)cfw_oracle_below(rng, 100));
         } else if (cfw_oracle_below(rng, 3) == 0) {
-            cfw_oracle_printf(b, "%zX", n);
+            cfw_oracle_put_hex(b, n, 1);
         } else {
-            cfw_oracle_printf(b, "%zx", n);
+            cfw_oracle_put_hex(b, n, 0);
         }
         cfw_oracle_puts(b, "\r\n");
         for (j = 0; j < n; j++) {
@@ -1180,7 +1187,12 @@ static void cfw_or_emit_request(cfw_oracle_buf_t *b, cfw_oracle_rng_t *rng,
                                                     sizeof(versions) /
                                                         sizeof(versions[0]))];
 
-    cfw_oracle_printf(b, "%s %s %s\r\n", method, target, version);
+    cfw_oracle_puts(b, method);
+    cfw_oracle_putc(b, ' ');
+    cfw_oracle_puts(b, target);
+    cfw_oracle_putc(b, ' ');
+    cfw_oracle_puts(b, version);
+    cfw_oracle_puts(b, "\r\n");
 
     /* Ordinary headers. */
     if (cfw_oracle_below(rng, 4) != 0) {
