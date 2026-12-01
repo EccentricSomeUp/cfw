@@ -9,6 +9,7 @@
 #include <cfw/cfw.h>
 
 #include "test_harness.h"
+#include "test_prop.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -16,34 +17,6 @@
 #define CFW_PROP_SEEDS 8
 #define CFW_PROP_ITERS 512
 #define CFW_PROP_MAX_LEN 256
-
-typedef struct {
-    uint64_t state;
-} cfw_test_prng_t;
-
-static uint64_t cfw_test_prng_next(cfw_test_prng_t *p)
-{
-    uint64_t z;
-    p->state += UINT64_C(0x9E3779B97F4A7C15);
-    z = p->state;
-    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-    return z ^ (z >> 31);
-}
-
-static size_t cfw_test_prng_below(cfw_test_prng_t *p, size_t bound)
-{
-    return (size_t)(cfw_test_prng_next(p) % (uint64_t)bound);
-}
-
-static void cfw_test_prng_bytes(cfw_test_prng_t *p, unsigned char *out,
-                                size_t len)
-{
-    size_t i;
-    for (i = 0; i < len; i++) {
-        out[i] = (unsigned char)cfw_test_prng_next(p);
-    }
-}
 
 static int test_prop_hpack_int_roundtrip(void)
 {
@@ -99,11 +72,31 @@ static int test_prop_hpack_int_roundtrip(void)
     return failures;
 }
 
+/* Returns nonzero when the Huffman payload does not round-trip.
+ * Used for the property check and the shrinker. */
+static int cfw_prop_huffman_pred(const unsigned char *data, size_t len,
+                                 void *ctx)
+{
+    (void)ctx;
+    unsigned char enc[CFW_PROP_MAX_LEN * 5u];
+    unsigned char dec[CFW_PROP_MAX_LEN];
+    size_t enclen = 0, declen = 0;
+
+    if (cfw_hpack_huffman_encode(data, len, enc, sizeof(enc),
+                                 &enclen) != CFW_OK) {
+        return 1;
+    }
+    memset(dec, 0xEE, sizeof(dec));
+    if (cfw_hpack_huffman_decode(enc, enclen, dec, sizeof(dec),
+                                 &declen) != CFW_OK) {
+        return 1;
+    }
+    return declen != len || memcmp(data, dec, len) != 0;
+}
+
 static int test_prop_hpack_huffman_roundtrip(void)
 {
     unsigned char in[CFW_PROP_MAX_LEN];
-    unsigned char enc[CFW_PROP_MAX_LEN * 5u];
-    unsigned char dec[CFW_PROP_MAX_LEN];
     size_t seed_i, iter;
     int failures = 0;
 
@@ -112,24 +105,16 @@ static int test_prop_hpack_huffman_roundtrip(void)
         rng.state = UINT64_C(0xBADC0DE) + seed_i * UINT64_C(0x27D4EB2F);
         for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
             size_t len = cfw_test_prng_below(&rng, CFW_PROP_MAX_LEN + 1);
-            size_t enclen = 0, declen = 0;
             cfw_test_prng_bytes(&rng, in, len);
 
             /* Huffman codes reach 30 bits, so the coded form can
              * exceed the input; 5x + padding slack is always enough. */
-            CFW_TEST_ASSERT_EQ(cfw_hpack_huffman_encode(
-                                   in, len, enc, sizeof(enc), &enclen),
-                               CFW_OK);
-            CFW_TEST_ASSERT_TRUE(enclen > 0 || len == 0);
-            memset(dec, 0xEE, sizeof(dec));
-            CFW_TEST_ASSERT_EQ(cfw_hpack_huffman_decode(
-                                   enc, enclen, dec, sizeof(dec),
-                                   &declen),
-                               CFW_OK);
-            if (declen != len || memcmp(in, dec, len) != 0) {
+            if (cfw_prop_huffman_pred(in, len, NULL)) {
                 fprintf(stderr, "prop hpack-huffman mismatch seed=%zu "
-                        "iter=%zu len=%zu declen=%zu\n",
-                        seed_i, iter, len, declen);
+                        "iter=%zu len=%zu\n", seed_i, iter, len);
+                cfw_test_prop_shrink_prefix(in, len,
+                                            "hpack-huffman",
+                                            cfw_prop_huffman_pred, NULL);
                 failures++;
                 break;
             }
