@@ -55,6 +55,13 @@ static int test_strview_span_conversion(void)
         CFW_TEST_ASSERT_EQ(cfw_strview_from_span(&bad_span, &round_trip),
                            CFW_ERROR_INVALID_ARGUMENT);
     }
+    {
+        /* An empty span is valid even with NULL data. */
+        cfw_span_t empty_span = {NULL, 0};
+        CFW_TEST_ASSERT_EQ(cfw_strview_from_span(&empty_span, &round_trip),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(round_trip.size, 0);
+    }
     return 0;
 }
 
@@ -110,6 +117,23 @@ static int test_strview_equal_nocase(void)
     CFW_TEST_ASSERT_EQ(cfw_strview_init(&b, "\xE1", 1), CFW_OK);
     CFW_TEST_ASSERT_EQ(cfw_strview_equal_nocase(&a, &b, &equal), CFW_OK);
     CFW_TEST_ASSERT_FALSE(equal);
+
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&a, "Abc"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&b, "abc"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_strview_equal_nocase(&a, &b, &equal), CFW_OK);
+    CFW_TEST_ASSERT_TRUE(equal);
+
+    /* 'A' is the lowest foldable char and must map to 'a'. */
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&a, "A"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&b, "a"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_strview_equal_nocase(&a, &b, &equal), CFW_OK);
+    CFW_TEST_ASSERT_TRUE(equal);
+
+    /* 'Z' is the highest foldable char and must map to 'z'. */
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&a, "Z"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_strview_from_cstr(&b, "z"), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_strview_equal_nocase(&a, &b, &equal), CFW_OK);
+    CFW_TEST_ASSERT_TRUE(equal);
 
     /* Two empty views are equal under case folding too. */
     CFW_TEST_ASSERT_EQ(cfw_strview_init(&a, NULL, 0), CFW_OK);

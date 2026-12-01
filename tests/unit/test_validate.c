@@ -69,6 +69,10 @@ static int test_validate_u64_i64(void)
     text = cfw_test_sv("007");
     CFW_TEST_ASSERT_EQ(cfw_validate_u64(&text, 0, 100, &u), CFW_OK);
     CFW_TEST_ASSERT_EQ(u, 7);
+    text = cfw_test_sv("0");
+    CFW_TEST_ASSERT_EQ(cfw_validate_u64(&text, 0, UINT64_MAX, &u),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(u, 0);
     CFW_TEST_ASSERT_EQ(cfw_validate_u64(NULL, 0, 1, &u),
                        CFW_ERROR_INVALID_ARGUMENT);
     CFW_TEST_ASSERT_EQ(cfw_validate_u64(&text, 5, 1, &u),
@@ -184,6 +188,9 @@ static int test_validate_request_rules(void)
     rules[i].name = cfw_test_sv("id");
     rules[i].number = 1;
     rules[i].number2 = 100;
+    i++;
+    rules[i].kind = CFW_VALIDATE_ROUTE_PARAM;
+    rules[i].name = cfw_test_sv("id");
     i++;
 
     failed = SIZE_MAX;
@@ -364,6 +371,12 @@ static int test_validate_get_helpers(void)
     CFW_TEST_ASSERT_EQ(cfw_test_body_field_get(&v.req, "page", &scratch,
                            &found),
                        CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Scratch sized to exactly encoded->size + 1 still suffices. */
+    scratch.size = 22; /* strlen("name=alice&role=admin") + 1 */
+    CFW_TEST_ASSERT_EQ(cfw_test_body_field_get(&v.req, "role", &scratch,
+                           &found),
+                       CFW_OK);
 
     /* Argument validation. */
     CFW_TEST_ASSERT_EQ(cfw_test_query_get(NULL, "a", &scratch, &found),

@@ -47,6 +47,17 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   eviction covered. Four sampled mutants were proven equivalent
   (redundant/unreachable guards) and two are result-equivalent
   one-byte over-reads visible only to sanitizers.
+- Second surviving-mutant batch (`query.c`, `codec.c`, `strview.c`,
+  `signed.c`, `validate.c`, `csrf.c`, `session.c`,
+  `security_headers.c`): base64/base64url alphabet boundary sextets
+  (`'A'`/`'a'`), `cfw_strview_from_span` bad-span rejection, ASCII
+  fold `'Z'`→`'z'` boundary, `cfw_signed_encode` NULL-empty-payload
+  validity and sub-overhead capacity rejection, `cfw_validate_u64`
+  `"0"` acceptance, exact-fit validate scratch sizing, and
+  `CFW_VALIDATE_ROUTE_PARAM` rule matching are now pinned; session
+  cookie set/clear `written` out-params asserted nonzero. Three
+  sampled mutants proved result-equivalent (masked `put_u64` loop
+  bound, one-byte OOB read in the Content-Type essence scan).
 
 ## [1.6.1] - 2026-12-01
 

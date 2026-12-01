@@ -136,6 +136,18 @@ static int test_base64_decode_capacity(void)
     CFW_TEST_ASSERT_EQ(written, 6u);
     CFW_TEST_ASSERT_TRUE(memcmp(out, "foobar", 6) == 0);
 
+    /* Every alphabet boundary char must decode: 'A' and 'a' are the
+     * lowest sextets of their ranges. */
+    {
+        static const unsigned char zeros[3] = {0, 0, 0};
+        in = cfw_test_view("AAAA");
+        CFW_TEST_ASSERT_EQ(cfw_base64_decode(&in, out, sizeof(out),
+                                             &written),
+                           CFW_OK);
+        CFW_TEST_ASSERT_EQ(written, 3u);
+        CFW_TEST_ASSERT_TRUE(memcmp(out, zeros, 3) == 0);
+    }
+
     /* Empty input decodes to zero bytes; NULL out is allowed. */
     in = cfw_test_view("");
     CFW_TEST_ASSERT_EQ(cfw_base64_decode(&in, NULL, 0, &written),
@@ -254,6 +266,20 @@ static int test_base64url_vectors(void)
         CFW_TEST_ASSERT_TRUE(
             memcmp(dec, vectors[i].raw, vectors[i].raw_len) == 0);
     }
+    return 0;
+}
+
+/* 'a' and 'A' are the lowest sextets of their ranges in the
+ * base64url alphabet too. */
+static int test_base64url_decode_boundaries(void)
+{
+    unsigned char out[8];
+    size_t written = 0;
+    cfw_strview_t in = cfw_test_view("aaaa");
+    CFW_TEST_ASSERT_EQ(cfw_base64url_decode(&in, out, sizeof(out),
+                                            &written),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(written, 3u);
     return 0;
 }
 
@@ -386,6 +412,7 @@ const cfw_test_case cfw_test_codec_cases[] = {
     {"base64_decode_capacity", test_base64_decode_capacity},
     {"base64_decode_null_args", test_base64_decode_null_args},
     {"base64url_vectors", test_base64url_vectors},
+    {"base64url_decode_boundaries", test_base64url_decode_boundaries},
     {"base64url_decode_padded", test_base64url_decode_padded},
     {"base64url_decode_malformed", test_base64url_decode_malformed},
     {"base64url_capacity", test_base64url_capacity},

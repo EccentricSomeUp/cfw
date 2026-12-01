@@ -55,6 +55,11 @@ static int test_signed_empty_and_binary_payload(void)
     size_t dec_len = 999;
     cfw_strview_t tv;
 
+    /* Empty payload with NULL data pointer is valid. */
+    CFW_TEST_ASSERT_EQ(cfw_signed_encode(key, 1, NULL, 0, token,
+                                         sizeof(token), &written),
+                       CFW_OK);
+
     /* Empty payload. */
     CFW_TEST_ASSERT_EQ(cfw_signed_encode(key, 1, "", 0, token,
                                          sizeof(token), &written),
@@ -169,6 +174,11 @@ static int test_signed_capacity(void)
                                              bound, &written),
                            CFW_OK);
         CFW_TEST_ASSERT_EQ(written, bound - 1u);
+        /* A cap below the fixed "v1."+MAC overhead must still fail
+         * before any bytes are written. */
+        CFW_TEST_ASSERT_EQ(cfw_signed_encode(key, 1, payload, 1, token,
+                                             2u, &written),
+                           CFW_ERROR_OVERFLOW);
     }
     /* Decode-side payload capacity. */
     {

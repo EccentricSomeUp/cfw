@@ -249,6 +249,7 @@ static int test_session_cookie_set_clear(void)
     CFW_TEST_ASSERT_EQ(cfw_session_cookie_set(&attrs, &tv, cookie,
                                              sizeof(cookie), &cwritten),
                        CFW_OK);
+    CFW_TEST_ASSERT_TRUE(cwritten != 0);
     CFW_TEST_ASSERT_TRUE(strstr(cookie, "__Host-session=") == cookie);
     CFW_TEST_ASSERT_TRUE(strstr(cookie, "Secure") != NULL);
     CFW_TEST_ASSERT_TRUE(strstr(cookie, "HttpOnly") != NULL);
@@ -260,6 +261,7 @@ static int test_session_cookie_set_clear(void)
     CFW_TEST_ASSERT_EQ(cfw_session_cookie_clear(&attrs, cookie,
                                                sizeof(cookie), &cwritten),
                        CFW_OK);
+    CFW_TEST_ASSERT_TRUE(cwritten != 0);
     CFW_TEST_ASSERT_TRUE(strstr(cookie, "__Host-session=") != NULL);
     CFW_TEST_ASSERT_TRUE(strstr(cookie, "Max-Age=0") != NULL);
 
