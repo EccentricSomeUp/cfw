@@ -119,6 +119,7 @@ typedef struct cfw_test_h2cl_server {
     int saw_content_length;
     char last_path[256];
     char last_method[16];
+    char last_x_custom[64];
     cfw_test_h2cl_resp_t resps[16];
 } cfw_test_h2cl_server_t;
 
@@ -224,6 +225,12 @@ static void cfw_test_h2cl_capture_head(cfw_test_h2cl_server_t *srv,
         } else if (name.size == 14 &&
                    memcmp(name.data, "content-length", 14) == 0) {
             srv->saw_content_length = 1;
+        } else if (name.size == 15 &&
+                   memcmp(name.data, "x-custom-header", 15) == 0 &&
+                   headers[i].value.size < sizeof(srv->last_x_custom)) {
+            memcpy(srv->last_x_custom, headers[i].value.data,
+                   headers[i].value.size);
+            srv->last_x_custom[headers[i].value.size] = '\0';
         }
     }
 }
@@ -583,6 +590,61 @@ static int test_h2cl_get_roundtrip(void)
     CFW_H2CL_ASSERT_EQ(strcmp(srv.last_method, "GET"), 0);
     CFW_H2CL_ASSERT_EQ(srv.accepts, 1);
     CFW_H2CL_ASSERT_EQ(cfw_http2_client_active(client), 0);
+    rc = 0;
+
+cleanup:
+    cfw_http2_client_destroy(client);
+    cfw_test_h2cl_server_stop(&srv);
+    return rc;
+}
+
+/* Caller-supplied header names use canonical HTTP/1.x casing; the
+ * wire format requires lowercase (RFC 9113 section 8.2.1), so the
+ * client must lowercase them. The scripted server only recognizes
+ * the lowercase name — an uppercase leak would leave
+ * last_x_custom empty. */
+static int test_h2cl_header_names_lowercased(void)
+{
+    cfw_test_h2cl_server_t srv;
+    cfw_http2_client_t *client = NULL;
+    cfw_addr_t addr;
+    cfw_http2_client_request_t req;
+    cfw_test_h2cl_result_t result;
+    cfw_http2_client_options_t opts;
+    cfw_http_header_t hdrs[1];
+    cfw_strview_t hn, hv;
+    int rc = 1;
+
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_listen(&srv), 0);
+    memset(&opts, 0, sizeof(opts));
+    opts.max_connections = 4;
+    opts.max_streams_per_conn = 8;
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_client(&client, &opts), CFW_OK);
+    CFW_H2CL_ASSERT_EQ(cfw_test_h2cl_addr(srv.port, &addr), CFW_OK);
+
+    cfw_strview_from_cstr(&hn, "X-Custom-Header");
+    cfw_strview_from_cstr(&hv, "yes");
+    hdrs[0].name = hn;
+    hdrs[0].value = hv;
+
+    memset(&result, 0, sizeof(result));
+    atomic_init(&result.done, 0);
+    memset(&req, 0, sizeof(req));
+    req.remote = &addr;
+    req.host = "example.test";
+    req.method = CFW_HTTP_METHOD_GET;
+    req.target = "/";
+    req.headers = hdrs;
+    req.header_count = 1;
+    req.done = cfw_test_h2cl_done;
+    req.user = &result;
+
+    CFW_H2CL_ASSERT_EQ(cfw_http2_client_perform(client, &req), CFW_OK);
+    CFW_H2CL_ASSERT_EQ(
+        cfw_test_h2cl_drive(client, &srv, &result.done, 2000), 0);
+
+    CFW_H2CL_ASSERT_EQ(result.status, CFW_OK);
+    CFW_H2CL_ASSERT_EQ(strcmp(srv.last_x_custom, "yes"), 0);
     rc = 0;
 
 cleanup:
@@ -1272,6 +1334,8 @@ cleanup:
 const cfw_test_case cfw_test_h2_client_async_cases[] = {
     {"h2cl_perform_validation", test_h2cl_perform_validation},
     {"h2cl_get_roundtrip", test_h2cl_get_roundtrip},
+    {"h2cl_header_names_lowercased",
+     test_h2cl_header_names_lowercased},
     {"h2cl_absolute_form_target", test_h2cl_absolute_form_target},
     {"h2cl_post_buffered_body", test_h2cl_post_buffered_body},
     {"h2cl_body_source", test_h2cl_body_source},

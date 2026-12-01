@@ -42,6 +42,7 @@ typedef struct cfw_h2as_stream {
     cfw_buffer_t body_buf;  /* accumulated request body */
     cfw_buffer_t pend;      /* staged unsent response bytes */
     cfw_buffer_t comp;      /* gzip-compressed body scratch (ADR 0119) */
+    cfw_buffer_t lname;     /* lowercased response field names (RFC 9113) */
 
     cfw_http_header_t *req_scratch; /* dispatch request-header parse */
     cfw_http_header_t *res_headers; /* response header scratch */
@@ -123,6 +124,7 @@ static void cfw_h2as_stream_cleanup(cfw_h2as_stream_t *s)
     cfw_buffer_free(&s->body_buf);
     cfw_buffer_free(&s->pend);
     cfw_buffer_free(&s->comp);
+    cfw_buffer_free(&s->lname);
     free(s->req_scratch);
     free(s->res_headers);
     free(s->params);
@@ -212,6 +214,9 @@ static cfw_status_t cfw_h2as_alloc(cfw_http2_app_t *app, uint32_t stream_id,
     }
     if (st == CFW_OK) {
         st = cfw_buffer_init(&s->comp);
+    }
+    if (st == CFW_OK) {
+        st = cfw_buffer_init(&s->lname);
     }
     if (st == CFW_OK) {
         s->req_scratch = (cfw_http_header_t *)calloc(mh, sizeof(*s->req_scratch));
@@ -370,16 +375,36 @@ static cfw_status_t cfw_h2as_build_request(cfw_http2_app_t *app,
 /* --- response emission --- */
 
 /* Fills s->out_hdrs with the filtered response header list and
- * returns the count. Connection-specific fields are stripped;
- * Content-Length is re-emitted with the exact staged length when the
- * response may carry a body. A Date header is appended when absent. */
-static size_t cfw_h2as_filter_headers(cfw_h2as_stream_t *s,
-                                      int emit_cl, int cl_known,
-                                      uint64_t cl_value)
+ * returns the count via out_n. Connection-specific fields are
+ * stripped; Content-Length is re-emitted with the exact staged
+ * length when the response may carry a body. A Date header is
+ * appended when absent. Caller-supplied field names are lowercased
+ * into s->lname: HTTP/2 requires lowercase field names on the wire
+ * (RFC 9113 section 8.2.1) while dispatch handlers emit canonical
+ * HTTP/1.x casing. */
+static cfw_status_t cfw_h2as_filter_headers(cfw_h2as_stream_t *s,
+                                            int emit_cl, int cl_known,
+                                            uint64_t cl_value,
+                                            size_t *out_n)
 {
     size_t i, n = 0;
     int have_date = 0;
+    size_t lname_need = 0;
     cfw_strview_t cl_name, cl_val, date_name, date_val;
+    cfw_status_t st;
+
+    /* The sum of all candidate name sizes bounds what will actually
+     * be emitted (skipped fields only shrink it), so one reserve
+     * guarantees the direct writes below never reallocate and
+     * invalidate earlier strviews. */
+    for (i = 0; i < s->res.header_count; i++) {
+        lname_need += s->res.headers[i].name.size;
+    }
+    cfw_buffer_clear(&s->lname);
+    st = cfw_buffer_reserve(&s->lname, lname_need);
+    if (st != CFW_OK) {
+        return st;
+    }
 
     for (i = 0; i < s->res.header_count; i++) {
         cfw_strview_t name = s->res.headers[i].name;
@@ -392,7 +417,22 @@ static size_t cfw_h2as_filter_headers(cfw_h2as_stream_t *s,
         if (cfw_h2as_ieq(&name, "date")) {
             have_date = 1;
         }
-        s->out_hdrs[n].name = name;
+        if (name.size == 0) {
+            continue;
+        }
+        {
+            size_t off = s->lname.size;
+            const unsigned char *nm =
+                (const unsigned char *)name.data;
+            size_t k;
+            for (k = 0; k < name.size; k++) {
+                unsigned char c = nm[k];
+                s->lname.data[s->lname.size++] =
+                    (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            }
+            cfw_strview_init(&s->out_hdrs[n].name,
+                             s->lname.data + off, name.size);
+        }
         s->out_hdrs[n].value = s->res.headers[i].value;
         n++;
     }
@@ -422,7 +462,8 @@ static size_t cfw_h2as_filter_headers(cfw_h2as_stream_t *s,
             n++;
         }
     }
-    return n;
+    *out_n = n;
+    return CFW_OK;
 }
 
 /* Queues the response HEADERS block. Returns CFW_OK when queued (or
@@ -463,7 +504,10 @@ static cfw_status_t cfw_h2as_send_headers(cfw_http2_app_t *app,
     }
     cfw_strview_init(&status_sv, status_buf, (size_t)slen);
 
-    n = cfw_h2as_filter_headers(s, emit_cl, cl_known, cl_value);
+    st = cfw_h2as_filter_headers(s, emit_cl, cl_known, cl_value, &n);
+    if (st != CFW_OK) {
+        return st;
+    }
     st = cfw_http2_conn_send_response_headers(&app->conn, s->id, status_sv,
                                               s->out_hdrs, n,
                                               !expect_data);

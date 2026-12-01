@@ -56,6 +56,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Fixed
 
+- HTTP/2 header names are now lowercased on the wire: dispatch
+  handlers and the async client supply canonical HTTP/1.x casing
+  (e.g. `Content-Type`), which RFC 9113 §8.2.1 requires to be
+  lowercase — strict peers (nghttp2-based clients) treated such
+  responses/requests as malformed. `cfw_h2as_filter_headers` now
+  lowercases response field names into per-stream scratch, and
+  `cfw_h2cl_build_headers` lowercases client request header names
+  into the stream's header allocation.
 - `cfw_http_version_parse` no longer reads past the token when the
   version digits run to the end of the span without a `.` separator
   (dead `digits_major == 0` clause removed; the bound is now checked

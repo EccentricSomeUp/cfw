@@ -485,16 +485,21 @@ static cfw_status_t cfw_h2cl_path_for(const cfw_http2_client_request_t *req,
 /* Builds the stream's outbound header array: caller fields plus a
  * generated content-length for buffered bodies. Pseudo-headers are
  * supplied separately to send_request_headers. The content-length
- * digits live in the tail of the same allocation as req_headers so
- * the strview stays valid for the stream's lifetime. */
+ * digits and the lowercased field-name copies live in the tail of
+ * the same allocation as req_headers so the strviews stay valid for
+ * the stream's lifetime. Names are lowercased because HTTP/2
+ * requires lowercase field names on the wire (RFC 9113 section
+ * 8.2.1) while callers supply canonical HTTP/1.x casing. */
 static cfw_status_t cfw_h2cl_build_headers(cfw_h2cl_stream_t *s)
 {
     const cfw_http2_client_request_t *req = &s->req;
     size_t extra = (req->body != NULL && req->body_size != 0) ? 1 : 0;
     size_t i;
     size_t n = 0;
+    size_t lname_need = 0;
     static const char cl_name[] = "content-length";
     char *cl_digits;
+    char *lname;
     int clen;
 
     free(s->req_headers);
@@ -504,14 +509,20 @@ static cfw_status_t cfw_h2cl_build_headers(cfw_h2cl_stream_t *s)
     if (req->header_count + extra == 0) {
         return CFW_OK;
     }
-    /* 24 bytes of tail room hold the decimal content-length. */
+    for (i = 0; i < req->header_count; i++) {
+        lname_need += req->headers[i].name.size;
+    }
+    /* 24 bytes of tail room hold the decimal content-length; the
+     * remaining tail holds the lowercased name bytes. */
     s->req_headers = (cfw_hpack_header_t *)malloc(
-        (req->header_count + extra) * sizeof(*s->req_headers) + 24);
+        (req->header_count + extra) * sizeof(*s->req_headers) + 24 +
+        lname_need);
     if (s->req_headers == NULL) {
         return CFW_ERROR_NOMEM;
     }
     s->req_header_cap = req->header_count + extra;
     cl_digits = (char *)(s->req_headers + s->req_header_cap);
+    lname = cl_digits + 24;
     if (extra != 0) {
         cfw_strview_t nv;
         cfw_strview_t vv;
@@ -529,7 +540,16 @@ static cfw_status_t cfw_h2cl_build_headers(cfw_h2cl_stream_t *s)
         n++;
     }
     for (i = 0; i < req->header_count; i++) {
-        s->req_headers[n].name = req->headers[i].name;
+        cfw_strview_t name = req->headers[i].name;
+        char *name_start = lname;
+        size_t k;
+        const unsigned char *nm = (const unsigned char *)name.data;
+        for (k = 0; k < name.size; k++) {
+            unsigned char c = nm[k];
+            *lname++ = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        }
+        cfw_strview_init(&s->req_headers[n].name, name_start,
+                         name.size);
         s->req_headers[n].value = req->headers[i].value;
         n++;
     }

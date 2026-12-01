@@ -6055,11 +6055,19 @@ static void cfw_test_fill_big_body(void)
 static cfw_status_t cfw_test_big_handler(cfw_request_t *req,
                                          cfw_response_t *res, void *user)
 {
+    cfw_strview_t hn, hv;
     (void)req;
     (void)user;
     res->status = CFW_HTTP_STATUS_OK;
     res->body.data = (const uint8_t *)cfw_test_big_body;
     res->body.size = sizeof(cfw_test_big_body);
+#if CFW_HAVE_ZLIB
+    /* Capitalized on purpose: h1 must preserve it verbatim while h2
+     * must lowercase it on the wire (RFC 9113 section 8.2.1). */
+    cfw_strview_from_cstr(&hn, "X-Mixed-Case");
+    cfw_strview_from_cstr(&hv, "Yes");
+    (void)cfw_response_header_add(res, &hn, &hv);
+#endif
     return CFW_OK;
 }
 
@@ -6109,6 +6117,9 @@ static int test_server_compress_gzip(void)
                                            "content-encoding: gzip"));
     CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
                                            "vary: Accept-Encoding"));
+    /* HTTP/1.x preserves handler casing verbatim. */
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "X-Mixed-Case: Yes"));
     CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
                                            "\x1f\x8b"));
     CFW_TEST_ASSERT_TRUE(!cfw_test_contains(response, (size_t)n,
@@ -6229,6 +6240,9 @@ static int test_server_compress_h2(void)
     CFW_TEST_ASSERT_TRUE(cfw_test_h2_has_header(resp.hdr, resp.hdr_len,
                                                 "vary",
                                                 "Accept-Encoding"));
+    /* Capitalized handler names are lowercased on the h2 wire. */
+    CFW_TEST_ASSERT_TRUE(cfw_test_h2_has_header(resp.hdr, resp.hdr_len,
+                                                "x-mixed-case", "Yes"));
     CFW_TEST_ASSERT_TRUE(resp.data_len > 2);
     CFW_TEST_ASSERT_EQ(resp.data[0], 0x1f);
     CFW_TEST_ASSERT_EQ(resp.data[1], 0x8b);
