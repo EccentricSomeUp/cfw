@@ -1216,14 +1216,14 @@ cfw_status_t cfw_net_sendfile(cfw_fd_t *sock, intptr_t file_handle,
                              uint64_t offset, size_t count,
                              size_t *written)
 {
-#if CFW_PLATFORM_LINUX
-    off_t off;
-    ssize_t n;
-
     if (sock == NULL || !cfw_fd_valid(sock) || written == NULL ||
         file_handle < 0 || offset > (uint64_t)INT64_MAX) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
+#if CFW_PLATFORM_LINUX
+    off_t off;
+    ssize_t n;
+
     if (count == 0) {
         *written = 0;
         return CFW_OK;
