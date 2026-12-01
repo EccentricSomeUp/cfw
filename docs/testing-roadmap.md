@@ -119,8 +119,17 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   (config, crypto, fd, fdpass, log, metrics, platform) have also been
   sampled and triaged; every src/cfw file now has either a sampled
   kill-rate or a documented reason it was excluded (`version.c` has
-  no mutable operators). Remaining: longer trend runs and the small
-  set of classified hard survivors (fault-injection fixtures).
+  no mutable operators). A 30-mutant-per-file deep pass over the
+  HTTP/1.x parser/dispatch core (http1, dispatch, http, http1_conn)
+  reached 91/117 detected; survivors were killed with boundary and
+  argument-validation tests or classified equivalent (OOM paths,
+  platform `#if` branches, OOB-read-only sites, unreachable bounds)
+  and hard (WOULDBLOCK-direction transport races needing
+  fault-injection fixtures). `FILE_FILTERS` now also maps the
+  generative property suites (`prop_codec`, `prop_hpack`,
+  `prop_parse`, `prop_view`, `prop_route`) as oracles. Remaining:
+  longer trend runs and the small set of classified hard survivors
+  (fault-injection fixtures).
 - **Branch coverage gates.** *Landed:* the `coverage`
   configure preset (Clang `-fprofile-instr-generate`),
   `scripts/cfw-coverage.sh`, and the `coverage` CI job produce a
