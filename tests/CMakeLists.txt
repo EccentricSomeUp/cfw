@@ -234,6 +234,25 @@ cfw_apply_sanitizer_flags(cfw_sim_tests)
 
 add_test(NAME cfw_sim COMMAND cfw_sim_tests)
 
+# Differential HTTP/2 oracle probe (testing roadmap, Phase 15):
+# reads a raw client->server byte stream on stdin, feeds it through
+# the in-memory sim transport into cfw_http2_conn_t, and prints a
+# canonical event trace for tests/differential/h2_diff.py to compare
+# against python-h2. Test-only; never linked into libcfw.
+add_executable(cfw_h2_probe
+    differential/h2_probe.c
+)
+
+target_include_directories(cfw_h2_probe PRIVATE
+    unit
+    ${CMAKE_SOURCE_DIR}/src/cfw
+)
+target_link_libraries(cfw_h2_probe PRIVATE cfw)
+
+cfw_apply_strict_flags(cfw_h2_probe)
+cfw_apply_hardening_flags(cfw_h2_probe)
+cfw_apply_sanitizer_flags(cfw_h2_probe)
+
 # Poll-backend variant: compiles the pollset suite against the poll()
 # fallback (CFW_POLLF_BACKEND=poll) so the non-epoll/kqueue path is
 # verified on every POSIX CI host.

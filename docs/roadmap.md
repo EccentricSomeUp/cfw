@@ -228,7 +228,8 @@ Candidates, each gated on its own ADR and audit pass:
   separate optional dependency decision — met for the precompressed
   path (ADR 0085: `cfw_static_options_t.precompressed`, br/gzip
   negotiation with q=0 and wildcard handling, Content-Encoding + Vary);
-  dynamic compression remains open
+  dynamic compression met under ADR 0119 (optional zlib module,
+  gzip-only, server opt-in)
 - HTTP/1.1 polish: HEAD/ETag consistency audit — audited and
   consistent (HEAD mirrors GET framing and Content-Length decisions
   in `cfw_dispatch_response_head_format`; static ETag is
@@ -363,7 +364,8 @@ The "first" and "then" items from `docs/testing-roadmap.md`:
   merge across sanitizer presets and coverage reporting remain open.
 - Differential parser oracle comparing `cfw` HTTP/1.x/2 framing and
   chunked decoding against a reference implementation (h11/llhttp or
-  equivalent).
+  equivalent) — HTTP/1.x landed (`tests/differential/http1_diff.py`),
+  HTTP/2 landed (`tests/differential/h2_diff.py` against python-h2).
 - Deterministic fake-TLS transport so the full HTTP+TLS path is
   fuzzable without live OpenSSL dependencies.
 - Chaos suite extensions: packet drop/reorder, EAGAIN injection, and

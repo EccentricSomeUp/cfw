@@ -1370,6 +1370,324 @@ static int test_h2_conn_adopt_upgrade(void)
     return 0;
 }
 
+/* Drains inbound events until `want` kind is seen or spins run out;
+ * returns 1 on match. */
+static int cfw_test_h2_await_kind(cfw_http2_conn_t *conn,
+                                  cfw_http2_event_kind_t want)
+{
+    cfw_http2_event_t ev;
+    int spins = 0;
+    for (;;) {
+        cfw_status_t st = cfw_http2_conn_next_event(conn, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            CFW_TEST_ASSERT_TRUE(spins++ < 200);
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        if (ev.kind == want) {
+            return 1;
+        }
+    }
+}
+
+/* Sends handshake + one HEADERS frame, then expects the conn to
+ * reject the header block as a connection error. */
+static int cfw_test_h2_expect_headers_reject(
+    const unsigned char *block, size_t block_len, uint8_t flags)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char wire[256];
+    cfw_http2_event_t ev;
+    size_t n;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 65536;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS, flags, 1, block,
+                          block_len);
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
+/* RFC 9113 8.3/8.2.1 header-field rules enforced at the conn layer. */
+static int test_h2_conn_header_field_rules(void)
+{
+    /* :method GET, :path /, :authority x — :scheme missing. */
+    static const unsigned char no_scheme[] = {
+        0x82, 0x84, 0x41, 0x01, 'x'};
+    /* :method CONNECT, :authority h — CONNECT omits :scheme/:path. */
+    static const unsigned char connect_blk[] = {
+        0x02, 0x07, 'C', 'O', 'N', 'N', 'E', 'C', 'T',
+        0x01, 0x01, 'h'};
+    /* :method GET, :scheme http, :path / — no :authority, no host. */
+    static const unsigned char no_authority[] = {0x82, 0x86, 0x84};
+    /* Same plus a host field (literal new name "host"). */
+    static const unsigned char host_blk[] = {
+        0x82, 0x86, 0x84, 0x00, 0x04, 'h', 'o', 's', 't',
+        0x01, 'x'};
+
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char wire[256];
+    cfw_http2_event_t ev;
+    size_t n;
+
+    /* Missing :scheme -> connection error. */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_expect_headers_reject(
+                           no_scheme, sizeof(no_scheme),
+                           CFW_H2_FLAG_END_HEADERS |
+                               CFW_H2_FLAG_END_STREAM),
+                       0);
+
+    /* CONNECT without :scheme/:path is legal -> HEADERS event. */
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 65536;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                          CFW_H2_FLAG_END_HEADERS |
+                              CFW_H2_FLAG_END_STREAM,
+                          1, connect_blk, sizeof(connect_blk));
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    CFW_TEST_ASSERT_TRUE(
+        cfw_test_h2_await_kind(&conn, CFW_H2_EV_HEADERS));
+    cfw_test_h2_teardown(pair, &conn);
+
+    /* Neither :authority nor host -> connection error. */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_expect_headers_reject(
+                           no_authority, sizeof(no_authority),
+                           CFW_H2_FLAG_END_HEADERS |
+                               CFW_H2_FLAG_END_STREAM),
+                       0);
+
+    /* host satisfies the authority requirement -> HEADERS event. */
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 65536;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                          CFW_H2_FLAG_END_HEADERS |
+                              CFW_H2_FLAG_END_STREAM,
+                          1, host_blk, sizeof(host_blk));
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    CFW_TEST_ASSERT_TRUE(
+        cfw_test_h2_await_kind(&conn, CFW_H2_EV_HEADERS));
+    cfw_test_h2_teardown(pair, &conn);
+
+    /* A trailer HEADERS without END_STREAM -> connection error. */
+    {
+        static const unsigned char trailer_blk[] = {
+            0x00, 0x03, 'x', '-', 't', 0x01, '1'};
+        int spins = 0;
+        cfw_status_t st = CFW_OK;
+
+        memset(&opts, 0, sizeof(opts));
+        opts.max_out_size = 65536;
+        CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+        cfw_test_h2_handshake(&pair[0], NULL, 0);
+        n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                              CFW_H2_FLAG_END_HEADERS, 1,
+                              cfw_test_h2_headers_block,
+                              sizeof(cfw_test_h2_headers_block));
+        cfw_test_h2_send_all(&pair[0], wire, n);
+        n = cfw_test_h2_frame(wire, CFW_H2_FRAME_DATA, 0, 1,
+                              (const unsigned char *)"x", 1);
+        cfw_test_h2_send_all(&pair[0], wire, n);
+        n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS,
+                              CFW_H2_FLAG_END_HEADERS, 1,
+                              trailer_blk, sizeof(trailer_blk));
+        cfw_test_h2_send_all(&pair[0], wire, n);
+        /* HEADERS and DATA arrive as events first; keep draining
+         * until the trailer triggers the failure. */
+        for (;;) {
+            st = cfw_http2_conn_next_event(&conn, &ev);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                CFW_TEST_ASSERT_TRUE(spins++ < 400);
+                cfw_test_sleep_us(1000);
+                continue;
+            }
+            if (st != CFW_OK) {
+                break;
+            }
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_ERROR_INVALID_ARGUMENT);
+        cfw_test_h2_teardown(pair, &conn);
+    }
+    return 0;
+}
+
+/* WINDOW_UPDATE flow-control edge cases: reserved increment bit and
+ * surfacing of connection-window SEND_WINDOW events. */
+static int test_h2_conn_window_update_edges(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char wire[64];
+    unsigned char wu_rbit[4] = {0x80, 0x00, 0x00, 0x01};
+    unsigned char wu_inc[4] = {0x00, 0x00, 0x03, 0xE8};
+    cfw_http2_event_t ev;
+    size_t n;
+    int spins;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 65536;
+
+    /* Reserved high bit of the increment set -> PROTOCOL_ERROR. */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_WINDOW_UPDATE, 0, 0,
+                          wu_rbit, 4);
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_test_h2_teardown(pair, &conn);
+
+    /* A connection-level WINDOW_UPDATE must surface a SEND_WINDOW
+     * event without any further inbound input (regression: pending
+     * events queued during the final pump used to be stranded). */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_WINDOW_UPDATE, 0, 0,
+                          wu_inc, 4);
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    spins = 0;
+    for (;;) {
+        cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+        if (st == CFW_ERROR_WOULDBLOCK) {
+            CFW_TEST_ASSERT_TRUE(spins++ < 200);
+            cfw_test_sleep_us(1000);
+            continue;
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_OK);
+        CFW_TEST_ASSERT_EQ(ev.kind, CFW_H2_EV_SEND_WINDOW);
+        CFW_TEST_ASSERT_EQ(ev.stream_id, 0u);
+        break;
+    }
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
+/* GOAWAY error-code selection and the no-GOAWAY preface policy. */
+static int test_h2_conn_goaway_codes(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char wire[64];
+    unsigned char out[512];
+    cfw_http2_event_t ev;
+    size_t n;
+    size_t got, off;
+    int goaway_err = -1;
+    int saw_goaway = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 65536;
+
+    /* SETTINGS payload length not a multiple of 6 -> FRAME_SIZE(6). */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    {
+        unsigned char buf[64];
+        size_t m = 0;
+        memcpy(buf, cfw_test_h2_preface, 24);
+        m = 24;
+        m += cfw_test_h2_frame(buf + m, CFW_H2_FRAME_SETTINGS, 0, 0,
+                               (const unsigned char *)"\x00\x04\x00"
+                               "\x00\x00\x00",
+                               5);
+        cfw_test_h2_send_all(&pair[0], buf, m);
+    }
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_http2_conn_flush(&conn);
+    got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
+    off = 0;
+    while (off + 9 <= got) {
+        uint8_t type, flags;
+        uint32_t sid;
+        size_t plen;
+        const unsigned char *p = cfw_test_h2_next_frame(
+            out, got, &off, &type, &flags, &sid, &plen);
+        if (type == CFW_H2_FRAME_GOAWAY && sid == 0 && plen >= 8) {
+            saw_goaway = 1;
+            goaway_err = (int)(((uint32_t)p[4] << 24) |
+                               ((uint32_t)p[5] << 16) |
+                               ((uint32_t)p[6] << 8) | (uint32_t)p[7]);
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(saw_goaway);
+    CFW_TEST_ASSERT_EQ(goaway_err, 6);
+    cfw_test_h2_teardown(pair, &conn);
+
+    /* GOAWAY payload shorter than 8 octets -> FRAME_SIZE(6). */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    cfw_test_h2_handshake(&pair[0], NULL, 0);
+    n = cfw_test_h2_frame(wire, CFW_H2_FRAME_GOAWAY, 0, 0,
+                          (const unsigned char *)"\x00\x00\x00\x00", 4);
+    cfw_test_h2_send_all(&pair[0], wire, n);
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_http2_conn_flush(&conn);
+    got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
+    goaway_err = -1;
+    saw_goaway = 0;
+    off = 0;
+    while (off + 9 <= got) {
+        uint8_t type, flags;
+        uint32_t sid;
+        size_t plen;
+        const unsigned char *p = cfw_test_h2_next_frame(
+            out, got, &off, &type, &flags, &sid, &plen);
+        if (type == CFW_H2_FRAME_GOAWAY && sid == 0 && plen >= 8) {
+            saw_goaway = 1;
+            goaway_err = (int)(((uint32_t)p[4] << 24) |
+                               ((uint32_t)p[5] << 16) |
+                               ((uint32_t)p[6] << 8) | (uint32_t)p[7]);
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(saw_goaway);
+    CFW_TEST_ASSERT_EQ(goaway_err, 6);
+    cfw_test_h2_teardown(pair, &conn);
+
+    /* A malformed preface fails the connection without a GOAWAY —
+     * the peer has not demonstrated it speaks HTTP/2. */
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    {
+        unsigned char bad[24];
+        memset(bad, 'X', sizeof(bad));
+        cfw_test_h2_send_all(&pair[0], bad, sizeof(bad));
+    }
+    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    cfw_http2_conn_flush(&conn);
+    got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
+    saw_goaway = 0;
+    off = 0;
+    while (off + 9 <= got) {
+        uint8_t type, flags;
+        uint32_t sid;
+        size_t plen;
+        (void)cfw_test_h2_next_frame(out, got, &off, &type, &flags,
+                                     &sid, &plen);
+        if (type == CFW_H2_FRAME_GOAWAY) {
+            saw_goaway = 1;
+        }
+    }
+    CFW_TEST_ASSERT_TRUE(got >= 9); /* our SETTINGS still went out */
+    CFW_TEST_ASSERT_TRUE(saw_goaway == 0);
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http2_conn_cases[] = {
     {"h2_conn_init_and_settings", test_h2_conn_init_and_settings},
     {"h2_conn_headers_and_stream_end",
@@ -1389,5 +1707,8 @@ const cfw_test_case cfw_test_http2_conn_cases[] = {
     {"h2_conn_continuation_outbound",
      test_h2_conn_continuation_outbound},
     {"h2_conn_adopt_upgrade", test_h2_conn_adopt_upgrade},
+    {"h2_conn_header_field_rules", test_h2_conn_header_field_rules},
+    {"h2_conn_window_update_edges", test_h2_conn_window_update_edges},
+    {"h2_conn_goaway_codes", test_h2_conn_goaway_codes},
     {NULL, NULL},
 };

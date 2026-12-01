@@ -10,6 +10,37 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- HTTP/2 differential oracle (`tests/differential/h2_diff.py` +
+  `cfw_h2_probe`): replays raw client→server HTTP/2 byte streams —
+  ~50 hand-written edge cases plus deterministic mutations — against
+  `cfw_http2_conn` and python-h2, comparing canonical event traces
+  and outbound protocol frames (SETTINGS/ACKs, RST_STREAM, GOAWAY,
+  WINDOW_UPDATE). Known policy divergences are recorded in
+  `tests/differential/known-divergences-h2.txt`.
+
+### Fixed
+
+- `cfw_http2_conn` RFC 9113 conformance, found by the new oracle:
+  - request header blocks now enforce the mandatory pseudo-header
+    set (`:method` always; `:scheme`/`:path` unless CONNECT, which
+    forbids them; `:authority` or `Host` required), trailers must
+    carry END_STREAM, and header-field rules (lowercase names,
+    pseudo-header ordering/uniqueness, connection-specific fields,
+    `te`, `content-length`) apply to received blocks as well as
+    locally emitted ones.
+  - `WINDOW_UPDATE` increments with the reserved high bit set are
+    rejected as PROTOCOL_ERROR instead of silently masked.
+  - Malformed SETTINGS payload lengths and short GOAWAY payloads now
+    report FRAME_SIZE_ERROR rather than PROTOCOL_ERROR.
+  - GOAWAY `last_stream_id` reports the highest stream actually seen
+    instead of the 2^31-1 sentinel, and no GOAWAY is emitted when the
+    connection preface itself fails.
+  - `cfw_http2_conn_next_event` no longer strands pending events
+    (e.g. connection-level `SEND_WINDOW`) queued during the final
+    pump — they are surfaced before WOULDBLOCK is returned.
+
 ## [1.7.0] - 2026-12-01
 
 ### Added

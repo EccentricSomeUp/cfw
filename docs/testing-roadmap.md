@@ -248,6 +248,14 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   against cfw and Python's `http.server` (see Fuzzing maturity). A
   fuller version comparing response bytes against nginx/h2o remains
   open.
+- **HTTP/2 differential oracle — landed.** `tests/differential/
+  h2_diff.py` drives `cfw_h2_probe` (raw client bytes →
+  `cfw_http2_conn` event trace + outbound frame capture) and
+  python-h2 over the same inputs, comparing canonical signatures.
+  It caught real `cfw_http2_conn` conformance bugs (header-field
+  validation, WINDOW_UPDATE reserved bit, stranded pending events,
+  GOAWAY error codes); residual policy divergences live in
+  `known-divergences-h2.txt`.
 - **Real-traffic corpus.** Harvest anonymized HAR files / pcaps as fuzz
   seeds and replay fixtures. The gap between synthetic seeds and production
   traffic is where parser bugs live.

@@ -286,7 +286,7 @@ jobs:
   # in tests/differential/known-divergences.txt. Caught the non-1.x
   # version leniency fixed in 5fdc420.
   diff-oracle:
-    name: differential HTTP/1 oracle
+    name: differential parser oracles
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -294,11 +294,19 @@ jobs:
       - name: Configure debug
         run: cmake --preset debug
 
-      - name: Build catch-all server
-        run: cmake --build --preset debug --target cfw_example_catch_all_server
+      - name: Build catch-all server and h2 probe
+        run: >
+          cmake --build --preset debug
+          --target cfw_example_catch_all_server cfw_h2_probe
 
-      - name: Run differential oracle
+      - name: Run HTTP/1 differential oracle
         run: python3 tests/differential/http1_diff.py --enforce --timeout 3
+
+      - name: Install python-h2 reference
+        run: python3 -m pip install --user "h2==4.4.1"
+
+      - name: Run HTTP/2 differential oracle
+        run: python3 tests/differential/h2_diff.py --enforce
 
   # TLS interop battery: drives the real openssl s_client against a
   # live cfw_example_tls_server — version negotiation, ALPN

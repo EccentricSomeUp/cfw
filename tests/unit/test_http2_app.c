@@ -652,14 +652,19 @@ static int test_h2a_body_too_large(void)
     return 0;
 }
 
-static int test_h2a_missing_path_400(void)
+static int test_h2a_missing_path_conn_error(void)
 {
+    /* A request header block without :path violates RFC 9113 8.3;
+     * cfw_http2_conn rejects it as a connection error (GOAWAY)
+     * before the app dispatch layer ever sees it. */
     cfw_test_h2a_dispatch_t d;
     cfw_test_h2a_handler_state handler;
     cfw_test_h2a_done_t done;
     cfw_test_h2a_t fx;
     unsigned char out[32768];
     size_t got;
+    size_t off = 0;
+    int saw_goaway = 0;
     cfw_test_h2a_resp_t resp;
     static const char *names[] = {":method", ":scheme", ":authority"};
     static const char *values[] = {"GET", "https", "x"};
@@ -672,14 +677,44 @@ static int test_h2a_missing_path_400(void)
     CFW_TEST_ASSERT_EQ(cfw_test_h2a_setup(&fx, &d, &handler, &done, NULL), 0);
     cfw_test_h2a_handshake(&fx.pair[0], NULL, 0);
     CFW_TEST_ASSERT_EQ(cfw_test_h2a_send_request(&fx.pair[0], names, values, 3, 1, 1), 0);
-    CFW_TEST_ASSERT_EQ(cfw_test_h2a_pump(&fx.app), 0);
+    /* The conn rejects the header block; app_step surfaces the
+     * protocol error — pump tolerantly until it does. */
+    {
+        int saw_err = 0;
+        int spins = 0;
+        for (;;) {
+            cfw_status_t st = cfw_http2_app_step(&fx.app);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                break;
+            }
+            (void)cfw_http2_app_flush(&fx.app);
+            if (st != CFW_OK) {
+                saw_err = 1;
+                break;
+            }
+            CFW_TEST_ASSERT_TRUE(spins++ < 2000);
+            cfw_test_sleep_us(500);
+        }
+        CFW_TEST_ASSERT_TRUE(saw_err);
+        (void)cfw_http2_app_flush(&fx.app);
+    }
     got = cfw_test_h2a_drain(&fx.pair[0], out, sizeof(out));
     cfw_test_h2a_collect(out, got, 1, &resp);
 
+    while (off + 9 <= got) {
+        uint8_t type, flags;
+        uint32_t fsid;
+        size_t plen;
+        cfw_test_h2a_next_frame(out, got, &off, &type, &flags, &fsid,
+                                &plen);
+        if (type == CFW_H2_FRAME_GOAWAY && fsid == 0) {
+            saw_goaway = 1;
+        }
+    }
+
     CFW_TEST_ASSERT_EQ(handler.calls, 0);
-    CFW_TEST_ASSERT_TRUE(resp.saw_headers);
-    CFW_TEST_ASSERT_EQ(done.last_status, 400);
-    CFW_TEST_ASSERT_EQ(done.last_completed, 1);
+    CFW_TEST_ASSERT_TRUE(resp.saw_headers == 0);
+    CFW_TEST_ASSERT_TRUE(saw_goaway);
     cfw_test_h2a_teardown(&fx);
     cfw_test_h2a_dispatch_free(&d);
     return 0;
@@ -907,7 +942,7 @@ const cfw_test_case cfw_test_http2_app_cases[] = {
     {"h2a_get_response", test_h2a_get_response},
     {"h2a_post_echo_body", test_h2a_post_echo_body},
     {"h2a_body_too_large", test_h2a_body_too_large},
-    {"h2a_missing_path_400", test_h2a_missing_path_400},
+    {"h2a_missing_path_conn_error", test_h2a_missing_path_conn_error},
     {"h2a_head_request", test_h2a_head_request},
     {"h2a_streaming_response", test_h2a_streaming_response},
     {"h2a_route_miss_404", test_h2a_route_miss_404},

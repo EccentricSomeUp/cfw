@@ -258,7 +258,9 @@ static cfw_status_t cfw_h2_conn_queue_goaway(cfw_http2_conn_t *conn,
                                              uint32_t error_code)
 {
     unsigned char payload[8];
-    uint32_t last = 0x7FFFFFFFu;
+    /* Last stream that was or might be processed (RFC 9113 6.8) —
+     * the highest stream id seen, not the 2^31-1 sentinel. */
+    uint32_t last = conn->last_stream_id;
     payload[0] = (unsigned char)(last >> 24);
     payload[1] = (unsigned char)(last >> 16);
     payload[2] = (unsigned char)(last >> 8);
@@ -324,9 +326,14 @@ static cfw_status_t cfw_h2_conn_fail(cfw_http2_conn_t *conn,
                                      cfw_status_t status)
 {
     if (!conn->failed) {
+        /* A peer that cannot complete the connection preface is not
+         * demonstrably speaking HTTP/2; skip GOAWAY (RFC 9113 leaves
+         * the response to a malformed preface unspecified, and strict
+         * peers such as python-h2 emit none). */
+        int preface_phase = (conn->state == CFW_H2_STATE_PREFACE);
         conn->failed = 1;
         conn->state = CFW_H2_STATE_FAILED;
-        if (!conn->goaway_queued) {
+        if (!conn->goaway_queued && !preface_phase) {
             (void)cfw_h2_conn_queue_goaway(conn, error_code);
         }
         conn->close_after_write = 1;
@@ -424,6 +431,214 @@ static cfw_status_t cfw_h2_conn_apply_settings(cfw_http2_conn_t *conn,
     return CFW_OK;
 }
 
+/* RFC 9110 token characters plus the leading ':' allowed on
+ * pseudo-header names (RFC 9113 8.1.1/8.1.2). Field names must be
+ * lowercase on the wire; uppercase is malformed (8.1.1). */
+static int cfw_h2_field_name_valid(const cfw_strview_t *n)
+{
+    size_t i;
+    if (n->size == 0 || (n->size == 1 && n->data[0] == ':')) {
+        return 0;
+    }
+    for (i = 0; i < n->size; i++) {
+        unsigned char c = (unsigned char)n->data[i];
+        if (c >= 'A' && c <= 'Z') {
+            return 0;
+        }
+        if (i == 0 && c == ':') {
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '!' || c == '#' || c == '$' || c == '%' ||
+              c == '&' || c == '\'' || c == '*' || c == '+' ||
+              c == '-' || c == '.' || c == '^' || c == '_' ||
+              c == '`' || c == '|' || c == '~')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int cfw_h2_strview_ieq(const cfw_strview_t *a, const char *b)
+{
+    size_t blen = strlen(b);
+    size_t i;
+    if (a->size != blen) {
+        return 0;
+    }
+    for (i = 0; i < blen; i++) {
+        unsigned char ca = (unsigned char)a->data[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (unsigned char)(ca - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* RFC 9113 8.1.2.3 connection-specific field names, forbidden in
+ * HTTP/2 header blocks. "te" is handled separately (only the value
+ * "trailers" is permitted). */
+static int cfw_h2_conn_specific_name(const cfw_strview_t *n)
+{
+    return cfw_h2_strview_ieq(n, "connection") ||
+           cfw_h2_strview_ieq(n, "keep-alive") ||
+           cfw_h2_strview_ieq(n, "proxy-connection") ||
+           cfw_h2_strview_ieq(n, "transfer-encoding") ||
+           cfw_h2_strview_ieq(n, "upgrade") ||
+           cfw_h2_strview_ieq(n, "http2-settings");
+}
+
+static int cfw_h2_value_ieq(const cfw_strview_t *v, const char *lit)
+{
+    size_t i;
+    size_t llen = strlen(lit);
+    if (v->size != llen) {
+        return 0;
+    }
+    for (i = 0; i < llen; i++) {
+        unsigned char a = (unsigned char)v->data[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (unsigned char)(a - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int cfw_h2_strview_eq(const cfw_strview_t *a, const char *b)
+{
+    size_t blen = strlen(b);
+    if (a->size != blen) {
+        return 0;
+    }
+    return memcmp(a->data, b, blen) == 0;
+}
+
+/* Validates a decoded header list against the RFC 9113 8.1/8.3 field
+ * rules: lowercase token field names, pseudo-headers only before
+ * regular fields and never duplicated or present in trailers, no
+ * connection-specific fields, "te" limited to "trailers", a single
+ * consistent numeric content-length, and — for request header blocks
+ * (this conn is server-side) — the mandatory pseudo-header set:
+ * :method always, :scheme/:path unless the method is CONNECT (which
+ * forbids them), and :authority or a Host field. Returns CFW_OK or a
+ * connection-failure status. */
+static cfw_status_t cfw_h2_validate_fields(cfw_http2_conn_t *conn,
+                                           const cfw_hpack_header_t *hdrs,
+                                           size_t count, int is_trailer)
+{
+    int seen_regular = 0;
+    int have_method = 0;
+    int method_connect = 0;
+    int have_scheme = 0;
+    int have_path = 0;
+    int have_authority = 0;
+    int have_host = 0;
+    cfw_strview_t first_cl;
+    int have_cl = 0;
+    size_t i;
+    size_t j;
+
+    first_cl.data = NULL;
+    first_cl.size = 0;
+
+    for (i = 0; i < count; i++) {
+        const cfw_strview_t *name = &hdrs[i].name;
+        const cfw_strview_t *value = &hdrs[i].value;
+        if (!cfw_h2_field_name_valid(name)) {
+            return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                                    CFW_ERROR_INVALID_ARGUMENT);
+        }
+        if (name->data[0] == ':') {
+            if (is_trailer || seen_regular) {
+                return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                                        CFW_ERROR_INVALID_ARGUMENT);
+            }
+            for (j = 0; j < i; j++) {
+                if (hdrs[j].name.size != 0 &&
+                    hdrs[j].name.data[0] == ':' &&
+                    hdrs[j].name.size == name->size &&
+                    memcmp(hdrs[j].name.data, name->data,
+                           name->size) == 0) {
+                    return cfw_h2_conn_fail(
+                        conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                        CFW_ERROR_INVALID_ARGUMENT);
+                }
+            }
+            if (!is_trailer) {
+                if (cfw_h2_strview_eq(name, ":method")) {
+                    have_method = 1;
+                    method_connect = cfw_h2_strview_eq(value, "CONNECT");
+                } else if (cfw_h2_strview_eq(name, ":scheme")) {
+                    have_scheme = 1;
+                } else if (cfw_h2_strview_eq(name, ":path")) {
+                    have_path = 1;
+                } else if (cfw_h2_strview_eq(name, ":authority")) {
+                    have_authority = 1;
+                }
+            }
+        } else {
+            size_t k;
+            seen_regular = 1;
+            if (cfw_h2_strview_eq(name, "host")) {
+                have_host = 1;
+            }
+            if (cfw_h2_conn_specific_name(name)) {
+                return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                                        CFW_ERROR_INVALID_ARGUMENT);
+            }
+            if (cfw_h2_strview_ieq(name, "te") &&
+                !cfw_h2_value_ieq(value, "trailers")) {
+                return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                                        CFW_ERROR_INVALID_ARGUMENT);
+            }
+            if (cfw_h2_strview_ieq(name, "content-length")) {
+                if (value->size == 0) {
+                    return cfw_h2_conn_fail(
+                        conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                        CFW_ERROR_INVALID_ARGUMENT);
+                }
+                for (k = 0; k < value->size; k++) {
+                    if (value->data[k] < '0' || value->data[k] > '9') {
+                        return cfw_h2_conn_fail(
+                            conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                            CFW_ERROR_INVALID_ARGUMENT);
+                    }
+                }
+                if (have_cl && (first_cl.size != value->size ||
+                                memcmp(first_cl.data, value->data,
+                                       value->size) != 0)) {
+                    return cfw_h2_conn_fail(
+                        conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                        CFW_ERROR_INVALID_ARGUMENT);
+                }
+                if (!have_cl) {
+                    first_cl = *value;
+                    have_cl = 1;
+                }
+            }
+        }
+    }
+
+    if (!is_trailer) {
+        if (!have_method ||
+            (!method_connect && (!have_scheme || !have_path)) ||
+            (method_connect && (have_scheme || have_path)) ||
+            (!have_authority && !have_host)) {
+            return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                                    CFW_ERROR_INVALID_ARGUMENT);
+        }
+    }
+    return CFW_OK;
+}
+
 /* Decodes the assembled header block in stream->frag and produces a
  * HEADERS event; queues STREAM_END when END_STREAM was seen. */
 static cfw_status_t cfw_h2_emit_headers(cfw_http2_conn_t *conn,
@@ -432,6 +647,7 @@ static cfw_status_t cfw_h2_emit_headers(cfw_http2_conn_t *conn,
     cfw_hpack_header_t *hdrs;
     size_t count = 0;
     cfw_status_t st;
+    int is_trailer = stream->state == CFW_H2_STREAM_OPEN;
     size_t need = conn->max_header_fields;
     if (conn->hdr_scratch_cap < need) {
         cfw_hpack_header_t *n = (cfw_hpack_header_t *)realloc(
@@ -450,6 +666,16 @@ static cfw_status_t cfw_h2_emit_headers(cfw_http2_conn_t *conn,
                                 st == CFW_ERROR_OVERFLOW
                                     ? CFW_ERROR_OVERFLOW
                                     : CFW_ERROR_INVALID_ARGUMENT);
+    }
+    st = cfw_h2_validate_fields(conn, hdrs, count, is_trailer);
+    if (st != CFW_OK) {
+        return st;
+    }
+    if (is_trailer && !stream->end_stream) {
+        /* Trailer blocks terminate the stream (RFC 9113 8.1: a
+         * trailing HEADERS carries END_STREAM). */
+        return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                                CFW_ERROR_INVALID_ARGUMENT);
     }
     cfw_buffer_clear(&stream->frag);
     conn->continuation_stream = 0;
@@ -504,7 +730,9 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
             return CFW_ERROR_WOULDBLOCK;
         }
         if (!cfw_h2_frame_settings_payload_valid(f)) {
-            return cfw_h2_conn_protocol_error(conn);
+            /* Length not a multiple of 6 octets (RFC 9113 6.5). */
+            return cfw_h2_conn_fail(conn, CFW_H2_ERR_FRAME_SIZE_ERROR,
+                                    CFW_ERROR_INVALID_ARGUMENT);
         }
         {
             cfw_status_t st = cfw_h2_conn_apply_settings(conn, p, len);
@@ -542,8 +770,13 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
             return CFW_ERROR_WOULDBLOCK;
         }
     case CFW_H2_FRAME_GOAWAY:
-        if (sid != 0 || len < 8) {
+        if (sid != 0) {
             return cfw_h2_conn_protocol_error(conn);
+        }
+        if (len < 8) {
+            /* GOAWAY payload must be at least 8 octets (RFC 9113 6.8). */
+            return cfw_h2_conn_fail(conn, CFW_H2_ERR_FRAME_SIZE_ERROR,
+                                    CFW_ERROR_INVALID_ARGUMENT);
         }
         conn->goaway_received = 1;
         conn->goaway_last =
@@ -564,10 +797,15 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
                                     CFW_ERROR_INVALID_ARGUMENT);
         }
         {
-            uint32_t inc =
-                ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-                ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-            inc &= 0x7FFFFFFFu;
+            uint32_t inc;
+            /* The reserved high bit of the increment must be 0
+             * (RFC 9113 6.9). */
+            if ((p[0] & 0x80u) != 0) {
+                return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
+                                        CFW_ERROR_INVALID_ARGUMENT);
+            }
+            inc = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                  ((uint32_t)p[2] << 8) | (uint32_t)p[3];
             if (inc == 0) {
                 return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
                                         CFW_ERROR_INVALID_ARGUMENT);
@@ -610,6 +848,11 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
             return CFW_ERROR_WOULDBLOCK;
         }
     case CFW_H2_FRAME_PRIORITY:
+        /* Deprecated by RFC 9113 but still parsed: a stream id of 0
+         * is a connection error, anything else is ignored. */
+        if (sid == 0) {
+            return cfw_h2_conn_protocol_error(conn);
+        }
         return CFW_ERROR_WOULDBLOCK; /* priorities are not implemented */
     default:
         break;
@@ -688,10 +931,20 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
                 }
             }
         } else {
-            if (s->state != CFW_H2_STREAM_OPEN || s->local_end) {
-                /* HEADERS before CONTINUATION finished, on a
-                 * refused/closed stream, or after END_STREAM: all
-                 * illegal. */
+            if (s->state == CFW_H2_STREAM_CLOSED ||
+                s->state == CFW_H2_STREAM_HALF_CLOSED_REMOTE ||
+                s->local_end) {
+                /* HEADERS on a closed stream is a stream error
+                 * (STREAM_CLOSED), not a connection error
+                 * (RFC 9113 5.1). */
+                (void)cfw_h2_conn_queue_rst_stream(
+                    conn, sid, CFW_H2_ERR_STREAM_CLOSED);
+                return CFW_ERROR_WOULDBLOCK;
+            }
+            if (s->state != CFW_H2_STREAM_OPEN) {
+                /* HEADERS_PENDING/REFUSED: a header block is already
+                 * in flight on this stream — only CONTINUATION may
+                 * follow (enforced above). */
                 return cfw_h2_conn_protocol_error(conn);
             }
             /* Trailer block on an open stream. */
@@ -716,14 +969,23 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
             conn->continuation_stream = sid;
             return CFW_ERROR_WOULDBLOCK;
         }
+        if (s->state == CFW_H2_STREAM_REFUSED) {
+            /* Refused stream: the block is complete — close the
+             * stream without surfacing headers to the app. */
+            cfw_buffer_clear(&s->frag);
+            s->state = CFW_H2_STREAM_CLOSED;
+            conn->refused_count--;
+            return CFW_ERROR_WOULDBLOCK;
+        }
         return cfw_h2_emit_headers(conn, s);
     }
     case CFW_H2_FRAME_CONTINUATION: {
         cfw_h2_stream_t *s = cfw_h2_stream_find(conn, sid);
         cfw_status_t st;
-        if (s == NULL ||
+        if (s == NULL || conn->continuation_stream != sid ||
             (s->state != CFW_H2_STREAM_HEADERS_PENDING &&
-             s->state != CFW_H2_STREAM_REFUSED)) {
+             s->state != CFW_H2_STREAM_REFUSED &&
+             s->state != CFW_H2_STREAM_OPEN)) {
             return cfw_h2_conn_protocol_error(conn);
         }
         if (len > conn->max_header_block ||
@@ -864,6 +1126,12 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
               ((uint32_t)p[2] << 8) | (uint32_t)p[3];
         s = cfw_h2_stream_find(conn, sid);
         if (s == NULL) {
+            if (sid > conn->last_stream_id) {
+                /* RST_STREAM on an idle stream is a connection
+                 * error (RFC 9113 5.1). Unknown lower-numbered
+                 * streams are closed-and-forgotten: ignore. */
+                return cfw_h2_conn_protocol_error(conn);
+            }
             return CFW_ERROR_WOULDBLOCK;
         }
         if (s->state == CFW_H2_STREAM_REFUSED) {
@@ -1244,6 +1512,14 @@ cfw_status_t cfw_http2_conn_next_event(cfw_http2_conn_t *conn,
         }
         if (st != CFW_ERROR_WOULDBLOCK) {
             return st;
+        }
+        /* A consumed frame may have queued pending events (window
+         * updates, stream ends) while the pump reported WOULDBLOCK;
+         * surface them before asking the caller to wait again —
+         * otherwise they would be stranded until unrelated input
+         * arrives. */
+        if (cfw_h2_pending_pop(conn, event)) {
+            return CFW_OK;
         }
         if (conn->input_closed || conn->failed) {
             return CFW_ERROR_WOULDBLOCK;

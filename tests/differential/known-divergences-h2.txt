@@ -1,0 +1,38 @@
+# Known h2 differential-oracle divergences (h2_diff.py).
+#
+# Each line: <sha1-of-input-bytes> <case-name> <rationale>
+# Reviewed divergences where cfw_http2_conn's behaviour is a
+# deliberate, RFC-defensible choice that differs from python-h2.
+
+# valid_goaway: peer sends GOAWAY(last=0) then opens stream 1.
+# cfw refuses the stream with RST_STREAM REFUSED_STREAM (RFC 9113
+# 6.8 pattern for streams above last_stream_id); python-h2 raises a
+# connection-level ProtocolError instead. Both reject the request;
+# cfw's stream-scoped refusal is the gentler, RFC-endorsed form.
+ac3b1f233488e8efd6b939318a93323ad862e0bc valid_goaway post-GOAWAY stream refusal policy
+
+# mut-0269: same post-GOAWAY policy class as valid_goaway (mutated
+# input, different sha).
+c75a0d9a8ea3190c63c360a38bc9efe512c0cf4c mut-0269 post-GOAWAY stream refusal policy
+
+# mut-0033 / mut-0335: first frame after the preface is an unknown
+# frame type (0x63 / 0x44) and no valid SETTINGS follows (mut-0033's
+# second frame is a SETTINGS ACK). cfw_http2_conn enforces "the first
+# frame MUST be SETTINGS" eagerly and fails the connection; python-h2
+# ignores unknown frame types and keeps waiting. cfw's strictness is
+# RFC 9113 3.5-compliant.
+43e8c93907ec5e8d56ef9383e1c22ccf304a0889 mut-0033 strict first-frame-is-SETTINGS
+7bc923f286cfbdd72ea09b63af3c9273f49284e2 mut-0335 strict first-frame-is-SETTINGS
+
+# mut-0393: HEADERS on an even (server-initiated) stream id with an
+# unfinished header block. cfw validates the stream id eagerly ->
+# PROTOCOL_ERROR; python-h2 defers stream validation until the header
+# block completes (no CONTINUATION ever arrives) and stays open.
+9e59c3ce3a8ebaaeffcb22cd1617f551967b870a mut-0393 eager stream-id validation
+
+# mut-0096: DATA frame on an idle stream. RFC 9113 5.1 makes this a
+# connection error (PROTOCOL_ERROR) — cfw fails immediately. python-h2
+# instead emits RST_STREAM(STREAM_CLOSED) for the stream and only
+# fails later on a subsequent HEADERS for the same stream. Both sides
+# end in a fatal verdict; cfw's is the RFC-mandated one.
+0ad4ab03c341ed28ef76eed58d7fbd4ee385361a mut-0096 idle-stream DATA conn-error
