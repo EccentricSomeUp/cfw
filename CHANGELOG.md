@@ -114,6 +114,9 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `-Wformat-nonliteral` in the fuzz preset and GCC `-O2`
   `-Wstringop-overread` in the release preset; emission now uses
   literal `snprintf` formats and direct byte writes.
+- Fixed the shared-preset link failure for the private virtual-clock
+  suite: `test_vclock` now builds only when `cfw` is static, matching
+  the hidden `cfw_time_set_now_hook` contract.
 
 ## [1.6.0] - 2026-11-30
 

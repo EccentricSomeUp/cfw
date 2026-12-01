@@ -58,7 +58,9 @@ extern const cfw_test_case cfw_test_tls_cases[];
 extern const cfw_test_case cfw_test_trace_cases[];
 extern const cfw_test_case cfw_test_tracer_cases[];
 extern const cfw_test_case cfw_test_uri_cases[];
+#ifndef CFW_BUILD_SHARED
 extern const cfw_test_case cfw_test_vclock_cases[];
+#endif
 extern const cfw_test_case cfw_test_validate_cases[];
 extern const cfw_test_case cfw_test_version_cases[];
 extern const cfw_test_case cfw_test_ws_cases[];
@@ -122,7 +124,9 @@ static const cfw_test_suite cfw_test_suites[] = {
     {"trace", cfw_test_trace_cases},
     {"tracer", cfw_test_tracer_cases},
     {"uri", cfw_test_uri_cases},
+#ifndef CFW_BUILD_SHARED
     {"vclock", cfw_test_vclock_cases},
+#endif
     {"validate", cfw_test_validate_cases},
     {"version", cfw_test_version_cases},
     {"ws", cfw_test_ws_cases},

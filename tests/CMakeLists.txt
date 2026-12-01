@@ -106,7 +106,6 @@ add_executable(cfw_unit_tests
     unit/test_tls.c
     unit/test_trace.c
     unit/test_uri.c
-    unit/test_vclock.c
     unit/test_validate.c
     unit/test_ws.c
     unit/test_time.c
@@ -124,6 +123,11 @@ target_link_libraries(cfw_unit_tests PRIVATE cfw)
 target_compile_definitions(cfw_unit_tests PRIVATE
     CFW_FUZZ_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus"
 )
+# The virtual-clock suite uses the private cfw_time_set_now_hook seam,
+# which is hidden in shared builds; run it only against static cfw.
+if(NOT CFW_BUILD_SHARED)
+    target_sources(cfw_unit_tests PRIVATE unit/test_vclock.c)
+endif()
 
 # Generate the corpus replay file list at configure time so the test does
 # not need a portable directory-iteration API (dirent is POSIX-only).
