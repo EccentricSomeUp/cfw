@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 #include "private/platform_detect.h"
+#include "private/compress.h"
 
+#include <cfw/cfw_config.h>
 #include <cfw/http2_app.h>
 
 #include <cfw/error_response.h>
@@ -39,6 +41,7 @@ typedef struct cfw_h2as_stream {
     cfw_buffer_t head_buf;  /* serialized header lines, no terminator */
     cfw_buffer_t body_buf;  /* accumulated request body */
     cfw_buffer_t pend;      /* staged unsent response bytes */
+    cfw_buffer_t comp;      /* gzip-compressed body scratch (ADR 0119) */
 
     cfw_http_header_t *req_scratch; /* dispatch request-header parse */
     cfw_http_header_t *res_headers; /* response header scratch */
@@ -119,6 +122,7 @@ static void cfw_h2as_stream_cleanup(cfw_h2as_stream_t *s)
     cfw_buffer_free(&s->head_buf);
     cfw_buffer_free(&s->body_buf);
     cfw_buffer_free(&s->pend);
+    cfw_buffer_free(&s->comp);
     free(s->req_scratch);
     free(s->res_headers);
     free(s->params);
@@ -205,6 +209,9 @@ static cfw_status_t cfw_h2as_alloc(cfw_http2_app_t *app, uint32_t stream_id,
     }
     if (st == CFW_OK) {
         st = cfw_buffer_init(&s->pend);
+    }
+    if (st == CFW_OK) {
+        st = cfw_buffer_init(&s->comp);
     }
     if (st == CFW_OK) {
         s->req_scratch = (cfw_http_header_t *)calloc(mh, sizeof(*s->req_scratch));
@@ -567,6 +574,15 @@ static cfw_status_t cfw_h2as_dispatch(cfw_http2_app_t *app,
         return st;
     }
     s->route_pattern = dout.route_pattern;
+    /* Dynamic response compression (ADR 0119): rewrites s->res body
+     * and headers before send_headers derives Content-Length and
+     * stages the body; the compressed bytes live in s->comp until
+     * stream cleanup (send_headers may retry after out drains). */
+    if (app->opts.compress_gzip) {
+        cfw_compress_response(&head, &s->res, &s->comp,
+                              app->opts.compress_min_size);
+        cfw_buffer_clear(&s->comp);
+    }
     st = cfw_h2as_send_headers(app, s);
     if (st == CFW_ERROR_OVERFLOW) {
         s->phase = CFW_H2AS_RESP_HEADERS; /* retry after out drains */
@@ -926,6 +942,10 @@ cfw_status_t cfw_http2_app_init(cfw_http2_app_t *app, cfw_fd_t *fd,
         options == NULL || options->dispatch == NULL ||
         conn_options->max_out_size == 0) {
         return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    /* ADR 0119: compression requires the optional zlib backend. */
+    if (options->compress_gzip && !CFW_HAVE_ZLIB) {
+        return CFW_ERROR_UNAVAILABLE;
     }
     memset(app, 0, sizeof(*app));
     st = cfw_http2_conn_init(&app->conn, fd, conn_options);

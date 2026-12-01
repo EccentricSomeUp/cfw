@@ -95,6 +95,17 @@
       }
     },
     {
+      "name": "debug-zlib",
+      "displayName": "Debug + zlib response compression module",
+      "binaryDir": "${sourceDir}/build/debug-zlib",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CFW_ENABLE_WERROR": "ON",
+        "CFW_ENABLE_SANITIZERS": "OFF",
+        "CFW_ENABLE_ZLIB": "ON"
+      }
+    },
+    {
       "name": "fuzz",
       "displayName": "Fuzz targets (libFuzzer on Clang, driver otherwise)",
       "binaryDir": "${sourceDir}/build/fuzz",
@@ -152,6 +163,10 @@
     {
       "name": "debug-tls",
       "configurePreset": "debug-tls"
+    },
+    {
+      "name": "debug-zlib",
+      "configurePreset": "debug-zlib"
     },
     {
       "name": "fuzz",
@@ -222,6 +237,14 @@
     {
       "name": "debug-tls",
       "configurePreset": "debug-tls",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug-zlib",
+      "configurePreset": "debug-zlib",
       "configuration": "Debug",
       "output": {
         "outputOnFailure": true

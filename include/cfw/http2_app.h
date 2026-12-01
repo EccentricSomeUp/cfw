@@ -118,6 +118,15 @@ typedef struct cfw_http2_app_options {
      * completion, reset, or app teardown. */
     cfw_http2_app_done_fn done;
     void *done_user;
+    /* Dynamic response compression (ADR 0119). When compress_gzip is
+     * nonzero, buffered response bodies are gzip-compressed for
+     * clients whose Accept-Encoding permits it, subject to
+     * compress_min_size (0 selects the 1 KiB default) and the ADR
+     * 0119 eligibility rules. Requires a CFW_ENABLE_ZLIB build;
+     * otherwise ignored and responses stay identity. Zero preserves
+     * the previous behavior exactly. */
+    int compress_gzip;
+    size_t compress_min_size;
 } cfw_http2_app_options_t;
 
 struct cfw_http2_app {

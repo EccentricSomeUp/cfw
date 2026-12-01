@@ -112,6 +112,14 @@ abstraction exists.
   server (handshake before HTTP parsing, ALPN negotiation, mTLS peer
   certificate access). Upgraded protocols (WebSocket) ride the same
   transport, so `wss://` works end-to-end.
+- `compress`: optional zlib-backed dynamic response compression
+  (implemented as `src/cfw/compress.c` behind `CFW_HAVE_ZLIB`, ADR
+  0119). Opt-in via `CFW_ENABLE_ZLIB` plus
+  `cfw_server_options_t.compress_gzip`; gzip-only, applied to
+  buffered dispatch-produced bodies on both HTTP/1.x and HTTP/2,
+  with streaming/file-body/upgrade/already-encoded responses
+  excluded and static assets keeping the ADR 0085 precompressed
+  path.
 - `uri`: shared percent-decoding primitive with per-use flags
   (implemented; see `cfw/uri.h`, ADR 0044); also backs query parsing,
   static-file path decoding, and route-parameter decoding

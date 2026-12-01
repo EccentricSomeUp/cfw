@@ -14,4 +14,8 @@
  * compiled in via CFW_ENABLE_TLS; 0 otherwise. */
 #define CFW_HAVE_TLS @CFW_HAVE_TLS@
 
+/* 1 when the optional zlib-backed response compression module
+ * (ADR 0119) was compiled in via CFW_ENABLE_ZLIB; 0 otherwise. */
+#define CFW_HAVE_ZLIB @CFW_HAVE_ZLIB@
+
 #endif /* CFW_CONFIG_H */

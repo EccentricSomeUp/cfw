@@ -133,6 +133,23 @@ This links `libssl`/`libcrypto` and defines `CFW_HAVE_TLS` as 1 in
 return `CFW_ERROR_UNAVAILABLE`. See `docs/decisions/0057` for the
 license and pinning rationale.
 
+## Optional response compression module
+
+Dynamic response compression (gzip, ADR 0119) is likewise opt-in via
+zlib:
+
+```sh
+cmake --preset debug-zlib   # or: cmake -B build -DCFW_ENABLE_ZLIB=ON
+cmake --build --preset debug-zlib
+ctest --preset debug-zlib --output-on-failure
+```
+
+This links `libz` and defines `CFW_HAVE_ZLIB` as 1 in
+`cfw_config.h`. Enable it per server with
+`cfw_server_options_t.compress_gzip = 1` (and optionally
+`compress_min_size`); without a zlib build, `cfw_server_init` fails
+with `CFW_ERROR_UNAVAILABLE` when the option is set.
+
 With TLS enabled, `cfw_server_options_t.tls_ctx` turns the listener
 into an HTTPS server: each accepted connection performs a TLS
 handshake before HTTP parsing and all bytes flow through

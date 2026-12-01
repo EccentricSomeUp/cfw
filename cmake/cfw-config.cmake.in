@@ -12,4 +12,10 @@ if(@CFW_HAVE_TLS@)
     find_dependency(OpenSSL 3)
 endif()
 
+if(@CFW_HAVE_ZLIB@)
+    # Compression-enabled builds link zlib publicly; consumers must be
+    # able to resolve the imported target (ADR 0119).
+    find_dependency(ZLIB)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/cfwTargets.cmake")

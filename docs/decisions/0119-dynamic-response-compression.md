@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 
-# ADR 0119: Dynamic response compression via optional zlib — proposed
+# ADR 0119: Dynamic response compression via optional zlib
 
-- Status: proposed (awaiting maintainer approval; Phase 14 gate) — approved by maintainer
+- Status: Accepted (implemented)
 - Date: 2026-11-30
 
 ## Context
@@ -17,7 +17,7 @@ currently go out identity-encoded. Compression is the single largest
 remaining wire-size win for typical `cfw` deployments, and every
 comparable server (nginx, h2o, Caddy) ships it.
 
-## Decision (proposed)
+## Decision
 
 Add dynamic response compression as an **optional** module gated on
 `CFW_ENABLE_ZLIB`, mirroring the `CFW_ENABLE_TLS`/OpenSSL precedent
@@ -75,10 +75,14 @@ Add dynamic response compression as an **optional** module gated on
 
 ## Consequences
 
-- If accepted: new public option fields (additive), `CFW_ENABLE_ZLIB`
-  preset, unit tests for negotiation/framing, security tests for
-  threshold and exclusion rules, benchmarks before/after on
-  `cfw_bench`, changelog entry. Implementation is a separate change
-  after this ADR is accepted.
-- If rejected: Phase 14 item closes as descoped and the precompressed
-  path (ADR 0085) stands as the complete compression story.
+- Implemented: `cfw_server_options_t.compress_gzip` /
+  `compress_min_size` (and the matching `cfw_http2_app_options_t`
+  fields for standalone use) opt in per server; `CFW_ENABLE_ZLIB`
+  preset and `debug-zlib` build preset added; negotiation, threshold,
+  and exclusion rules covered by `test_compress` unit tests plus
+  end-to-end `server_compress_*` cases over HTTP/1.1 and HTTP/2.
+  Response header names are emitted lowercase so the same response
+  is valid on both protocols.
+- The precompressed path (ADR 0085) is unchanged and remains the
+  right choice for static assets; dynamic compression covers
+  dispatch-produced bodies only.

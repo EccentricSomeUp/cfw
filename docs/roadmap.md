@@ -333,10 +333,10 @@ implement or formally descope with rationale:
 - HTTP/2 stream priority — descoped (ADR 0115: RFC 9113 deprecates
   RFC 7540 priorities; RFC 9218 scheduling hints may be revisited by
   a future ADR if profiling demands them).
-- Dynamic response compression backend — proposed (ADR 0119: optional
-  `CFW_ENABLE_ZLIB` module mirroring the TLS dependency pattern,
-  awaiting maintainer approval before implementation). The
-  precompressed path (ADR 0085) stays regardless.
+- Dynamic response compression backend — implemented (ADR 0119:
+  optional `CFW_ENABLE_ZLIB` module mirroring the TLS dependency
+  pattern; gzip-only, server-level opt-in, 1 KiB default threshold).
+  The precompressed path (ADR 0085) stays regardless.
 - Per-worker memory arenas and connection migration between workers —
   descoped (ADR 0118: per-request allocations already use the dispatch
   arena and per-connection allocations are accept-time amortized;

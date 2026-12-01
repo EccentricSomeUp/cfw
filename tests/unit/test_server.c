@@ -196,7 +196,8 @@ static int cfw_test_server_setup_ex(cfw_test_server *ts,
                                     cfw_upload_end_fn upload_end,
                                     void *upload_user,
                                     cfw_logger_t *logger,
-                                    int http2)
+                                    int http2, int compress_gzip,
+                                    size_t compress_min_size)
 {
     cfw_server_options_t options;
     cfw_dispatch_options_t doptions;
@@ -244,6 +245,8 @@ static int cfw_test_server_setup_ex(cfw_test_server *ts,
     options.upload_user = upload_user;
     options.logger = logger;
     options.http2 = http2;
+    options.compress_gzip = compress_gzip;
+    options.compress_min_size = compress_min_size;
     CFW_TEST_ASSERT_EQ(cfw_server_init(&ts->server, &options), CFW_OK);
     CFW_TEST_ASSERT_TRUE(cfw_server_port(&ts->server) != 0);
     return 0;
@@ -258,7 +261,7 @@ static int cfw_test_server_setup_host(cfw_test_server *ts,
     return cfw_test_server_setup_ex(ts, keep_alive, request_timeout,
                                     (cfw_duration_t){0},
                                     max_connections, host, NULL, NULL,
-                                    NULL, NULL, NULL, 0);
+                                    NULL, NULL, NULL, 0, 0, 0);
 }
 
 static int cfw_test_server_setup(cfw_test_server *ts,
@@ -278,7 +281,7 @@ static int cfw_test_server_setup_h2(cfw_test_server *ts,
     return cfw_test_server_setup_ex(ts, keep_alive, request_timeout,
                                     (cfw_duration_t){0},
                                     max_connections, "127.0.0.1", NULL,
-                                    NULL, NULL, NULL, NULL, 1);
+                                    NULL, NULL, NULL, NULL, 1, 0, 0);
 }
 
 static void cfw_test_server_teardown(cfw_test_server *ts)
@@ -2000,7 +2003,7 @@ static int test_server_error_logging(void)
                            &ts, (cfw_duration_t){0},
                            (cfw_duration_t){0}, (cfw_duration_t){0}, 8,
                            "127.0.0.1", NULL,
-                           NULL, NULL, NULL, &logger, 0),
+                           NULL, NULL, NULL, &logger, 0, 0, 0),
                        0);
     cfw_fd_init(&client);
     CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
@@ -2118,7 +2121,7 @@ static int cfw_test_setup_upload_to(cfw_test_server *ts,
                            (cfw_duration_t){0},
                            8, "127.0.0.1", cfw_test_upload_begin,
                            cfw_test_upload_write, cfw_test_upload_end, st,
-                           NULL, 0),
+                           NULL, 0, 0, 0),
                        0);
     cfw_strview_from_cstr(&pattern, "/up");
     CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts->dispatch,
@@ -2427,7 +2430,7 @@ static int test_server_run_and_drain(void)
     CFW_TEST_ASSERT_EQ(cfw_test_server_setup_ex(
                            &ts, (cfw_duration_t){0}, (cfw_duration_t){0},
                            drain, 8, "127.0.0.1", NULL, NULL, NULL, NULL,
-                           NULL, 0),
+                           NULL, 0, 0, 0),
                        0);
     cfw_fd_init(&client);
     CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
@@ -6036,6 +6039,206 @@ static int test_server_init_fd_handoff(void)
 }
 #endif /* !CFW_PLATFORM_WINDOWS */
 
+#if CFW_HAVE_ZLIB
+
+/* Large compressible body for the ADR 0119 server tests. */
+static char cfw_test_big_body[8192];
+
+static void cfw_test_fill_big_body(void)
+{
+    size_t i;
+    for (i = 0; i < sizeof(cfw_test_big_body); i++) {
+        cfw_test_big_body[i] = (char)('a' + (i % 26));
+    }
+}
+
+static cfw_status_t cfw_test_big_handler(cfw_request_t *req,
+                                         cfw_response_t *res, void *user)
+{
+    (void)req;
+    (void)user;
+    res->status = CFW_HTTP_STATUS_OK;
+    res->body.data = (const uint8_t *)cfw_test_big_body;
+    res->body.size = sizeof(cfw_test_big_body);
+    return CFW_OK;
+}
+
+static int cfw_test_server_setup_compress(cfw_test_server *ts)
+{
+    cfw_strview_t pattern;
+    int rc = cfw_test_server_setup_ex(
+        ts, (cfw_duration_t){0}, (cfw_duration_t){0}, (cfw_duration_t){0},
+        8, "127.0.0.1", NULL, NULL, NULL, NULL, NULL, 0, 1, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    cfw_strview_from_cstr(&pattern, "/big");
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts->dispatch,
+                                              CFW_HTTP_METHOD_GET,
+                                              &pattern,
+                                              cfw_test_big_handler, NULL),
+                       CFW_OK);
+    return 0;
+}
+
+static int test_server_compress_gzip(void)
+{
+    cfw_test_server ts;
+    cfw_fd_t client;
+    char response[16384];
+    intptr_t n;
+
+    cfw_test_fill_big_body();
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup_compress(&ts), 0);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+
+    /* gzip-capable client: compressed body + negotiation headers. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /big HTTP/1.1\r\n"
+                                     "Host: test\r\n"
+                                     "Accept-Encoding: gzip\r\n\r\n"),
+                       0);
+    n = cfw_test_serve_recv(&ts.server, &client, response,
+                            sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "content-encoding: gzip"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "vary: Accept-Encoding"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "\x1f\x8b"));
+    CFW_TEST_ASSERT_TRUE(!cfw_test_contains(response, (size_t)n,
+                                             "abcdefghijklmnop"));
+
+    /* Same connection, no Accept-Encoding: identity body. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /big HTTP/1.1\r\n"
+                                     "Host: test\r\n\r\n"),
+                       0);
+    n = cfw_test_serve_recv(&ts.server, &client, response,
+                            sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "abcdefghijklmnop"));
+    CFW_TEST_ASSERT_TRUE(!cfw_test_contains(response, (size_t)n,
+                                             "content-encoding"));
+
+    /* gzip accepted but body below threshold: Vary only. */
+    CFW_TEST_ASSERT_EQ(cfw_test_send(&client,
+                                     "GET /hello HTTP/1.1\r\n"
+                                     "Host: test\r\n"
+                                     "Accept-Encoding: gzip\r\n\r\n"),
+                       0);
+    n = cfw_test_serve_recv(&ts.server, &client, response,
+                            sizeof(response) - 1);
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "srv-ok"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, (size_t)n,
+                                           "vary: Accept-Encoding"));
+    CFW_TEST_ASSERT_TRUE(!cfw_test_contains(response, (size_t)n,
+                                             "content-encoding"));
+
+    cfw_test_server_teardown(&ts);
+    cfw_fd_close(&client);
+    return 0;
+}
+
+/* Scans a decoded h2 header block for a name/value pair. */
+static int cfw_test_h2_has_header(const unsigned char *block,
+                                  size_t len, const char *name,
+                                  const char *value)
+{
+    cfw_hpack_decoder_t *dec;
+    cfw_hpack_decoder_options_t opts;
+    cfw_hpack_header_t hdrs[32];
+    size_t count = 0;
+    size_t i;
+    int found = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    if (cfw_hpack_decoder_create(&dec, &opts) != CFW_OK) {
+        return 0;
+    }
+    if (cfw_hpack_decode(dec, block, len, hdrs, 32, &count) != CFW_OK) {
+        cfw_hpack_decoder_destroy(dec);
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (hdrs[i].name.size == strlen(name) &&
+            memcmp(hdrs[i].name.data, name, strlen(name)) == 0 &&
+            (value == NULL ||
+             (hdrs[i].value.size == strlen(value) &&
+              memcmp(hdrs[i].value.data, value, strlen(value)) == 0))) {
+            found = 1;
+        }
+    }
+    cfw_hpack_decoder_destroy(dec);
+    return found;
+}
+
+static int test_server_compress_h2(void)
+{
+    cfw_test_server ts;
+    cfw_fd_t client;
+    unsigned char buf[16384];
+    size_t n;
+    cfw_test_h2_resp resp;
+    cfw_strview_t pattern;
+    static const char *names[] = {":method",   ":scheme", ":path",
+                                  ":authority", "accept-encoding"};
+    static const char *values[] = {"GET", "https", "/big",
+                                   "example.com", "gzip"};
+
+    cfw_test_fill_big_body();
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup_ex(
+                           &ts, (cfw_duration_t){0},
+                           (cfw_duration_t){0}, (cfw_duration_t){0}, 8,
+                           "127.0.0.1", NULL, NULL, NULL, NULL, NULL, 1,
+                           1, 0),
+                       0);
+    cfw_strview_from_cstr(&pattern, "/big");
+    CFW_TEST_ASSERT_EQ(cfw_dispatch_add_route(&ts.dispatch,
+                                              CFW_HTTP_METHOD_GET,
+                                              &pattern,
+                                              cfw_test_big_handler, NULL),
+                       CFW_OK);
+    cfw_fd_init(&client);
+    CFW_TEST_ASSERT_EQ(cfw_test_connect(&client,
+                                        cfw_server_port(&ts.server)),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_open(&client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_send_headers(&client, names, values, 5,
+                                              1, 1),
+                       0);
+    n = cfw_test_h2_await(&ts.server, &client, buf, sizeof(buf),
+                          sizeof(buf));
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    cfw_test_h2_collect(buf, n, 1, &resp);
+    CFW_TEST_ASSERT_TRUE(resp.saw_headers);
+    CFW_TEST_ASSERT_TRUE(resp.saw_data_end);
+    CFW_TEST_ASSERT_TRUE(cfw_test_h2_has_header(resp.hdr, resp.hdr_len,
+                                                "content-encoding",
+                                                "gzip"));
+    CFW_TEST_ASSERT_TRUE(cfw_test_h2_has_header(resp.hdr, resp.hdr_len,
+                                                "vary",
+                                                "Accept-Encoding"));
+    CFW_TEST_ASSERT_TRUE(resp.data_len > 2);
+    CFW_TEST_ASSERT_EQ(resp.data[0], 0x1f);
+    CFW_TEST_ASSERT_EQ(resp.data[1], 0x8b);
+    cfw_test_server_teardown(&ts);
+    cfw_fd_close(&client);
+    return 0;
+}
+
+#endif /* CFW_HAVE_ZLIB */
+
 const cfw_test_case cfw_test_server_cases[] = {
     {"server_upload_content_length", test_server_upload_content_length},
     {"server_upload_chunked", test_server_upload_chunked},
@@ -6117,6 +6320,10 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_tls_h2_prior_knowledge_fallback",
      test_server_tls_h2_prior_knowledge_fallback},
     {"server_tls_h2_alpn", test_server_tls_h2_alpn},
+#endif
+#if CFW_HAVE_ZLIB
+    {"server_compress_gzip", test_server_compress_gzip},
+    {"server_compress_h2", test_server_compress_h2},
 #endif
     {NULL, NULL},
 };

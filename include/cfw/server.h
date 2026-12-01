@@ -327,6 +327,19 @@ typedef struct cfw_server_options {
      * the capacity fields: max_headers, max_response_headers,
      * max_params, max_body_size, max_response_stage. */
     cfw_http2_app_options_t http2_app;
+    /* Dynamic response compression (ADR 0119); zero disables and
+     * preserves identity responses. When compress_gzip is nonzero,
+     * buffered response bodies are gzip-compressed for clients whose
+     * Accept-Encoding permits it, subject to compress_min_size
+     * (0 selects the 1 KiB default) and the ADR 0119 eligibility
+     * rules (streaming and file-body responses, WebSocket upgrades,
+     * and already-encoded responses are excluded; static files keep
+     * their ADR 0085 precompressed path). Requires a
+     * CFW_ENABLE_ZLIB build; cfw_server_init fails with
+     * CFW_ERROR_UNAVAILABLE when the option is set in a build
+     * without zlib. Applies to both HTTP/1.x and HTTP/2 responses. */
+    int compress_gzip;
+    size_t compress_min_size;
 } cfw_server_options_t;
 
 typedef struct cfw_server {

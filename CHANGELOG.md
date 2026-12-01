@@ -33,6 +33,19 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   grammar-fragment mutator table and `dicts/h2.dict`; wired into
   `run.sh`, the CI fuzz matrix, Windows corpus replay, and
   `cfw-fuzz-coverage.sh`; seeded by `h2seq-NN-*.bin` corpus entries.
+- ADR 0119 implemented: dynamic response compression as an optional
+  `CFW_ENABLE_ZLIB` module (new `debug-zlib` preset). Server-level
+  opt-in via `cfw_server_options_t.compress_gzip` /
+  `compress_min_size` (default 1 KiB threshold) and the matching
+  `cfw_http2_app_options_t` fields for standalone use; gzip-only per
+  RFC 9110 §8.4.1.3, `Accept-Encoding` negotiation with
+  `Vary: Accept-Encoding`, and exclusions for streaming bodies,
+  file/sendfile bodies, upgrades, and already-encoded responses.
+  Applies to HTTP/1.x and HTTP/2; the default build stays
+  dependency-free and `cfw_server_init` returns
+  `CFW_ERROR_UNAVAILABLE` when compression is requested without
+  zlib. Exported CMake config now `find_dependency(ZLIB)` for
+  zlib-enabled installs.
 
 ### Fixed
 

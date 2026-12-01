@@ -10,6 +10,8 @@
 #include <cfw/net.h>
 #include <cfw/pollset.h>
 
+#include "private/compress.h"
+
 #if CFW_PLATFORM_WINDOWS
     #include <winsock2.h>
 #else
@@ -128,6 +130,9 @@ struct cfw_server_conn {
     cfw_route_param_t *params;
     cfw_buffer_t body;
     cfw_buffer_t head_scratch;
+    /* Scratch for gzip-compressed response bodies (ADR 0119); only
+     * allocated when compression is enabled and a body qualifies. */
+    cfw_buffer_t comp;
     cfw_http_request_head_t head;
     cfw_response_stream_fn stream_fn;
     cfw_response_stream_end_fn stream_end;
@@ -355,6 +360,7 @@ static void cfw_server_close_conn(cfw_server_t *server,
     cfw_http1_conn_free(&conn->http);
     cfw_buffer_free(&conn->body);
     cfw_buffer_free(&conn->head_scratch);
+    cfw_buffer_free(&conn->comp);
     cfw_buffer_free(&conn->upgrade_pending);
     cfw_buffer_free(&conn->h2c_settings);
     free(conn->headers);
@@ -561,6 +567,8 @@ static cfw_status_t cfw_server_conn_start_h2(cfw_server_t *server,
     aopts.tls_conn = conn->tls;
     aopts.done = cfw_server_h2_done;
     aopts.done_user = conn;
+    aopts.compress_gzip = server->options.compress_gzip;
+    aopts.compress_min_size = server->options.compress_min_size;
 
     conn->h2 = calloc(1, sizeof(*conn->h2));
     if (conn->h2 == NULL) {
@@ -627,6 +635,8 @@ static cfw_status_t cfw_server_conn_start_h2_upgrade(
     aopts.tls_conn = NULL;
     aopts.done = cfw_server_h2_done;
     aopts.done_user = conn;
+    aopts.compress_gzip = server->options.compress_gzip;
+    aopts.compress_min_size = server->options.compress_min_size;
 
     conn->h2 = calloc(1, sizeof(*conn->h2));
     if (conn->h2 == NULL) {
@@ -1089,6 +1099,18 @@ static void cfw_server_handle_done(cfw_server_t *server,
         (conn->head.request_line.method == CFW_HTTP_METHOD_HEAD &&
          cfw_http_response_has_body(CFW_HTTP_METHOD_GET, res.status))) {
         cfw_server_response_strip(&res, "content-length");
+    }
+
+    /* Dynamic response compression (ADR 0119): runs after framing
+     * headers are settled and before the stream/upgrade branches —
+     * ineligible responses (streams, file bodies, upgrades,
+     * pre-encoded) are left untouched by the helper. The compressed
+     * bytes live in conn->comp until they are queued below; audit
+     * accounting then counts what was actually emitted. */
+    if (server->options.compress_gzip) {
+        cfw_compress_response(&conn->head, &res, &conn->comp,
+                              server->options.compress_min_size);
+        cfw_buffer_clear(&conn->comp);
     }
 
     /* Protocol upgrade (ADR 0034): a 101 response to a request that
@@ -2414,6 +2436,7 @@ static void cfw_server_accept(cfw_server_t *server)
             (server->options.max_params != 0 && conn->params == NULL) ||
             cfw_buffer_init(&conn->body) != CFW_OK ||
             cfw_buffer_init(&conn->head_scratch) != CFW_OK ||
+            cfw_buffer_init(&conn->comp) != CFW_OK ||
             cfw_buffer_init(&conn->upgrade_pending) != CFW_OK ||
             cfw_buffer_init(&conn->h2c_settings) != CFW_OK) {
             cfw_http1_conn_free(&conn->http);
@@ -2612,6 +2635,12 @@ static cfw_status_t cfw_server_init_impl(cfw_server_t *server,
     }
     if (options->tls_detect && options->tls_ctx == NULL) {
         return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    /* Dynamic response compression (ADR 0119) requires the optional
+     * zlib backend; a build without it refuses the opt-in rather
+     * than silently emitting identity responses. */
+    if (options->compress_gzip && !CFW_HAVE_ZLIB) {
+        return CFW_ERROR_UNAVAILABLE;
     }
 
     memset(server, 0, sizeof(*server));

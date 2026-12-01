@@ -28,6 +28,7 @@ option(CFW_ENABLE_SANITIZERS "Enable address and undefined behavior sanitizers" 
 option(CFW_ENABLE_TSAN "Enable the ThreadSanitizer data-race detector" OFF)
 option(CFW_ENABLE_HARDENING "Enable available platform hardening flags" ON)
 option(CFW_ENABLE_TLS "Build the optional OpenSSL-backed TLS module (ADR 0057)" OFF)
+option(CFW_ENABLE_ZLIB "Build the optional zlib-backed response compression module (ADR 0119)" OFF)
 option(CFW_ENABLE_FUZZING "Build coverage-guided fuzz targets (ADR 0077)" OFF)
 option(CFW_ENABLE_IOURING "Build the opt-in io_uring pollset backend (ADR 0091, Linux only)" OFF)
 
@@ -66,6 +67,14 @@ if(CFW_ENABLE_TLS)
     set(CFW_HAVE_TLS 1)
 endif()
 
+set(CFW_HAVE_ZLIB 0)
+if(CFW_ENABLE_ZLIB)
+    # zlib is ubiquitous and permissive-licensed (ADR 0119); the
+    # default build stays dependency-free.
+    find_package(ZLIB REQUIRED)
+    set(CFW_HAVE_ZLIB 1)
+endif()
+
 configure_file(
     cmake/cfw_config.h.in
     "${CMAKE_CURRENT_BINARY_DIR}/include/cfw/cfw_config.h"
@@ -77,6 +86,7 @@ set(CFW_SOURCES
     src/cfw/buffer.c
     src/cfw/checked_arithmetic.c
     src/cfw/codec.c
+    src/cfw/compress.c
     src/cfw/config.c
     src/cfw/cookie.c
     src/cfw/csrf.c
@@ -178,6 +188,10 @@ endif()
 
 if(CFW_HAVE_TLS)
     target_link_libraries(cfw PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+if(CFW_HAVE_ZLIB)
+    target_link_libraries(cfw PUBLIC ZLIB::ZLIB)
 endif()
 
 if(CFW_BUILD_SHARED)

@@ -51,12 +51,14 @@ if(CFW_HAVE_TLS)
 endif()
 
 add_executable(cfw_unit_tests
+    ../src/cfw/compress.c
     ../src/cfw/net.c
     ../src/cfw/pollset.c
     unit/test_arena.c
     unit/test_buffer.c
     unit/test_checked_arithmetic.c
     unit/test_codec.c
+    unit/test_compress.c
     unit/test_config.c
     unit/test_cookie.c
     unit/test_csrf.c
