@@ -89,6 +89,8 @@ add_executable(cfw_unit_tests
     unit/test_platform.c
     unit/test_pollset.c
     unit/test_prop_codec.c
+    unit/test_prop_hpack.c
+    unit/test_prop_parse.c
     unit/test_proxy.c
     unit/test_query.c
     unit/test_ratelimit.c

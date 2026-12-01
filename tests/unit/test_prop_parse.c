@@ -1,0 +1,276 @@
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+
+/* Property tests for the URI/query decoders: a seeded splitmix64
+ * generator produces structured inputs and asserts decode invariants
+ * (identity on escape-free input, exact percent-expansion, query
+ * pair splitting). Deterministic seeds print seed/iteration on
+ * mismatch. See docs/testing-roadmap.md. */
+
+#include <cfw/cfw.h>
+
+#include "test_harness.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define CFW_PROP_SEEDS 8
+#define CFW_PROP_ITERS 256
+#define CFW_PROP_MAX_LEN 200
+
+typedef struct {
+    uint64_t state;
+} cfw_test_prng_t;
+
+static uint64_t cfw_test_prng_next(cfw_test_prng_t *p)
+{
+    uint64_t z;
+    p->state += UINT64_C(0x9E3779B97F4A7C15);
+    z = p->state;
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31);
+}
+
+static size_t cfw_test_prng_below(cfw_test_prng_t *p, size_t bound)
+{
+    return (size_t)(cfw_test_prng_next(p) % (uint64_t)bound);
+}
+
+/* Printable ASCII except '%' (0x25), which starts an escape. */
+static int cfw_test_safe_byte(unsigned char c)
+{
+    return c >= 0x21 && c <= 0x7E && c != 0x25;
+}
+
+static void cfw_test_prng_safe_string(cfw_test_prng_t *p, char *out,
+                                      size_t *len)
+{
+    size_t n = cfw_test_prng_below(p, CFW_PROP_MAX_LEN + 1);
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)cfw_test_prng_next(p);
+        if (cfw_test_safe_byte(c)) {
+            out[i++] = (char)c;
+        }
+    }
+    out[i] = '\0';
+    *len = i;
+}
+
+static int test_prop_uri_identity(void)
+{
+    /* Escape-free input must decode to itself, NUL-terminated. */
+    char src[CFW_PROP_MAX_LEN + 1];
+    char dst[CFW_PROP_MAX_LEN + 2];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        size_t len = 0;
+        rng.state = UINT64_C(0x1D3C0DE) + seed_i * UINT64_C(0x9E3779B1);
+        for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
+            size_t out_len = 0;
+            cfw_test_prng_safe_string(&rng, src, &len);
+            memset(dst, 0xEE, sizeof(dst));
+            CFW_TEST_ASSERT_EQ(cfw_uri_decode(src, len, dst,
+                                              sizeof(dst), &out_len,
+                                              0),
+                               CFW_OK);
+            if (out_len != len || memcmp(src, dst, len) != 0 ||
+                dst[len] != '\0') {
+                fprintf(stderr, "prop uri-identity mismatch seed=%zu "
+                        "iter=%zu len=%zu out_len=%zu\n",
+                        seed_i, iter, len, out_len);
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
+static int test_prop_uri_percent_expansion(void)
+{
+    /* Inputs mixing literal safe bytes and valid %HH escapes must
+     * decode to exactly the expanded byte stream. */
+    static const char hexd[] = "0123456789abcdefABCDEF";
+    char src[3 * CFW_PROP_MAX_LEN + 1];
+    unsigned char expected[CFW_PROP_MAX_LEN + 1];
+    char dst[CFW_PROP_MAX_LEN + 2];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0x9E37) + seed_i * UINT64_C(0x100000001B3);
+        for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
+            size_t slen = 0, elen = 0, out_len = 0;
+            /* Emit up to CFW_PROP_MAX_LEN output bytes worth of
+             * tokens; escapes count as one output byte. */
+            while (elen < CFW_PROP_MAX_LEN) {
+                if (cfw_test_prng_below(&rng, 4) == 0) {
+                    src[slen++] = '%';
+                    src[slen++] = hexd[cfw_test_prng_below(&rng, 22)];
+                    src[slen++] = hexd[cfw_test_prng_below(&rng, 22)];
+                    /* Decode the two hex chars we just emitted. */
+                    {
+                        unsigned hi = (unsigned)(src[slen - 2] <= '9'
+                            ? src[slen - 2] - '0'
+                            : (src[slen - 2] | 32) - 'a' + 10);
+                        unsigned lo = (unsigned)(src[slen - 1] <= '9'
+                            ? src[slen - 1] - '0'
+                            : (src[slen - 1] | 32) - 'a' + 10);
+                        expected[elen++] = (unsigned char)((hi << 4) | lo);
+                    }
+                } else {
+                    char c;
+                    do {
+                        c = (char)cfw_test_prng_next(&rng);
+                    } while (!cfw_test_safe_byte((unsigned char)c));
+                    src[slen++] = c;
+                    expected[elen++] = (unsigned char)c;
+                }
+            }
+            src[slen] = '\0';
+            memset(dst, 0xEE, sizeof(dst));
+            CFW_TEST_ASSERT_EQ(cfw_uri_decode(src, slen, dst,
+                                              sizeof(dst), &out_len,
+                                              0),
+                               CFW_OK);
+            if (out_len != elen || memcmp(expected, dst, elen) != 0 ||
+                dst[elen] != '\0') {
+                fprintf(stderr, "prop uri-pct mismatch seed=%zu "
+                        "iter=%zu slen=%zu elen=%zu out_len=%zu\n",
+                        seed_i, iter, slen, elen, out_len);
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
+static int test_prop_query_identity_pairs(void)
+{
+    /* Escape-free "n=v&n=v" queries must split into exactly the
+     * generated pairs with verbatim names/values. */
+    char query[8 * CFW_PROP_MAX_LEN + 16];
+    char scratch[8 * CFW_PROP_MAX_LEN + 32];
+    cfw_query_pair_t pairs[32];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0xC0FFEE11) + seed_i * UINT64_C(0x9E3779B1);
+        for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
+            cfw_strview_t q;
+            size_t count = 0, dropped = 0, pos = 0;
+            unsigned npairs = (unsigned)cfw_test_prng_below(&rng, 8);
+            cfw_status_t st;
+            unsigned pi;
+            int bad = 0;
+
+            query[0] = '\0';
+            for (pi = 0; pi < npairs; pi++) {
+                char name[CFW_PROP_MAX_LEN + 1], value[CFW_PROP_MAX_LEN + 1];
+                size_t nl, vl;
+                cfw_test_prng_safe_string(&rng, name, &nl);
+                cfw_test_prng_safe_string(&rng, value, &vl);
+                /* Keep the whole query well under the scratch bound. */
+                if (nl > 48) {
+                    nl = 48;
+                    name[nl] = '\0';
+                }
+                if (vl > 48) {
+                    vl = 48;
+                    value[vl] = '\0';
+                }
+                /* '=' and '&' must not appear inside components;
+                 * the safe alphabet already excludes only '%', so
+                 * strip them explicitly. */
+                {
+                    size_t i;
+                    for (i = 0; i < nl; i++) {
+                        if (name[i] == '=' || name[i] == '&' ||
+                            name[i] == '+') {
+                            name[i] = 'x';
+                        }
+                    }
+                    for (i = 0; i < vl; i++) {
+                        if (value[i] == '=' || value[i] == '&' ||
+                            value[i] == '+') {
+                            value[i] = 'y';
+                        }
+                    }
+                }
+                pos += (size_t)snprintf(query + pos,
+                                        sizeof(query) - pos, "%s%s%s",
+                                        pi ? "&" : "", name, "=");
+                memcpy(query + pos, value, vl);
+                pos += vl;
+                query[pos] = '\0';
+            }
+            q.data = query;
+            q.size = pos;
+            st = cfw_query_parse(&q, pairs, 32, scratch,
+                                 sizeof(scratch), &count, &dropped);
+            if (st != CFW_OK || count != npairs || dropped != 0) {
+                fprintf(stderr, "prop query split mismatch seed=%zu "
+                        "iter=%zu npairs=%u count=%zu st=%d\n",
+                        seed_i, iter, npairs, count, (int)st);
+                failures++;
+                break;
+            }
+            /* Verify each pair's bytes equal the generated
+             * components (decode is identity without '%'). */
+            {
+                size_t off = 0;
+                for (pi = 0; pi < npairs && !bad; pi++) {
+                    const char *amp = strchr(query + off, '&');
+                    size_t seglen = amp ? (size_t)(amp - (query + off))
+                                        : strlen(query + off);
+                    const char *eq = memchr(query + off, '=', seglen);
+                    size_t nl2, vl2;
+                    if (eq == NULL) {
+                        bad = 1;
+                        break;
+                    }
+                    nl2 = (size_t)(eq - (query + off));
+                    vl2 = seglen - nl2 - 1;
+                    if (pairs[pi].name.size != nl2 ||
+                        memcmp(pairs[pi].name.data, query + off, nl2) ||
+                        pairs[pi].value.size != vl2 ||
+                        memcmp(pairs[pi].value.data, eq + 1, vl2)) {
+                        bad = 1;
+                    }
+                    off += seglen + (amp ? 1 : 0);
+                }
+            }
+            if (bad) {
+                unsigned dj;
+                fprintf(stderr, "prop query pair bytes mismatch "
+                        "seed=%zu iter=%zu q=[%s] count=%zu\n",
+                        seed_i, iter, query, count);
+                for (dj = 0; dj < count && dj < 8; dj++) {
+                    fprintf(stderr, "  pair%u name=[%.*s] value=[%.*s]\n",
+                            dj, (int)pairs[dj].name.size,
+                            pairs[dj].name.data ? pairs[dj].name.data : "",
+                            (int)pairs[dj].value.size,
+                            pairs[dj].value.data ? pairs[dj].value.data : "");
+                }
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
+const cfw_test_case cfw_test_prop_parse_cases[] = {
+    {"prop_uri_identity", test_prop_uri_identity},
+    {"prop_uri_percent_expansion", test_prop_uri_percent_expansion},
+    {"prop_query_identity_pairs", test_prop_query_identity_pairs},
+    {NULL, NULL},
+};
