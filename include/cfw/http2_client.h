@@ -192,7 +192,11 @@ CFW_API int cfw_http2_client_conn_peer_settings(
  * (regular fields only — pseudo-header-looking names are the
  * caller's responsibility and are encoded in array order), split
  * into HEADERS + CONTINUATION frames at the peer's
- * SETTINGS_MAX_FRAME_SIZE. end_stream marks the request complete;
+ * SETTINGS_MAX_FRAME_SIZE. Field names must already be lowercase —
+ * HTTP/2 requires it on the wire (RFC 9113 section 8.2.1) and this
+ * low-level entry point does not rewrite them; the higher-level
+ * cfw_http2_client_t request API lowercases caller headers for you.
+ * end_stream marks the request complete;
  * a body may still be sent via send_data only while end_stream was
  * not set. method must be a known cfw_http_method_t value.
  *
@@ -379,7 +383,8 @@ typedef struct cfw_http2_client_request {
      * "proxy-connection", "transfer-encoding", "upgrade", "te",
      * "trailer", "expect", and any name beginning with ':' are
      * rejected by perform. content-length is generated automatically
-     * for buffered bodies. */
+     * for buffered bodies. Field names may use any casing; the client
+     * lowercases them for the wire (RFC 9113 section 8.2.1). */
     const cfw_http_header_t *headers;
     size_t header_count;
     /* Optional buffered request body; body_size bytes are sent as
