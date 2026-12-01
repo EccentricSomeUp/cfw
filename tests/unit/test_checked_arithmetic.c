@@ -202,6 +202,11 @@ static int test_checked_i64_success_and_boundaries(void)
     CFW_TEST_ASSERT_EQ(r, 0);
     CFW_TEST_ASSERT_EQ(cfw_checked_mul_i64(-1, -1, &r), CFW_OK);
     CFW_TEST_ASSERT_EQ(r, 1);
+    /* a == INT64_MAX / b exactly: the product fits and must succeed. */
+    CFW_TEST_ASSERT_EQ(cfw_checked_mul_i64(INT64_MAX / 2, 2, &r), CFW_OK);
+    CFW_TEST_ASSERT_EQ(r, INT64_MAX - 1);
+    CFW_TEST_ASSERT_EQ(cfw_checked_mul_i64(INT64_MIN / 2, 2, &r), CFW_OK);
+    CFW_TEST_ASSERT_EQ(r, INT64_MIN);
     return 0;
 }
 

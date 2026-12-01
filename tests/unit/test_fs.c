@@ -291,6 +291,8 @@ static int test_fs_file_fstat_seek(void)
     }
 
     CFW_TEST_ASSERT_EQ(cfw_file_open(&fh, path), CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_file_fstat(&fh, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
     CFW_TEST_ASSERT_EQ(cfw_file_fstat(&fh, &st), CFW_OK);
     CFW_TEST_ASSERT_EQ(st.size, sizeof(payload) - 1);
     CFW_TEST_ASSERT_TRUE(st.mtime_seconds > 0);

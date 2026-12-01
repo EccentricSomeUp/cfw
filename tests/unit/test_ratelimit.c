@@ -226,6 +226,12 @@ static int test_ratelimit_arguments(void)
         bad.refill_tokens_per_sec = 1000001;
         CFW_TEST_ASSERT_EQ(cfw_ratelimit_create(&bad, &rl),
                            CFW_ERROR_INVALID_ARGUMENT);
+        /* Exactly CFW_RL_MAX_RATE (1000000) is still valid. */
+        bad = opts;
+        bad.refill_tokens_per_sec = 1000000;
+        CFW_TEST_ASSERT_EQ(cfw_ratelimit_create(&bad, &rl), CFW_OK);
+        cfw_ratelimit_destroy(rl);
+        rl = NULL;
     }
 
     cfw_ratelimit_destroy(rl);

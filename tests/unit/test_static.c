@@ -842,7 +842,7 @@ static int test_static_range_requests(void)
     {
         static const char *const ignored[] = {
             "bytes=5-3", "bytes=0-1,3-4", "items=0-1",
-            "bytes=abc", "bytes=", "bytes=1-2-3",
+            "bytes=abc", "bytes=", "bytes=1-2-3", "bytes=1x2",
         };
         size_t i;
         for (i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {

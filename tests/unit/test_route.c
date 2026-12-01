@@ -87,12 +87,35 @@ static int test_route_basic_match(void)
                            CFW_ERROR_INVALID_ARGUMENT);
     }
 
-    /* Method mismatch → no match. */
+    /* Method mismatch → no match, but allowed_methods records the
+     * methods the path does serve. GET routes implicitly allow HEAD
+     * via the fallback; other methods do not. */
     path = cfw_test_sv("/users");
     CFW_TEST_ASSERT_EQ(cfw_router_match(&router, CFW_HTTP_METHOD_DELETE,
                                         &path, NULL, 0, &match),
                        CFW_OK);
     CFW_TEST_ASSERT_TRUE(match.route == NULL);
+    CFW_TEST_ASSERT_TRUE(
+        (match.allowed_methods & (1u << CFW_HTTP_METHOD_GET)) != 0);
+    CFW_TEST_ASSERT_TRUE(
+        (match.allowed_methods & (1u << CFW_HTTP_METHOD_HEAD)) != 0);
+
+    {
+        const cfw_route_t *route_post;
+        CFW_TEST_ASSERT_EQ(cfw_test_router_add(
+                               &router, CFW_HTTP_METHOD_POST, "/submit",
+                               user_a, &route_post),
+                           CFW_OK);
+        path = cfw_test_sv("/submit");
+        CFW_TEST_ASSERT_EQ(cfw_router_match(&router, CFW_HTTP_METHOD_DELETE,
+                                            &path, NULL, 0, &match),
+                           CFW_OK);
+        CFW_TEST_ASSERT_TRUE(match.route == NULL);
+        CFW_TEST_ASSERT_TRUE(
+            (match.allowed_methods & (1u << CFW_HTTP_METHOD_POST)) != 0);
+        CFW_TEST_ASSERT_TRUE(
+            (match.allowed_methods & (1u << CFW_HTTP_METHOD_HEAD)) == 0);
+    }
 
     /* Trailing slash is a different resource. */
     path = cfw_test_sv("/users/");

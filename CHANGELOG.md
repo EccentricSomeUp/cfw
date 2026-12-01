@@ -39,6 +39,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `http2_frame.c`, `multipart.c`, `uri.c`, and `cookie.c` with
   per-file unit-filter maps in `tools/mutation/cfw_mutate.py`; the
   nightly `mutation` CI job now samples all ten parser/dispatch files.
+- `tools/mutation/cfw_mutate.py` now repairs `&&`/`||` mutants that
+  would trip `-Werror=parentheses` by parenthesizing the tighter
+  `&&` runs exactly as GCC suggests, converting former "invalid"
+  build failures into real kill/survive verdicts.
 
 ### Fixed
 
@@ -64,6 +68,16 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   cookie set/clear `written` out-params asserted nonzero. Three
   sampled mutants proved result-equivalent (masked `put_u64` loop
   bound, one-byte OOB read in the Content-Type essence scan).
+- Third surviving-mutant batch (`route.c`, `static.c`, `buffer.c`,
+  `arena.c`, `checked_arithmetic.c`, `time.c`, `ratelimit.c`,
+  `error_response.c`, `status.c`, `fs.c`, `random.c`): GET→HEAD
+  `allowed_methods` fallback, `bytes=1x2` malformed-Range rejection,
+  exact `INT64_MAX/2 * 2` and `INT64_MIN/2 * 2` multiply boundaries,
+  `CFW_RL_MAX_RATE` acceptance, single-NULL `cfw_duration_sub` /
+  `cfw_timepoint_compare` / `cfw_file_fstat` rejection are now
+  pinned. Nineteen sampled mutants proved result-equivalent
+  (platform `#if` branches, defensive stat/clock checks, loop-bound
+  one-byte over-reads, unobservable capacity choices).
 
 ## [1.6.1] - 2026-12-01
 

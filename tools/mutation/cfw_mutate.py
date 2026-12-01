@@ -176,6 +176,251 @@ def mutation_sites(text):
     return chosen
 
 
+# --- logical-operator repair -------------------------------------------
+# Mutating && <-> || inside a chain of the other operator produces
+# unparenthesized mixing (a && b || c) that -Werror=parentheses
+# rejects, hiding the mutant as "invalid". GCC's own suggestion is to
+# parenthesize each && run inside the || expression; we apply the same
+# rewrite so the mutant still compiles and exercises real semantics.
+
+_EXPR_STOP_KEYWORDS = {
+    "return", "case", "goto", "break", "continue", "do", "else",
+    "if", "for", "while", "switch",
+}
+
+
+def _skip_mask(text):
+    mask = bytearray(len(text))
+    for m in SKIP_RE.finditer(text):
+        mask[m.start():m.end()] = b"\x01" * (m.end() - m.start())
+    return mask
+
+
+def _depth_map(text, mask):
+    """depth[i] = bracket nesting depth before char i. Brackets inside
+    comments/strings (masked) do not count. Openers record the outer
+    depth, closers record the interior depth."""
+    depth = [0] * (len(text) + 1)
+    d = 0
+    for i, ch in enumerate(text):
+        depth[i] = d
+        if mask[i]:
+            continue
+        if ch in "([{":
+            d += 1
+        elif ch in ")]}":
+            d -= 1
+    depth[len(text)] = d
+    return depth
+
+
+def _is_ident_start(ch):
+    return ch.isalpha() or ch == "_"
+
+
+def _is_ident_char(ch):
+    return ch.isalnum() or ch == "_"
+
+
+def _lone_equals(text, mask, i):
+    """True when text[i] == '=' is an assignment, not part of ==, !=,
+    <=, >=, +=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=."""
+    if text[i] != "=" or mask[i]:
+        return False
+    p = text[i - 1] if i > 0 else " "
+    q = text[i + 1] if i + 1 < len(text) else " "
+    return p not in "=!<>+-*/%&|^" and q != "="
+
+
+def _keyword_at(text, mask, i, end):
+    """If an identifier starts at i, return (word, word_end); else None."""
+    if mask[i] or not _is_ident_start(text[i]):
+        return None
+    j = i
+    while j < end and not mask[j] and _is_ident_char(text[j]):
+        j += 1
+    return text[i:j], j
+
+
+def _boundary_in_gap(text, mask, depth, dd, a, b):
+    """True when a hard expression boundary (statement delimiter,
+    assignment, ternary, enclosing bracket, or statement keyword)
+    sits between logical operators at offsets a and b."""
+    j = a
+    while j < b:
+        if mask[j]:
+            j += 1
+            continue
+        dj = depth[j]
+        c = text[j]
+        if dj == dd:
+            if c in ";,?:)]}":
+                return True
+            if c == "=" and _lone_equals(text, mask, j):
+                return True
+            if c in "([{":
+                j += 1  # operand-internal nested opener
+                continue
+            kw = _keyword_at(text, mask, j, b)
+            if kw is not None:
+                if kw[0] in _EXPR_STOP_KEYWORDS:
+                    return True
+                j = kw[1]
+                continue
+        elif dj == dd - 1 and c in "([{":
+            return True  # opener of our own expression level
+        elif dj < dd and c in ")]}":
+            return True  # closer of an enclosing level
+        elif dj < dd - 1:
+            return True  # outside the enclosing expression entirely
+        j += 1
+    return False
+
+
+def _extent_edge_left(text, mask, depth, dd, pos):
+    """Scan left from pos for the start boundary of the logical
+    expression; returns the offset just past it."""
+    i = pos - 1
+    n = len(text)
+    while i >= 0:
+        if mask[i]:
+            i -= 1
+            continue
+        dj = depth[i]
+        c = text[i]
+        if dj == dd:
+            if c in ";,?:)]}":
+                return i + 1
+            if c == "=" and _lone_equals(text, mask, i):
+                return i + 1
+            if _is_ident_char(c):
+                # Scanning left, i is inside or at the end of an
+                # identifier; find its start and check the word.
+                ws = i
+                while ws > 0 and not mask[ws - 1] and \
+                        _is_ident_char(text[ws - 1]):
+                    ws -= 1
+                word = text[ws:i + 1]
+                if word in _EXPR_STOP_KEYWORDS:
+                    return i + 1
+                i = ws - 1
+                continue
+        elif dj == dd - 1 and c in "([{":
+            return i + 1
+        elif dj < dd - 1:
+            return i + 1
+        i -= 1
+    return 0
+
+
+def _extent_edge_right(text, mask, depth, dd, pos):
+    """Scan right from pos for the end boundary of the logical
+    expression; returns the offset of the boundary char."""
+    i = pos
+    n = len(text)
+    while i < n:
+        if mask[i]:
+            i += 1
+            continue
+        dj = depth[i]
+        c = text[i]
+        if dj == dd:
+            if c in ";,?:)]}":
+                return i
+            if c == "=" and _lone_equals(text, mask, i):
+                return i
+            kw = _keyword_at(text, mask, i, n)
+            if kw is not None:
+                if kw[0] in _EXPR_STOP_KEYWORDS:
+                    return i
+                i = kw[1]
+                continue
+        elif dj == dd - 1 and c in "([{":
+            return i
+        elif dj < dd - 1:
+            return i
+        i += 1
+    return n
+
+
+def repair_logic_parens(text, mut_off):
+    """If the mutation at mut_off created unparenthesized && / ||
+    mixing, wrap each maximal && run inside the enclosing logical
+    expression in parentheses (GCC's -Wparentheses fix). Returns the
+    possibly-rewritten text."""
+    if not (text.startswith("&&", mut_off) or
+            text.startswith("||", mut_off)):
+        return text
+    mask = _skip_mask(text)
+    depth = _depth_map(text, mask)
+    dd = depth[mut_off]
+    n = len(text)
+
+    toks = []
+    i = 0
+    while i < n - 1:
+        if not mask[i] and depth[i] == dd and \
+                text[i] in "&|" and text[i + 1] == text[i] and \
+                (i == 0 or text[i - 1] != text[i]) and \
+                (i + 2 >= n or text[i + 2] != text[i]):
+            toks.append((i, text[i:i + 2]))
+            i += 2
+            continue
+        i += 1
+    if not toks:
+        return text
+    midx = next((k for k, (p, _) in enumerate(toks) if p == mut_off),
+                None)
+    if midx is None:
+        return text
+
+    lo = midx
+    while lo > 0 and not _boundary_in_gap(
+            text, mask, depth, dd, toks[lo - 1][0], toks[lo][0]):
+        lo -= 1
+    hi = midx
+    while hi + 1 < len(toks) and not _boundary_in_gap(
+            text, mask, depth, dd, toks[hi][0], toks[hi + 1][0]):
+        hi += 1
+    seg = toks[lo:hi + 1]
+    if not any(op == "&&" for _, op in seg) or \
+            not any(op == "||" for _, op in seg):
+        return text
+
+    inserts = []
+    k = 0
+    while k < len(seg):
+        if seg[k][1] != "&&":
+            k += 1
+            continue
+        j = k
+        while j + 1 < len(seg) and seg[j + 1][1] == "&&":
+            j += 1
+        first = seg[k][0]
+        last_end = seg[j][0] + 2
+        if k > 0:
+            left_edge = seg[k - 1][0] + 2
+        else:
+            left_edge = _extent_edge_left(text, mask, depth, dd, first)
+        if j + 1 < len(seg):
+            right_edge = seg[j + 1][0]
+        else:
+            right_edge = _extent_edge_right(text, mask, depth, dd,
+                                            last_end)
+        l = left_edge
+        while l < first and text[l] in " \t\n":
+            l += 1
+        r = right_edge
+        while r > last_end and text[r - 1] in " \t\n":
+            r -= 1
+        inserts.append((l, "("))
+        inserts.append((r, ")"))
+        k = j + 1
+    for pos, ch in sorted(inserts, key=lambda t: t[0], reverse=True):
+        text = text[:pos] + ch + text[pos:]
+    return text
+
+
 def build_and_test(build_dir, filters, timeout):
     """Incremental build + filtered unit run. Returns
     'killed' | 'survived' | 'invalid' | 'timeout'."""
@@ -256,6 +501,8 @@ def main():
         for idx, (off, old, new) in enumerate(sites, 1):
             line = text.count("\n", 0, off) + 1
             mutated = text[:off] + new + text[off + len(old):]
+            if old in ("&&", "||") or new in ("&&", "||"):
+                mutated = repair_logic_parens(mutated, off)
             label = f"{rel}:{line} {old}->{new}"
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(mutated)

@@ -284,6 +284,20 @@ static int test_time_null_output_args(void)
                        CFW_ERROR_INVALID_ARGUMENT);
     CFW_TEST_ASSERT_EQ(cfw_deadline_from_now(NULL, dur),
                        CFW_ERROR_INVALID_ARGUMENT);
+
+    /* Single NULL operand must be rejected before dereference. */
+    {
+        cfw_duration_t out;
+        int comparison = 0;
+        CFW_TEST_ASSERT_EQ(cfw_duration_sub(NULL, &dur2, &out),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        CFW_TEST_ASSERT_EQ(cfw_duration_sub(&dur, NULL, &out),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        CFW_TEST_ASSERT_EQ(cfw_timepoint_compare(NULL, &tp, &comparison),
+                           CFW_ERROR_INVALID_ARGUMENT);
+        CFW_TEST_ASSERT_EQ(cfw_timepoint_compare(&tp, NULL, &comparison),
+                           CFW_ERROR_INVALID_ARGUMENT);
+    }
     return 0;
 }
 
