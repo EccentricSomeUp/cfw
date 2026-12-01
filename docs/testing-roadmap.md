@@ -206,16 +206,19 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
 
 Already listed in `docs/long-term-vision.md`; make it concrete.
 
-- **Virtual clock + virtual network harness.** Deterministic scheduler where
-  every timeout race is testable by construction. Fuzz the scheduler seed to
-  enumerate interleavings of accept/read/timeout/shutdown — turning "we
-  tested shutdown once" into "we tested ~10⁶ shutdown orderings."
-- *Partially landed:* `src/cfw/private/time_hook.h` provides a
+- **Virtual clock + virtual network harness.** *Design proposed:*
+  ADR 0121 specifies a test-only `tests/sim/` harness — VirtualClock
+  on the existing `cfw_time_set_now_hook` seam, VirtualNet byte
+  channels behind `cfw_http1_transport_t`, and a seedable scheduler
+  that enumerates interleavings — phased from `cfw_http1_conn`
+  (Phase A) through `cfw_server_t` (Phase B). *Partially landed:*
+  `src/cfw/private/time_hook.h` provides a
   symbol-hidden `cfw_time_set_now_hook` seam and
   `tests/unit/test_vclock.c` exercises request-timeout,
   keep-alive-timeout, and repeated deadline advancement
   deterministically over real loopback sockets. The virtual *network*
-  scheduler and interleaving fuzzing remain open.
+  scheduler and interleaving fuzzing remain open pending ADR 0121
+  acceptance.
 - This is how graceful-shutdown, fd-leak, and cancellation logic gets real
   confidence without flaky timing tests.
 

@@ -10,6 +10,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ## [Unreleased]
 
+### Added
+
+- ADR 0121 (proposed): deterministic simulation harness — a
+  test-only virtual clock, virtual network, and seeded scheduler
+  under `tests/sim/`, phased from `cfw_http1_conn` to `cfw_server_t`.
+
 ### Fixed
 
 - `cfw_http_version_parse` no longer reads past the token when the
