@@ -554,10 +554,27 @@ def complete_prefix(data):
     return data[:end]
 
 
+def _dedup_send_window(tokens):
+    """Collapse consecutive identical SEND_WINDOW events.
+
+    cfw_http2_conn coalesces window-update notifications (one pending
+    event per stream until popped) while python-h2 emits one per
+    WINDOW_UPDATE frame; consecutive duplicates carry no extra signal.
+    """
+    out = []
+    for t in tokens:
+        if t[0] == "SEND_WINDOW" and out and out[-1] == t:
+            continue
+        out.append(t)
+    return tuple(out)
+
+
 def signature_of(data, probe):
     fed = complete_prefix(data)
     (ct, cout), cs = cfw_signature(fed, probe)
     (pt, pout), pf = py_signature(fed)
+    ct = _dedup_send_window(ct)
+    pt = _dedup_send_window(pt)
     # Fold fatal markers: cfw 'error'/'closed' status and py exception
     # both mean connection-level rejection.
     cfw_fatal = ("FATAL",) in ct or cs in ("error", "closed")

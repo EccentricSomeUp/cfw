@@ -37,6 +37,9 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   - GOAWAY `last_stream_id` reports the highest stream actually seen
     instead of the 2^31-1 sentinel, and no GOAWAY is emitted when the
     connection preface itself fails.
+  - A SETTINGS ACK is accepted as the client's first frame — the
+    server's SETTINGS always precedes it on the wire, so the ACK is
+    legitimate (previously rejected as a protocol error).
   - `cfw_http2_conn_next_event` no longer strands pending events
     (e.g. connection-level `SEND_WINDOW`) queued during the final
     pump — they are surfaced before WOULDBLOCK is returned.

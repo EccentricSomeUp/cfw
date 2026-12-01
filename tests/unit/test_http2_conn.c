@@ -1576,6 +1576,42 @@ static int test_h2_conn_window_update_edges(void)
     return 0;
 }
 
+/* A SETTINGS ACK may legally be the client's first frame (the
+ * server's SETTINGS always precedes it on the wire); it satisfies
+ * the first-frame-must-be-SETTINGS rule. */
+static int test_h2_conn_first_frame_settings_ack(void)
+{
+    cfw_fd_t pair[2];
+    cfw_http2_conn_t conn;
+    cfw_http2_conn_options_t opts;
+    unsigned char buf[128];
+    size_t m = 0;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.max_out_size = 65536;
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_setup(pair, &conn, &opts), CFW_OK);
+    memcpy(buf, cfw_test_h2_preface, 24);
+    m = 24;
+    m += cfw_test_h2_frame(buf + m, CFW_H2_FRAME_SETTINGS,
+                           CFW_H2_FLAG_ACK, 0, NULL, 0);
+    cfw_test_h2_send_all(&pair[0], buf, m);
+    /* The ACK produces no event; verify the conn is still usable by
+     * sending a valid request. */
+    {
+        unsigned char wire[128];
+        size_t n = cfw_test_h2_frame(
+            wire, CFW_H2_FRAME_HEADERS,
+            CFW_H2_FLAG_END_HEADERS | CFW_H2_FLAG_END_STREAM, 1,
+            cfw_test_h2_headers_block,
+            sizeof(cfw_test_h2_headers_block));
+        cfw_test_h2_send_all(&pair[0], wire, n);
+    }
+    CFW_TEST_ASSERT_TRUE(
+        cfw_test_h2_await_kind(&conn, CFW_H2_EV_HEADERS));
+    cfw_test_h2_teardown(pair, &conn);
+    return 0;
+}
+
 /* GOAWAY error-code selection and the no-GOAWAY preface policy. */
 static int test_h2_conn_goaway_codes(void)
 {
@@ -1710,5 +1746,7 @@ const cfw_test_case cfw_test_http2_conn_cases[] = {
     {"h2_conn_header_field_rules", test_h2_conn_header_field_rules},
     {"h2_conn_window_update_edges", test_h2_conn_window_update_edges},
     {"h2_conn_goaway_codes", test_h2_conn_goaway_codes},
+    {"h2_conn_first_frame_settings_ack",
+     test_h2_conn_first_frame_settings_ack},
     {NULL, NULL},
 };

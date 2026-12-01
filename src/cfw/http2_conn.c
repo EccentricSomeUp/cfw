@@ -727,6 +727,11 @@ static cfw_status_t cfw_h2_conn_handle_frame(cfw_http2_conn_t *conn,
             if (len != 0) {
                 return cfw_h2_conn_protocol_error(conn);
             }
+            /* An ACK may legally be the client's first frame; it
+             * still satisfies the first-frame-must-be-SETTINGS rule. */
+            if (conn->state == CFW_H2_STATE_FIRST_FRAME) {
+                conn->state = CFW_H2_STATE_OPEN;
+            }
             return CFW_ERROR_WOULDBLOCK;
         }
         if (!cfw_h2_frame_settings_payload_valid(f)) {
@@ -1221,10 +1226,12 @@ static cfw_status_t cfw_h2_conn_pump(cfw_http2_conn_t *conn)
             }
             return CFW_ERROR_WOULDBLOCK;
         }
-        /* Enforce the first-frame-must-be-SETTINGS rule. */
+        /* Enforce the first-frame-must-be-SETTINGS rule. A SETTINGS
+         * ACK is acceptable: the server's SETTINGS is always the
+         * first frame on the wire, so a client ACK as its first
+         * frame is legitimate (RFC 9113 3.5). */
         if (conn->state == CFW_H2_STATE_FIRST_FRAME &&
-            (f.type != CFW_H2_FRAME_SETTINGS ||
-             (f.flags & CFW_H2_FLAG_ACK) != 0 || f.stream_id != 0)) {
+            (f.type != CFW_H2_FRAME_SETTINGS || f.stream_id != 0)) {
             return cfw_h2_conn_fail(conn, CFW_H2_ERR_PROTOCOL_ERROR,
                                     CFW_ERROR_INVALID_ARGUMENT);
         }
