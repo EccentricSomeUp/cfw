@@ -72,8 +72,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   dribble head, half-close, pipelined-then-abort, oversized heads,
   garbage bytes, connection-ceiling, dribble body, slowloris, and
   RST-during-response scenarios in `tests/integration/test_chaos.c`,
-  each with a liveness probe. Remaining: drop packets (needs a
-  fault-injecting transport or netem) and TLS-leg variants. EAGAIN
+  each with a liveness probe. TLS-leg variants landed as `chaos_tls_*`
+  cases: cleartext and binary garbage against a TLS listener, RST
+  mid-handshake/mid-request/during-response, and orderly
+  `close_notify` — they caught and now guard a real `SIGPIPE` crash
+  in `cfw_tls` record I/O. Remaining: kernel-level packet drop/reorder
+  (needs netem or a fault-injecting transport; the sim harness's
+  byte channels cannot express it since TCP is a stream). EAGAIN
   storms landed at the transport seam: `http1_conn_wouldblock_storm`
   injects scripted WOULDBLOCK reads/writes through
   `cfw_http1_transport_t` and also verifies the `close` hook fires

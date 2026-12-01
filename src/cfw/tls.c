@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
-#include <cfw/tls.h>
-
 #include "private/platform_detect.h"
+
+#include <cfw/tls.h>
 
 #if CFW_HAVE_TLS
 
@@ -18,6 +18,11 @@
     #include <stdint.h>
     #include <stdlib.h>
     #include <string.h>
+
+    #if !CFW_PLATFORM_WINDOWS
+        #include <pthread.h>
+        #include <signal.h>
+    #endif
 
 struct cfw_tls_ctx {
     SSL_CTX *ssl_ctx;
@@ -76,6 +81,36 @@ static cfw_status_t cfw_tls_map_error(cfw_tls_conn_t *conn, int ret)
         return CFW_ERROR_IO;
     }
 }
+
+#if !CFW_PLATFORM_WINDOWS
+/* OpenSSL's socket BIO performs bare send()/recv(): per-call flags
+ * like MSG_NOSIGNAL cannot reach it, so a peer reset during a TLS
+ * write would raise SIGPIPE and kill the process — the same hazard
+ * cfw_net_send suppresses for cleartext sockets. TLS record I/O goes
+ * through SSL_read/SSL_write/SSL_do_handshake, so the only portable
+ * fix is the process disposition: ignore SIGPIPE once, but only when
+ * the application has not installed its own handler (SIG_IGN or a
+ * custom handler is left alone — a custom handler still prevents
+ * termination). Windows has no SIGPIPE; Winsock reports the socket
+ * error instead. */
+static pthread_once_t cfw_tls_sigpipe_once = PTHREAD_ONCE_INIT;
+
+static void cfw_tls_ignore_sigpipe(void)
+{
+    struct sigaction sa;
+
+    if (sigaction(SIGPIPE, NULL, &sa) != 0) {
+        return;
+    }
+    if (sa.sa_handler != SIG_DFL) {
+        return;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGPIPE, &sa, NULL);
+}
+#endif /* !CFW_PLATFORM_WINDOWS */
 
 /* Encodes a NULL-terminated ALPN identifier list into the wire
  * format ([len][bytes] per entry, total <= 65535). Returns NULL with
@@ -178,6 +213,9 @@ cfw_status_t cfw_tls_ctx_create(const cfw_tls_ctx_options_t *options,
          options->role != CFW_TLS_CLIENT)) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
+#if !CFW_PLATFORM_WINDOWS
+    pthread_once(&cfw_tls_sigpipe_once, cfw_tls_ignore_sigpipe);
+#endif
     if (options->role == CFW_TLS_SERVER &&
         (options->cert_file == NULL || options->key_file == NULL)) {
         return CFW_ERROR_INVALID_ARGUMENT;

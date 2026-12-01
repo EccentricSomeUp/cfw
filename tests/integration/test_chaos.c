@@ -19,6 +19,7 @@
 
 #include <cfw/cfw.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,6 +37,9 @@ typedef struct {
     cfw_router_t router;
     cfw_dispatch_t dispatch;
     cfw_server_t server;
+#if CFW_HAVE_TLS
+    cfw_tls_ctx_t *tls_ctx;
+#endif
 } cfw_chaos_srv;
 
 static cfw_status_t cfw_chaos_ok_handler(cfw_request_t *req,
@@ -51,12 +55,14 @@ static cfw_status_t cfw_chaos_ok_handler(cfw_request_t *req,
 }
 
 static int cfw_chaos_setup_ex(cfw_chaos_srv *srv, size_t max_connections,
-                              int request_timeout_ms, int http2)
+                              int request_timeout_ms, int http2,
+                              int use_tls)
 {
     cfw_server_options_t options;
     cfw_dispatch_options_t doptions;
     cfw_strview_t pattern;
 
+    (void)use_tls; /* unused without TLS support */
     memset(srv, 0, sizeof(*srv));
     srv->arena = cfw_arena_create(65536);
     CFW_TEST_ASSERT_TRUE(srv->arena != NULL);
@@ -93,6 +99,25 @@ static int cfw_chaos_setup_ex(cfw_chaos_srv *srv, size_t max_connections,
     options.max_headers = 32;
     options.max_params = 16;
     options.http2 = http2;
+#if CFW_HAVE_TLS
+    if (use_tls) {
+        cfw_tls_ctx_options_t topts;
+        char cert[512];
+        char key[512];
+
+        memset(&topts, 0, sizeof(topts));
+        topts.role = CFW_TLS_SERVER;
+        snprintf(cert, sizeof(cert), "%s/server.crt",
+                 CFW_TEST_TLS_DIR);
+        snprintf(key, sizeof(key), "%s/server.key",
+                 CFW_TEST_TLS_DIR);
+        topts.cert_file = cert;
+        topts.key_file = key;
+        CFW_TEST_ASSERT_EQ(cfw_tls_ctx_create(&topts, &srv->tls_ctx),
+                           CFW_OK);
+        options.tls_ctx = srv->tls_ctx;
+    }
+#endif
     /* keep_alive stays disabled (zero) — chaos conns are one-shot. */
     cfw_duration_from_millis(request_timeout_ms,
                              &options.request_timeout);
@@ -104,12 +129,19 @@ static int cfw_chaos_setup_ex(cfw_chaos_srv *srv, size_t max_connections,
 static int cfw_chaos_setup(cfw_chaos_srv *srv, size_t max_connections,
                            int request_timeout_ms)
 {
-    return cfw_chaos_setup_ex(srv, max_connections, request_timeout_ms, 0);
+    return cfw_chaos_setup_ex(srv, max_connections, request_timeout_ms,
+                              0, 0);
 }
 
 static void cfw_chaos_teardown(cfw_chaos_srv *srv)
 {
     cfw_server_free(&srv->server);
+#if CFW_HAVE_TLS
+    if (srv->tls_ctx != NULL) {
+        cfw_tls_ctx_destroy(srv->tls_ctx);
+        srv->tls_ctx = NULL;
+    }
+#endif
     if (srv->arena != NULL) {
         cfw_arena_destroy(srv->arena);
     }
@@ -898,7 +930,7 @@ static int cfw_chaos_test_h2c_rst_after_upgrade(void)
     cfw_chaos_srv srv;
     cfw_fd_t client;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1, 0), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
     CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
                            &srv, &client,
@@ -926,7 +958,7 @@ static int cfw_chaos_test_h2c_body_rst_after_upgrade(void)
     cfw_chaos_srv srv;
     cfw_fd_t client;
 
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1, 0), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
     CFW_TEST_ASSERT_EQ(CFW_CHAOS_SEND_STR(
                            &srv, &client,
@@ -973,7 +1005,7 @@ static int cfw_chaos_test_h2c_early_preface_declined(void)
     CFW_TEST_ASSERT_TRUE(head_len + sizeof(h2_tail) <= sizeof(packet));
     memcpy(packet, head, head_len);
     memcpy(packet + head_len, h2_tail, sizeof(h2_tail));
-    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 1, 0), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
     CFW_TEST_ASSERT_EQ(cfw_chaos_send_all(&srv, &client, packet,
                                           head_len + sizeof(h2_tail)),
@@ -992,6 +1024,353 @@ static int cfw_chaos_test_h2c_early_preface_declined(void)
     cfw_chaos_teardown(&srv);
     return 0;
 }
+
+#if CFW_HAVE_TLS
+
+/* TLS chaos legs (testing roadmap: "TLS handshake/read/write failure
+ * legs"). The cleartext suite above proves the server survives bad
+ * bytes on the socket; these prove the same for the TLS transport
+ * seam — handshake failures, mid-handshake aborts, post-handshake
+ * read/write errors, and orderly close_notify — all against a real
+ * OpenSSL context and the test CA material. */
+
+/* Creates an unverified client context; chaos asserts server
+ * survival, not certificate policy. */
+static int cfw_chaos_tls_client_ctx(cfw_tls_ctx_t **ctx)
+{
+    cfw_tls_ctx_options_t opts;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.role = CFW_TLS_CLIENT;
+    return cfw_tls_ctx_create(&opts, ctx) == CFW_OK ? 0 : 1;
+}
+
+/* Drives the client-side handshake while stepping the server. */
+static int cfw_chaos_tls_handshake(cfw_chaos_srv *srv,
+                                   cfw_tls_conn_t *client)
+{
+    int i;
+
+    for (i = 0; i < 4000; i++) {
+        cfw_status_t st = cfw_tls_handshake(client);
+        if (st == CFW_OK) {
+            return cfw_tls_handshake_done(client) ? 0 : 1;
+        }
+        if (st != CFW_ERROR_WOULDBLOCK) {
+            return 1;
+        }
+        if (cfw_chaos_step(srv) != 0) {
+            return 1;
+        }
+    }
+    return 1;
+}
+
+/* Writes the full buffer over TLS, retrying WOULDBLOCK while
+ * stepping the server. */
+static int cfw_chaos_tls_write_all(cfw_chaos_srv *srv,
+                                   cfw_tls_conn_t *client,
+                                   const char *data)
+{
+    const unsigned char *bytes = (const unsigned char *)data;
+    size_t len = strlen(data);
+    size_t sent = 0;
+    int i;
+
+    for (i = 0; i < 4000 && sent < len; i++) {
+        size_t done = 0;
+        cfw_status_t st =
+            cfw_tls_write(client, bytes + sent, len - sent, &done);
+        if (st == CFW_OK) {
+            sent += done;
+        } else if (st != CFW_ERROR_WOULDBLOCK) {
+            return 1;
+        }
+        if (cfw_chaos_step(srv) != 0) {
+            return 1;
+        }
+    }
+    return sent != len;
+}
+
+/* Reads TLS plaintext until `needle` appears or the budget ends.
+ * Returns total bytes (>0), 0 on orderly close, -1 on error. */
+static intptr_t cfw_chaos_tls_read(cfw_chaos_srv *srv,
+                                   cfw_tls_conn_t *client,
+                                   char *buffer, size_t capacity,
+                                   const char *needle)
+{
+    size_t got = 0;
+    int i;
+
+    for (i = 0; i < 4000; i++) {
+        size_t done = 0;
+        cfw_status_t st = cfw_tls_read(client, buffer + got,
+                                       capacity - 1 - got, &done);
+        if (st == CFW_OK) {
+            if (done == 0) {
+                return got > 0 ? (intptr_t)got : 0;
+            }
+            got += done;
+            buffer[got] = '\0';
+            if (cfw_chaos_contains(buffer, got, needle)) {
+                return (intptr_t)got;
+            }
+        } else if (st != CFW_ERROR_WOULDBLOCK) {
+            return got > 0 ? (intptr_t)got : -1;
+        }
+        if (cfw_chaos_step(srv) != 0) {
+            return -1;
+        }
+    }
+    return got > 0 ? (intptr_t)got : -1;
+}
+
+/* Well-formed TLS request → 200 probe proving the server survived
+ * whatever fault the test injected. */
+static int cfw_chaos_tls_expect_ok(cfw_chaos_srv *srv)
+{
+    cfw_tls_ctx_t *cctx = NULL;
+    cfw_tls_conn_t *client = NULL;
+    cfw_fd_t raw;
+    char response[8192];
+    intptr_t n;
+    int rc = 1;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_client_ctx(&cctx), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(srv, &raw), 0);
+    CFW_TEST_ASSERT_EQ(cfw_tls_conn_create(cctx, cfw_fd_get(&raw),
+                                           &client),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_handshake(srv, client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_write_all(
+                           srv, client,
+                           "GET /ok HTTP/1.1\r\n"
+                           "Host: chaos\r\n\r\n"),
+                       0);
+    n = cfw_chaos_tls_read(srv, client, response,
+                           sizeof(response) - 1, "chaos-ok");
+    CFW_TEST_ASSERT_TRUE(n > 0);
+    response[n] = '\0';
+    if (cfw_chaos_contains(response, (size_t)n, "200 OK") &&
+        cfw_chaos_contains(response, (size_t)n, "chaos-ok")) {
+        rc = 0;
+    }
+    if (client != NULL) {
+        cfw_tls_conn_destroy(client);
+    }
+    cfw_fd_close(&raw);
+    cfw_tls_ctx_destroy(cctx);
+    return rc;
+}
+
+/* Opens a TLS client connection through handshake completion.
+ * On success the client conn and ctx out-params are caller-owned. */
+static int cfw_chaos_tls_connect(cfw_chaos_srv *srv, cfw_fd_t *raw,
+                                 cfw_tls_conn_t **client_out,
+                                 cfw_tls_ctx_t **ctx_out)
+{
+    cfw_tls_ctx_t *cctx = NULL;
+    cfw_tls_conn_t *client = NULL;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_client_ctx(&cctx), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(srv, raw), 0);
+    CFW_TEST_ASSERT_EQ(cfw_tls_conn_create(cctx, cfw_fd_get(raw),
+                                           &client),
+                       CFW_OK);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_handshake(srv, client), 0);
+    *client_out = client;
+    *ctx_out = cctx;
+    return 0;
+}
+
+/* Cleartext bytes against a TLS listener: the server-side handshake
+ * must fail cleanly (alert or close), never wedge the accept loop. */
+static int cfw_chaos_test_tls_plaintext_to_tls_port(void)
+{
+    static const char plain[] =
+        "GET /ok HTTP/1.1\r\nHost: chaos\r\n\r\n";
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+    char junk[256];
+    intptr_t n;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 0, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_send_all(&srv, &client, plain,
+                                          sizeof(plain) - 1),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 60), 0);
+    /* Whatever comes back (TLS alert, error response, orderly close,
+     * or a reset from unread bytes) the conn must be gone and the
+     * server alive — the TLS probe below is the pass signal. */
+    n = cfw_chaos_recv(&srv, &client, junk, sizeof(junk));
+    (void)n;
+    cfw_fd_close(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+/* Non-TLS binary garbage: same handshake-failure path. */
+static int cfw_chaos_test_tls_garbage_bytes(void)
+{
+    static const unsigned char junk[] = {
+        0x00, 0x01, 0x02, 0x03, 0xfe, 0xff, 0x16, 0x03,
+        0x01, 0x00, 0x00, 'n', 'o', 't', ' ', 't', 'l', 's'
+    };
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+    char junk2[256];
+    intptr_t n;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 0, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_send_all(&srv, &client, junk,
+                                          sizeof(junk)),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 60), 0);
+    n = cfw_chaos_recv(&srv, &client, junk2, sizeof(junk2));
+    (void)n;
+    cfw_fd_close(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+/* Partial TLS record then RST: the handshake must be abandoned
+ * without leaking the connection slot. */
+static int cfw_chaos_test_tls_rst_mid_handshake(void)
+{
+    static const unsigned char partial[] = {
+        0x16, 0x03, 0x01, 0x00, 0x2e, 0x01, 0x00, 0x00, 0x2a,
+        0x03, 0x03
+    };
+    cfw_chaos_srv srv;
+    cfw_fd_t client;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 0, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_connect(&srv, &client), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_send_all(&srv, &client, partial,
+                                          sizeof(partial)),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 20), 0);
+    cfw_chaos_rst(&client);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 60), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+/* RST after handshake with a partial HTTP request in flight: the
+ * TLS conn must be reaped on the socket error, not wedged. */
+static int cfw_chaos_test_tls_rst_mid_request(void)
+{
+    cfw_chaos_srv srv;
+    cfw_fd_t raw;
+    cfw_tls_conn_t *client = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 0, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_connect(&srv, &raw, &client,
+                                             &cctx),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_write_all(
+                           &srv, client,
+                           "POST /ok HTTP/1.1\r\n"
+                           "Host: chaos\r\n"
+                           "Content-Length: 4096\r\n\r\n"
+                           "partial-body"),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 20), 0);
+    /* Borrowed fd: destroy the TLS conn first, then RST the raw
+     * socket so the server sees the abort. */
+    cfw_tls_conn_destroy(client);
+    client = NULL;
+    cfw_chaos_rst(&raw);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 60), 0);
+    cfw_tls_ctx_destroy(cctx);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+/* RST while the TLS response may still be in flight: the server-side
+ * write must fail cleanly and the conn be reaped. */
+static int cfw_chaos_test_tls_rst_during_response(void)
+{
+    cfw_chaos_srv srv;
+    cfw_fd_t raw;
+    cfw_tls_conn_t *client = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 0, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_connect(&srv, &raw, &client,
+                                             &cctx),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_write_all(
+                           &srv, client,
+                           "GET /ok HTTP/1.1\r\n"
+                           "Host: chaos\r\n\r\n"),
+                       0);
+    /* Pump briefly so the server has the request but the client has
+     * not drained the response, then abort. */
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 15), 0);
+    cfw_tls_conn_destroy(client);
+    client = NULL;
+    cfw_chaos_rst(&raw);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 60), 0);
+    cfw_tls_ctx_destroy(cctx);
+    /* The probe below is the pass signal: the server must have
+     * survived the write-side abort. */
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+/* Orderly close_notify then socket close: the server must observe a
+ * clean TLS shutdown rather than a transport error. */
+static int cfw_chaos_test_tls_close_notify(void)
+{
+    cfw_chaos_srv srv;
+    cfw_fd_t raw;
+    cfw_tls_conn_t *client = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+    int i;
+
+    CFW_TEST_ASSERT_EQ(cfw_chaos_setup_ex(&srv, 8, 5000, 0, 1), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_connect(&srv, &raw, &client,
+                                             &cctx),
+                       0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_write_all(
+                           &srv, client,
+                           "GET /ok HTTP/1.1\r\n"
+                           "Host: chaos\r\n\r\n"),
+                       0);
+    /* Drive close_notify to completion while stepping the server. */
+    for (i = 0; i < 4000; i++) {
+        cfw_status_t st = cfw_tls_shutdown(client);
+        if (st == CFW_OK) {
+            break;
+        }
+        if (st != CFW_ERROR_WOULDBLOCK) {
+            break;
+        }
+        if (cfw_chaos_step(&srv) != 0) {
+            break;
+        }
+    }
+    cfw_tls_conn_destroy(client);
+    client = NULL;
+    cfw_fd_close(&raw);
+    cfw_tls_ctx_destroy(cctx);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_pump(&srv, 60), 0);
+    CFW_TEST_ASSERT_EQ(cfw_chaos_tls_expect_ok(&srv), 0);
+    cfw_chaos_teardown(&srv);
+    return 0;
+}
+
+#endif /* CFW_HAVE_TLS */
 
 const cfw_test_case cfw_test_chaos_cases[] = {
     {"chaos_rst_mid_request", cfw_chaos_test_rst_mid_request},
@@ -1016,6 +1395,17 @@ const cfw_test_case cfw_test_chaos_cases[] = {
 #endif
 #if !CFW_PLATFORM_WINDOWS
     {"chaos_chunked_flood", cfw_chaos_test_chunked_flood},
+#endif
+#if CFW_HAVE_TLS
+    {"chaos_tls_plaintext_to_tls_port",
+     cfw_chaos_test_tls_plaintext_to_tls_port},
+    {"chaos_tls_garbage_bytes", cfw_chaos_test_tls_garbage_bytes},
+    {"chaos_tls_rst_mid_handshake",
+     cfw_chaos_test_tls_rst_mid_handshake},
+    {"chaos_tls_rst_mid_request", cfw_chaos_test_tls_rst_mid_request},
+    {"chaos_tls_rst_during_response",
+     cfw_chaos_test_tls_rst_during_response},
+    {"chaos_tls_close_notify", cfw_chaos_test_tls_close_notify},
 #endif
     {NULL, NULL},
 };

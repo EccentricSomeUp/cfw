@@ -12,6 +12,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- TLS chaos legs in `cfw_integration_tests` (`chaos_tls_*`, gated on
+  `CFW_HAVE_TLS`): cleartext and binary garbage against a TLS
+  listener, RST mid-handshake and mid-request, RST during response,
+  and orderly `close_notify` — each verified by a follow-up TLS
+  request proving server survival.
 - HTTP/2 differential oracle (`tests/differential/h2_diff.py` +
   `cfw_h2_probe`): replays raw client→server HTTP/2 byte streams —
   ~50 hand-written edge cases plus deterministic mutations — against
@@ -22,6 +27,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Fixed
 
+- `cfw_tls` no longer lets a peer reset kill the process: OpenSSL's
+  socket BIO performs bare `send()`/`recv()`, so a client RST during
+  a TLS write raised `SIGPIPE` on POSIX (the new `chaos_tls_*` legs
+  reproduced the crash). `cfw_tls_ctx_create` now ignores `SIGPIPE`
+  once per process when the application has not installed its own
+  disposition; custom handlers and Windows (no `SIGPIPE`) are
+  unaffected.
 - `cfw_http2_conn` RFC 9113 conformance, found by the new oracle:
   - request header blocks now enforce the mandatory pseudo-header
     set (`:method` always; `:scheme`/`:path` unless CONNECT, which

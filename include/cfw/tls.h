@@ -45,6 +45,13 @@ extern "C" {
  * - No application data is ever logged by this module; TLS errors are
  *   mapped to cfw_status_t without detail strings that could leak
  *   key material or handshake internals.
+ * - POSIX signal disposition: OpenSSL performs bare send()/recv()
+ *   below SSL_write/SSL_read, so per-call flags like MSG_NOSIGNAL
+ *   cannot reach record I/O. To keep the framework's "a peer reset
+ *   never kills the process" guarantee, cfw_tls_ctx_create ignores
+ *   SIGPIPE process-wide — but only while the disposition is still
+ *   SIG_DFL; an application-installed handler (including SIG_IGN) is
+ *   left untouched. Windows is unaffected (no SIGPIPE).
  * - Kernel TLS (kTLS, ADR 0093): setting ktls in the context options
  *   asks OpenSSL to offload record protection to the kernel where the
  *   platform supports it (Linux, FreeBSD). Offload is best-effort —
