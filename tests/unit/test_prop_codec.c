@@ -45,6 +45,60 @@ static void cfw_test_prng_bytes(cfw_test_prng_t *p, unsigned char *out,
     }
 }
 
+/* Returns nonzero when encode->decode of data[0..len) does not
+ * round-trip. Used both for the property check and the shrinker. */
+static int cfw_test_prop_codec_fails(
+    const unsigned char *data, size_t len,
+    cfw_status_t (*encode)(const void *, size_t, char *, size_t,
+                           size_t *),
+    cfw_status_t (*decode)(const cfw_strview_t *, unsigned char *,
+                           size_t, size_t *),
+    size_t enc_bound(size_t))
+{
+    unsigned char back[CFW_PROP_MAX_LEN];
+    char enc[4 * CFW_PROP_MAX_LEN + 8];
+    cfw_strview_t in;
+    size_t enclen = 0, declen = 0;
+
+    if (encode(data, len, enc, enc_bound(len), &enclen) != CFW_OK) {
+        return 1;
+    }
+    in.data = enc;
+    in.size = enclen;
+    memset(back, 0xEE, sizeof(back));
+    if (decode(&in, back, sizeof(back), &declen) != CFW_OK) {
+        return 1;
+    }
+    return declen != len || memcmp(data, back, len) != 0;
+}
+
+/* Minimal-prefix shrinker: finds the smallest leading length that
+ * still fails and dumps it as hex for reproduction. */
+static void cfw_test_prop_codec_shrink(
+    const unsigned char *data, size_t len, const char *name,
+    cfw_status_t (*encode)(const void *, size_t, char *, size_t,
+                           size_t *),
+    cfw_status_t (*decode)(const cfw_strview_t *, unsigned char *,
+                           size_t, size_t *),
+    size_t enc_bound(size_t))
+{
+    size_t minlen = len;
+    size_t l;
+    size_t i;
+
+    for (l = len; l-- > 1;) {
+        if (cfw_test_prop_codec_fails(data, l, encode, decode,
+                                      enc_bound)) {
+            minlen = l;
+        }
+    }
+    fprintf(stderr, "prop %s shrunk to len=%zu hex=", name, minlen);
+    for (i = 0; i < minlen; i++) {
+        fprintf(stderr, "%02x", data[i]);
+    }
+    fprintf(stderr, "\n");
+}
+
 static int cfw_test_prop_codec_roundtrip(
     cfw_status_t (*encode)(const void *, size_t, char *, size_t, size_t *),
     cfw_status_t (*decode)(const cfw_strview_t *, unsigned char *, size_t,
@@ -52,9 +106,6 @@ static int cfw_test_prop_codec_roundtrip(
     size_t enc_bound(size_t), const char *name)
 {
     unsigned char data[CFW_PROP_MAX_LEN];
-    unsigned char back[CFW_PROP_MAX_LEN];
-    char enc[4 * CFW_PROP_MAX_LEN + 8];
-    cfw_strview_t in;
     size_t seed_i, iter;
     int failures = 0;
 
@@ -63,22 +114,14 @@ static int cfw_test_prop_codec_roundtrip(
         rng.state = UINT64_C(0xC0FFEE) + seed_i * UINT64_C(0x100000001B3);
         for (iter = 0; iter < CFW_PROP_ITERS; iter++) {
             size_t len = cfw_test_prng_below(&rng, CFW_PROP_MAX_LEN + 1);
-            size_t enclen = 0, declen = 0;
             cfw_test_prng_bytes(&rng, data, len);
 
-            CFW_TEST_ASSERT_EQ(encode(data, len, enc,
-                                      enc_bound(len), &enclen),
-                               CFW_OK);
-            CFW_TEST_ASSERT_TRUE(enclen > 0);
-            in.data = enc;
-            in.size = enclen; /* `written` excludes the NUL */
-            memset(back, 0xEE, sizeof(back));
-            CFW_TEST_ASSERT_EQ(decode(&in, back, sizeof(back), &declen),
-                               CFW_OK);
-            if (declen != len || memcmp(data, back, len) != 0) {
+            if (cfw_test_prop_codec_fails(data, len, encode, decode,
+                                          enc_bound)) {
                 fprintf(stderr, "prop %s mismatch seed=%zu iter=%zu "
-                        "len=%zu declen=%zu\n", name, seed_i, iter, len,
-                        declen);
+                        "len=%zu\n", name, seed_i, iter, len);
+                cfw_test_prop_codec_shrink(data, len, name, encode,
+                                           decode, enc_bound);
                 failures++;
                 break;
             }
@@ -90,21 +133,21 @@ static int cfw_test_prop_codec_roundtrip(
 static int test_prop_hex_roundtrip(void)
 {
     return cfw_test_prop_codec_roundtrip(
-        cfw_hex_encode, cfw_hex_decode, cfw_hex_encode_bound, "hex") == 0;
+        cfw_hex_encode, cfw_hex_decode, cfw_hex_encode_bound, "hex");
 }
 
 static int test_prop_base64_roundtrip(void)
 {
     return cfw_test_prop_codec_roundtrip(
         cfw_base64_encode, cfw_base64_decode, cfw_base64_encode_bound,
-        "base64") == 0;
+        "base64");
 }
 
 static int test_prop_base64url_roundtrip(void)
 {
     return cfw_test_prop_codec_roundtrip(
         cfw_base64url_encode, cfw_base64url_decode,
-        cfw_base64url_encode_bound, "base64url") == 0;
+        cfw_base64url_encode_bound, "base64url");
 }
 
 static int test_prop_hex_odd_length_rejected(void)
