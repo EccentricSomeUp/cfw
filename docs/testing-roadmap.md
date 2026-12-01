@@ -168,9 +168,10 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   hex/base64/base64url round-trip plus rejection properties;
   `test_prop_hpack.c` adds HPACK integer/Huffman round-trips and
   `test_prop_parse.c` adds URI percent-expansion/identity, query
-  pair-splitting, and Cookie-header pair properties (including
-  DQUOTE-wrapped values). Chunked-body generators and a shrinker
-  remain open.
+  pair-splitting, Cookie-header pair (including DQUOTE-wrapped
+  values), and chunked-transfer round-trip under random feed
+  fragmentation properties. A shrinker and multipart/span
+  generators remain open.
 - **Request-smuggling oracle — landed for HTTP/1.x wire parsing.**
   `tests/unit/test_http_oracle.c` generates adversarial CL/TE,
   duplicate-length, chunked-framing, obs-fold, and pipelining streams;

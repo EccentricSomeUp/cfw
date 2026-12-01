@@ -395,10 +395,109 @@ static int test_prop_cookie_pairs(void)
     return failures;
 }
 
+static int test_prop_chunked_roundtrip(void)
+{
+    /* Random bodies chunked-encoded with random chunk sizes must
+     * decode back byte-identically even when the decoder is fed in
+     * random-sized pieces. */
+    unsigned char body[320];
+    char wire[4 * sizeof(body) + 256];
+    unsigned char got[sizeof(body) + 16];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0xC0C4ED) + seed_i * UINT64_C(0x9E3779B1);
+        for (iter = 0; iter < CFW_PROP_ITERS / 4; iter++) {
+            cfw_http_chunked_decoder_t decoder;
+            size_t blen, wpos = 0, off = 0, glen = 0;
+            int finished = 0, bad = 0;
+
+            blen = cfw_test_prng_below(&rng, sizeof(body) + 1);
+            {
+                size_t i;
+                for (i = 0; i < blen; i++) {
+                    body[i] = (unsigned char)cfw_test_prng_next(&rng);
+                }
+            }
+            /* Encode: random chunk sizes, optional simple trailer. */
+            {
+                size_t coff = 0;
+                while (coff < blen) {
+                    size_t clen = 1 + cfw_test_prng_below(
+                        &rng, blen - coff > 173 ? 173 : blen - coff);
+                    wpos += (size_t)snprintf(wire + wpos,
+                                             sizeof(wire) - wpos,
+                                             "%zx\r\n", clen);
+                    memcpy(wire + wpos, body + coff, clen);
+                    wpos += clen;
+                    memcpy(wire + wpos, "\r\n", 2);
+                    wpos += 2;
+                    coff += clen;
+                }
+                if (cfw_test_prng_below(&rng, 2) == 0) {
+                    memcpy(wire + wpos, "0\r\nX-T: v\r\n\r\n", 13);
+                    wpos += 13;
+                } else {
+                    memcpy(wire + wpos, "0\r\n\r\n", 5);
+                    wpos += 5;
+                }
+            }
+            cfw_http_chunked_decoder_init(&decoder);
+            while (!finished) {
+                cfw_span_t input, output;
+                size_t consumed = 0;
+                size_t piece;
+                if (off >= wpos) {
+                    bad = 1;
+                    break;
+                }
+                piece = 1 + cfw_test_prng_below(&rng, wpos - off);
+                if (piece > wpos - off) {
+                    piece = wpos - off;
+                }
+                cfw_span_init(&input, wire + off, piece);
+                if (cfw_http_chunked_decode(&decoder, &input, &output,
+                                            &consumed, &finished) !=
+                    CFW_OK) {
+                    bad = 1;
+                    break;
+                }
+                if (output.size > 0) {
+                    if (glen + output.size > sizeof(got)) {
+                        bad = 1;
+                        break;
+                    }
+                    memcpy(got + glen, output.data, output.size);
+                    glen += output.size;
+                }
+                if (consumed == 0 && output.size == 0 && !finished) {
+                    /* Decoder needs more input than this piece held;
+                     * advance anyway — the loop refed the tail. */
+                    bad = 1;
+                    break;
+                }
+                off += consumed;
+            }
+            if (bad || glen != blen ||
+                memcmp(body, got, blen) != 0) {
+                fprintf(stderr, "prop chunked mismatch seed=%zu "
+                        "iter=%zu blen=%zu glen=%zu bad=%d fin=%d\n",
+                        seed_i, iter, blen, glen, bad, finished);
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
 const cfw_test_case cfw_test_prop_parse_cases[] = {
     {"prop_uri_identity", test_prop_uri_identity},
     {"prop_uri_percent_expansion", test_prop_uri_percent_expansion},
     {"prop_query_identity_pairs", test_prop_query_identity_pairs},
     {"prop_cookie_pairs", test_prop_cookie_pairs},
+    {"prop_chunked_roundtrip", test_prop_chunked_roundtrip},
     {NULL, NULL},
 };

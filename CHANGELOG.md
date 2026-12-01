@@ -18,8 +18,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   (edge-weighted values through every continuation tier), Huffman
   string round-trips, URI percent-expansion, escape-free decode
   identity, query pair splitting, and Cookie-header pair parsing
-  (including DQUOTE-wrapped values) — all with deterministic
-  seed/iteration counterexample reporting.
+  (including DQUOTE-wrapped values), and `prop_chunked_roundtrip`
+  feeding randomly-chunked bodies through `cfw_http_chunked_decode`
+  in random-sized pieces — all with deterministic seed/iteration
+  counterexample reporting.
 
 ## [1.6.2] - 2026-12-01
 
