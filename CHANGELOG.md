@@ -20,8 +20,10 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   identity, query pair splitting, and Cookie-header pair parsing
   (including DQUOTE-wrapped values), and `prop_chunked_roundtrip`
   feeding randomly-chunked bodies through `cfw_http_chunked_decode`
-  in random-sized pieces — all with deterministic seed/iteration
-  counterexample reporting.
+  in random-sized pieces, and `prop_multipart_parts` generating
+  RFC 2046 multipart bodies with randomized names, filenames,
+  content types, and binary part bodies — all with deterministic
+  seed/iteration counterexample reporting.
 
 ## [1.6.2] - 2026-12-01
 

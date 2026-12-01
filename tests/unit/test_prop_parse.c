@@ -493,11 +493,189 @@ static int test_prop_chunked_roundtrip(void)
     return failures;
 }
 
+static int cfw_test_prop_memmem(const char *hay, size_t hlen,
+                                const char *needle, size_t nlen)
+{
+    size_t i;
+    if (nlen > hlen) {
+        return 0;
+    }
+    for (i = 0; i + nlen <= hlen; i++) {
+        if (memcmp(hay + i, needle, nlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int test_prop_multipart_parts(void)
+{
+    /* Generated multipart bodies must parse into exactly the
+     * emitted parts: names, filenames, content types, and raw
+     * bodies all verified byte-for-byte. */
+    static const char *ctypes[] = {
+        "text/plain", "application/octet-stream", "image/png",
+    };
+    char wire[8 * 1024];
+    char scratch[8 * 1024];
+    unsigned char pbody[6][80];
+    char pname[6][16], pfile[6][24];
+    const char *pct[6];
+    size_t pblen[6];
+    cfw_multipart_part_t parts[8];
+    size_t seed_i, iter;
+    int failures = 0;
+
+    for (seed_i = 0; seed_i < CFW_PROP_SEEDS && failures == 0; seed_i++) {
+        cfw_test_prng_t rng;
+        rng.state = UINT64_C(0xA9C4D) + seed_i * UINT64_C(0x9E3779B1);
+        for (iter = 0; iter < CFW_PROP_ITERS / 4; iter++) {
+            const char *boundary = "XyZ9bNd";
+            unsigned nparts = 1 + (unsigned)cfw_test_prng_below(&rng, 6);
+            size_t wpos = 0, count = 0, dropped = 0;
+            cfw_span_t body;
+            cfw_strview_t bnd;
+            int skip = 0, bad = 0;
+            unsigned pi;
+
+            /* Emit parts; part bodies must never contain the
+             * delimiter sequence (RFC 2046 requirement). */
+            for (pi = 0; pi < nparts && !skip; pi++) {
+                size_t nl = 1 + cfw_test_prng_below(&rng, 12);
+                size_t i;
+                for (i = 0; i < nl; i++) {
+                    static const char nc[] =
+                        "abcdefghijklmnopqrstuvwxyz"
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+                    pname[pi][i] = nc[cfw_test_prng_below(&rng,
+                                                         sizeof(nc) - 1)];
+                }
+                pname[pi][nl] = '\0';
+                pblen[pi] = cfw_test_prng_below(&rng, sizeof(pbody[pi]));
+                for (i = 0; i < pblen[pi]; i++) {
+                    pbody[pi][i] =
+                        (unsigned char)cfw_test_prng_next(&rng);
+                }
+                /* Guaranteed-unique check: bodies are random, so a
+                 * delimiter collision is ~impossible; skip the case
+                 * rather than assert if the PRNG ever produces one. */
+                {
+                    char delim[32];
+                    size_t dn = (size_t)snprintf(delim, sizeof(delim),
+                                                 "\r\n--%s", boundary);
+                    if (cfw_test_prop_memmem(
+                            (const char *)pbody[pi], pblen[pi],
+                            delim, dn)) {
+                        skip = 1;
+                    }
+                }
+                pct[pi] = cfw_test_prng_below(&rng, 4) == 0
+                              ? NULL
+                              : ctypes[cfw_test_prng_below(
+                                    &rng, sizeof(ctypes) /
+                                               sizeof(ctypes[0]))];
+                {
+                    size_t fl = cfw_test_prng_below(&rng, 3);
+                    if (fl == 0) {
+                        size_t fi;
+                        for (fi = 0; fi < 12; fi++) {
+                            static const char fc[] =
+                                "abcdefghijklmnopqrstuvwxyz"
+                                "0123456789_.";
+                            pfile[pi][fi] = fc[cfw_test_prng_below(
+                                &rng, sizeof(fc) - 1)];
+                        }
+                        pfile[pi][12] = '\0';
+                    } else {
+                        pfile[pi][0] = '\0';
+                    }
+                }
+            }
+            if (skip) {
+                continue;
+            }
+            /* Assemble the wire body. */
+            for (pi = 0; pi < nparts; pi++) {
+                wpos += (size_t)snprintf(wire + wpos,
+                                         sizeof(wire) - wpos,
+                                         "--%s\r\n"
+                                         "Content-Disposition: "
+                                         "form-data; name=\"%s\"",
+                                         boundary, pname[pi]);
+                if (pfile[pi][0] != '\0') {
+                    wpos += (size_t)snprintf(
+                        wire + wpos, sizeof(wire) - wpos,
+                        "; filename=\"%s\"", pfile[pi]);
+                }
+                memcpy(wire + wpos, "\r\n", 2);
+                wpos += 2;
+                if (pct[pi] != NULL) {
+                    wpos += (size_t)snprintf(
+                        wire + wpos, sizeof(wire) - wpos,
+                        "Content-Type: %s\r\n", pct[pi]);
+                }
+                memcpy(wire + wpos, "\r\n", 2);
+                wpos += 2;
+                memcpy(wire + wpos, pbody[pi], pblen[pi]);
+                wpos += pblen[pi];
+                memcpy(wire + wpos, "\r\n", 2);
+                wpos += 2;
+            }
+            wpos += (size_t)snprintf(wire + wpos, sizeof(wire) - wpos,
+                                     "--%s--\r\n", boundary);
+            cfw_span_init(&body, wire, wpos);
+            bnd.data = boundary;
+            bnd.size = strlen(boundary);
+            CFW_TEST_ASSERT_EQ(cfw_multipart_parse(
+                                   &body, &bnd, parts, 8, scratch,
+                                   sizeof(scratch), &count, &dropped),
+                               CFW_OK);
+            if (count != nparts || dropped != 0) {
+                fprintf(stderr, "prop multipart count mismatch "
+                        "seed=%zu iter=%zu nparts=%u count=%zu\\n",
+                        seed_i, iter, nparts, count);
+                failures++;
+                break;
+            }
+            for (pi = 0; pi < nparts && !bad; pi++) {
+                if (parts[pi].name.size != strlen(pname[pi]) ||
+                    memcmp(parts[pi].name.data, pname[pi],
+                           strlen(pname[pi])) != 0 ||
+                    parts[pi].body.size != pblen[pi] ||
+                    memcmp(parts[pi].body.data, pbody[pi],
+                           pblen[pi]) != 0) {
+                    bad = 1;
+                }
+                if (pfile[pi][0] != '\0' &&
+                    (parts[pi].filename.size != strlen(pfile[pi]) ||
+                     memcmp(parts[pi].filename.data, pfile[pi],
+                            strlen(pfile[pi])) != 0)) {
+                    bad = 1;
+                }
+                if (pct[pi] != NULL &&
+                    (parts[pi].content_type.size != strlen(pct[pi]) ||
+                     memcmp(parts[pi].content_type.data, pct[pi],
+                            strlen(pct[pi])) != 0)) {
+                    bad = 1;
+                }
+            }
+            if (bad) {
+                fprintf(stderr, "prop multipart part bytes mismatch "
+                        "seed=%zu iter=%zu\\n", seed_i, iter);
+                failures++;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
 const cfw_test_case cfw_test_prop_parse_cases[] = {
     {"prop_uri_identity", test_prop_uri_identity},
     {"prop_uri_percent_expansion", test_prop_uri_percent_expansion},
     {"prop_query_identity_pairs", test_prop_query_identity_pairs},
     {"prop_cookie_pairs", test_prop_cookie_pairs},
     {"prop_chunked_roundtrip", test_prop_chunked_roundtrip},
+    {"prop_multipart_parts", test_prop_multipart_parts},
     {NULL, NULL},
 };
