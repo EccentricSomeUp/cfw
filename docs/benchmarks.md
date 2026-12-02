@@ -72,6 +72,7 @@ Notes:
 
 - TLS static falls back to the buffered stream path (sendfile is
   cleartext-only), so its throughput tracks dynamic TLS — expected.
+
 - Single-worker static throughput varies ±15% between runs on this
   host; multi-worker runs vary more. Medians of 3 are reported;
   re-run before quoting.
@@ -94,3 +95,15 @@ cmake --build build/iouring-rel --target cfw_bench
 # TLS variant needs -DCFW_ENABLE_TLS=ON plus test certs
 # (tests/CMakeLists.txt generates them under build/<preset>/tests/tls-certs).
 ```
+
+## External comparisons
+
+`docs/prior-art.md` surveys comparable servers and frameworks
+(uWebSockets, nginx, H2O, lighttpd, Apache httpd, cpp-httplib, Drogon,
+etc.). Third-party benchmark claims — including uWebSockets'
+"~98% of theoretical maximum" methodology — are workload- and
+hardware-specific and are not directly comparable to these loopback
+numbers. Where cross-server comparison is wanted, run the *same*
+`cfw_bench`-style workload against the candidate server on identical
+hardware and publish both methodology and raw results; do not quote
+vendor numbers.

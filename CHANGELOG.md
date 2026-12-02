@@ -12,6 +12,31 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `docs/prior-art.md`: expanded survey of projects in `cfw`'s space —
+  now covering embeddable C libraries (libmicrohttpd, CivetWeb,
+  Mongoose, Kore, libwebsockets, facil.io/fio-stl, GoAhead, Monkey),
+  standalone C servers (nginx/OpenResty, Apache httpd, lighttpd,
+  OpenBSD httpd/relayd), C++ application frameworks (uWebSockets,
+  Drogon, oatpp, Crow, cpp-httplib, Wt, Pistache/userver), and the
+  llhttp parser — with an aggregated functionality overview,
+  implications for `cfw`'s priorities, and per-design-question
+  reference points.
+- `docs/long-term-vision.md`: new research candidates grounded in the
+  expanded survey — spec-as-code parser generation (llhttp precedent),
+  multi-protocol listeners generalizing `tls_detect`, and WebSocket
+  `permessage-deflate` extension negotiation as an opt-in module.
+- `docs/benchmarks.md`: "External comparisons" section recording how
+  third-party benchmark claims should (and should not) be used when
+  comparing `cfw` against surveyed servers.
+- `docs/long-term-vision.md`: new research candidates — declarative
+  feature manifest with named build profiles and capability budgets,
+  module capability cards and test kit, build attestation manifests,
+  verified-subset profile, explainable request/policy decisions,
+  compatibility adapters, public interoperability lab, build explorer.
+- `docs/testing-roadmap.md`: build and feature-combination testing
+  strategy (per-profile full suites, module isolation legs,
+  risk-based interaction coverage, negative build tests, published
+  per-profile status).
 - TLS chaos legs in `cfw_integration_tests` (`chaos_tls_*`, gated on
   `CFW_HAVE_TLS`): cleartext and binary garbage against a TLS
   listener, RST mid-handshake and mid-request, RST during response,

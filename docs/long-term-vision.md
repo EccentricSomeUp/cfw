@@ -12,7 +12,8 @@ boundaries that govern the roadmap.
 The goal is a framework that competes with — and where possible surpasses —
 mainstream web frameworks in other languages on functionality, usability,
 security, stability, and performance, while remaining dependency-free C11 at
-its core.
+its core. `docs/prior-art.md` surveys the existing C HTTP libraries and web
+frameworks this ambition is measured against.
 
 ## Guiding principles
 
@@ -87,11 +88,26 @@ its core.
   for the assurance claims rather than claims themselves. Overlaps the
   HTTP/1.1 conformance battery in `docs/testing-roadmap.md`; scope it to
   cover HTTP/2, WebSocket, and HPACK too.
+- **Spec-as-code parser generation.** llhttp (Node.js's parser) demonstrates
+  that describing the HTTP state machine in a higher-level DSL and
+  compiling to C via llparse can beat hand-tuned parsers while keeping the
+  graph machine-checkable at generation time. Evaluate whether `cfw`'s wire
+  parsers should adopt a spec-as-code front end feeding the same frozen-C
+  output — a complement or alternative to CBMC harnesses for the parser.
 - **Capability sandboxing.** An optional seccomp/pledge-style restriction
   profile for handler processes or plugins (Linux-first), extending the
   "secure core" story to deployments running untrusted code.
 - **Crash reporting.** Opt-in minimal backtrace on fatal signals with
   symbolization hints; disabled by default and zero-cost on the hot path.
+- **Build attestation manifest.** A machine-readable manifest shipped with
+  each binary and release artifact: compiler/toolchain, enabled modules,
+  dependency versions, test suites run, supported platforms. Extends
+  supply-chain transparency into per-artifact proof so a deployment
+  system can reject a binary that does not meet its policy.
+- **Verified subset profile.** One small, tightly constrained build
+  configuration exercised far more exhaustively than the general build —
+  the credible high-assurance profile for security-critical or
+  resource-constrained deployments.
 
 ## Performance and operations
 
@@ -155,6 +171,15 @@ its core.
 - **Reverse proxy as a showcase.** The phase-12 proxy module doubles as the
   canonical example of composing client, router, middleware, and TLS —
   documentation value beyond the feature itself.
+- **Public interoperability lab.** A place where users submit
+  configurations or module combinations and receive reproducible
+  compatibility and test results — evidence for the composability
+  promise, not just a claim. Pairs naturally with the declarative
+  feature manifest and per-profile conformance evidence.
+- **Build explorer.** A `cfw` CLI subcommand or web tool that previews a
+  capability selection — resulting size, dependencies, permissions,
+  platform support, and test coverage — before building. Extends the
+  developer CLI idea into the feature-manifest world.
 
 ## Protocol and application breadth
 
@@ -170,6 +195,17 @@ its core.
   endpoints that few C frameworks bother to support.
 - **WebTransport.** A natural pair with QUIC; revisit only after a QUIC
   ADR commits to a transport.
+- **Multi-protocol listeners.** Generalize `tls_detect`-style first-byte
+  sniffing into pluggable protocol roles on one port — libwebsockets'
+  "fallback role" pattern lets a listener serve HTTP plus a second
+  protocol when the first bytes match neither. `cfw` already does this
+  for cleartext/TLS; extending it to application protocols is a cheap
+  capability incumbents ship.
+- **WebSocket extension negotiation.** `permessage-deflate` first, behind
+  the existing frame codec as an opt-in module — most surveyed incumbents
+  treat compression as standard; `cfw` can make it explicit opt-in with
+  bounded decompression. Any extension must preserve the codec's
+  reassembly bounds.
 - **FastCGI / uwsgi / SCGI client mode.** Lets `cfw` sit in front of
   PHP/Python applications as a fast reverse-proxy backend without owning
   their runtimes.
@@ -196,6 +232,28 @@ its core.
   (`cfw_http2`, `cfw_tls`, `cfw_ws`, `cfw_proxy`) so consumers link only
   what they need; separately versioned satellite components must be
   weighed against the single-ABI policy before any commitment.
+- **Declarative feature manifest.** A single manifest per capability —
+  dependencies, conflicts, platform requirements, security implications,
+  and owning tests — used to *generate* CMake options, documentation,
+  and a machine-readable "what this binary contains" capability report.
+  Named profiles (`minimal`, `embedded`, `web-app`, `full`) become
+  documented, individually tested products rather than piles of flags;
+  opaque switch combinations that no test run covers are not supported
+  configurations.
+- **Capability budgets.** User-declared build constraints — maximum
+  binary size, maximum per-connection memory, or forbidden capabilities
+  ("no scripting, no filesystem writes") — enforced at configure/build
+  time so a selected feature set cannot silently exceed a deployment's
+  envelope.
+- **Module capability cards.** Every module states what it accesses
+  (listeners, filesystem paths, credentials, outbound connections) and
+  what it exposes, feeding generated docs and the future sandboxing
+  story; "full" must mean "many capabilities available," never "every
+  capability enabled insecurely."
+- **Module test kit.** A harness third-party module authors can use to
+  test lifecycle behavior, malformed input handling, resource cleanup,
+  and compatibility against supported core versions — paired with the
+  plugin/module ABI work above.
 - **Pluggable backend contracts.** TLS providers beyond OpenSSL
   (mbedTLS, wolfSSL, BearSSL), a crypto-provider vtable, and
   session-store backends (cookie/file/SQLite/Redis) behind stable
@@ -229,6 +287,18 @@ its core.
   must respect the no-cardinality-bomb rule), built-in
   health/readiness/liveness middleware, TOML configuration with env
   overrides validated by `cfw doctor`, and opt-in crash backtraces.
+- **Explainable decisions.** First-class "why" queries on top of the
+  request audit hook: which route matched and why, which policy rejected
+  a request, which modules are loaded under what limits. The goal is
+  that operators and agents interrogate a running configuration rather
+  than guess at it.
+- **On-demand diagnostic bundle.** An opt-in, privacy-conscious
+  operator artifact — enabled capabilities, route map, resource limits,
+  recent configuration changes, health indicators — generated only when
+  requested and never exfiltrated by default.
+- **Compatibility adapters.** Migration shims for common middleware or
+  application conventions so existing services adopt `cfw` incrementally
+  instead of all-at-once; adapters are opt-in modules, not core API.
 - **Interop proof.** The Autobahn test suite for WebSocket plus
   h2load/wrk/vegeta legs in the benchmark harness, run in CI.
 - **Platform expansion.** *BSD, illumos, and macOS kqueue paths behind
@@ -260,3 +330,5 @@ Any proposal drawing from this document should be assessed on:
 4. Is the dependency story consistent with the pluggable-backend policy —
    one approved backend first, interchangeability as the growth path?
 5. Does it have a credible audit and verification plan before merge?
+6. If it adds or changes a build option, is it expressed through the
+   feature manifest so every advertised configuration has test evidence?

@@ -287,6 +287,7 @@ use the public prefix unless they are intentionally part of the stable API.
 - [Audit-to-ASVS mapping](docs/security/standards-mapping.md)
 - [Security policy](SECURITY.md)
 - [Roadmap](docs/roadmap.md)
+- [Prior art: C HTTP libraries and frameworks](docs/prior-art.md)
 - [Decision records](docs/decisions)
 
 ## Contribution expectations

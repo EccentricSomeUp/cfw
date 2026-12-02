@@ -316,6 +316,29 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   header construction paths — peer-controlled bytes must never reach a
   header value unescaped.
 
+### Build and feature-combination testing
+
+As feature-composed builds and the declarative feature manifest land
+(`docs/long-term-vision.md`), the test matrix must grow a build
+dimension — exhaustive flag-by-flag coverage is impossible, so the
+strategy is evidence per advertised configuration, not per possible
+one:
+
+- **Full suite per named profile.** Every supported profile
+  (`minimal`, `embedded`, `web-app`, `full`, …) runs the complete test
+  suite in CI; a profile is a tested product, not a flag pile.
+- **Module isolation legs.** Each module builds and tests alone and
+  with only its manifest-declared dependencies.
+- **Risk-based interaction coverage.** Pairwise or targeted combinations
+  for modules that share parsers, memory allocators, threading, or
+  network state — the interactions most likely to hide bugs.
+- **Negative build tests.** Assert that disabled features are genuinely
+  absent: symbols unresolved, options rejected, config keys unknown —
+  a disabled feature must not linger as dead-but-reachable code.
+- **Published per-profile status.** Each release advertises which
+  profiles/configurations were tested and their results, extending the
+  audit-ledger transparency to build shape.
+
 ### Soak and regression infrastructure
 
 - **Long-running soak job** (hours, not seconds): *partially landed —*
