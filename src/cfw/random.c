@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 #include "private/platform_detect.h"
+#include "private/random_hook.h"
 
 #include <cfw/random.h>
 
@@ -105,10 +106,20 @@ static cfw_status_t cfw_random_read(void *buffer, size_t size)
 #endif
 }
 
+static cfw_random_bytes_fn cfw_random_bytes_hook;
+
+void cfw_random_set_bytes_hook(cfw_random_bytes_fn fn)
+{
+    cfw_random_bytes_hook = fn;
+}
+
 cfw_status_t cfw_random_bytes(void *buffer, size_t size)
 {
     if (buffer == NULL && size != 0) {
         return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    if (cfw_random_bytes_hook != NULL) {
+        return cfw_random_bytes_hook(buffer, size);
     }
     return cfw_random_read(buffer, size);
 }

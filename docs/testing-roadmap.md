@@ -278,10 +278,12 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   open pending ADR 0121 acceptance.
 - This is how graceful-shutdown, fd-leak, and cancellation logic gets real
   confidence without flaky timing tests.
-- **Deterministic seed injection.** VirtualClock pins time via
-  `cfw_time_set_now_hook`; the same pattern for `cfw_random` (a test-only
-  seed hook) would make session-expiry, token, and nonce tests
-  deterministic instead of flaky.
+- **Deterministic seed injection.** *Partially landed:* VirtualClock
+  pins time via `cfw_time_set_now_hook`; `cfw_random_set_bytes_hook`
+  (`src/cfw/private/random_hook.h`, same hidden-symbol pattern) now
+  pins `cfw_random_*` output for session-id, token, and nonce tests.
+  Remaining: auditing call sites for hook-safety (install before
+  threads) and converting flaky-on-entropy tests where they appear.
 
 ### Conformance and differential oracles
 

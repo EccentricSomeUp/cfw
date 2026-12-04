@@ -71,6 +71,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `cfw_fd_pass_send` is unchanged on POSIX and returns
   `CFW_ERROR_INVALID_ARGUMENT` on Windows (use `send_to` with the
   receiver's PID).
+- Test-only `cfw_random_set_bytes_hook`
+  (`src/cfw/private/random_hook.h`) mirrors
+  `cfw_time_set_now_hook`: static-linked tests can pin `cfw_random_*`
+  output for deterministic session-id, token, and nonce scenarios.
+  The symbol is hidden in shared builds and the public API remains
+  OS-entropy only.
 
 ### Fixed
 
