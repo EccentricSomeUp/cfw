@@ -749,6 +749,12 @@ class FunctionAnalyzer:
                 o = st.objs.get(oid)
                 if o is not None and o[0] != {FREED}:
                     o[0] = {LIVE, FREED}
+            # transitive summary: a bare param var forwarded to a
+            # freeing callee means THIS function may free it too
+            if idx < len(args) and args[idx][0] == "var":
+                pidx = self._param_index.get(args[idx][1].lstrip("?"))
+                if pidx is not None:
+                    self._sum_frees.add(pidx)
         self.escape_call_args(st, args, argvals)
         if ret_kind == 2:
             return ptr_val((), null=True, unk=True)

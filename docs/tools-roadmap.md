@@ -169,18 +169,19 @@ tool cannot gate anything.
 
 ## Mid-term — make it smarter where it counts
 
-7. **One-pass interprocedural summaries — landed 2026-12-04
-   (depth-1).** `driver.scan` now parses every file once, runs a
-   throwaway analysis per *uniquely-named* function collecting
+7. **Interprocedural summaries — landed 2026-12-04 (fixpoint).**
+   `driver.scan` parses every file once, then iterates a throwaway
+   analysis per *uniquely-named* function to a fixpoint collecting
    "may release arg N" (bare param var reaching a modeled
-   deallocator) and pointer-return facts — split into
-   cannot-be-NULL vs may-be-NULL so `return &x`/casts don't
-   false-positive — then re-analyzes with `config["summaries"]`
-   models. First run surfaced exactly one new finding
-   (`dispatch.c` `Allow`-header method-name deref, an enum-range
-   false positive now suppressed inline). Deeper summaries
-   (transitive, alias-aware, member frees, linkage-aware statics)
-   and the cross-function UAF/leak payoff remain open.
+   deallocator, propagated transitively through forwarding calls)
+   and pointer-return facts — split into cannot-be-NULL vs
+   may-be-NULL so `return &x`/casts don't false-positive — then
+   re-analyzes with `config["summaries"]` models. First run surfaced
+   exactly one new finding (`dispatch.c` `Allow`-header method-name
+   deref, an enum-range false positive now suppressed inline).
+   Remaining: alias-aware frees (`q = p; free(q)`), member-access
+   frees, indirect calls, linkage-aware statics, and points-to
+   precision for the cross-function UAF/leak payoff.
 8. **cfw-semantic rules.** Generic memory rules are table stakes; the
    differentiator is rules that encode *this project's* documented
    invariants. Examples:

@@ -194,34 +194,47 @@ def scan(paths, config=None, recursive=True, excludes=None,
             result.files.append(FileResult(fp, error=f"{type(e).__name__}: {e}"))
             continue
 
-    # Interprocedural summaries (depth-1): a throwaway analysis of each
-    # uniquely-named function collects "may release arg N" and
-    # "returns a pointer" facts. Unique names only — same-name
-    # definitions in different translation units are distinct
-    # functions (typically static) and cannot be told apart, so they
-    # get no summary rather than a wrong one.
+    # Interprocedural summaries: iterate a throwaway analysis per
+    # uniquely-named function until the summary set stops growing.
+    # Facts are monotone — "may release arg N" propagates through
+    # forwarding calls via _apply_summary's transitive recording, and
+    # pointer-return kinds propagate through `return f(...)` — so the
+    # loop reaches a fixpoint quickly; the cap is only a safety net.
+    # Unique names only — same-name definitions in different
+    # translation units are distinct functions (typically static) and
+    # cannot be told apart, so they get no summary rather than a
+    # wrong one.
     name_counts = {}
     for funcs in parsed.values():
         for func in funcs:
             name_counts[func.name] = name_counts.get(func.name, 0) + 1
     summaries = {}
-    for funcs in parsed.values():
-        for func in funcs:
-            if name_counts.get(func.name, 0) != 1:
-                continue
-            _part, analyzer = _analyze_func(func, set(), config)
-            if analyzer is None:
-                continue
-            frees = frozenset(analyzer._sum_frees)
-            # return kind: 0 = no pointer return, 1 = pointer return
-            # that cannot yield NULL on any path the analyzer saw,
-            # 2 = pointer return that may yield NULL.
-            ret_kind = 0
-            if analyzer._sum_ret_ptr:
-                ret_kind = 2 if (analyzer._sum_ret_null or
-                                 analyzer._sum_ret_unknown) else 1
-            if frees or ret_kind:
-                summaries[func.name] = (frees, ret_kind)
+    for _round in range(8):
+        extract_config = dict(config)
+        extract_config["summaries"] = summaries
+        new_summaries = {}
+        for funcs in parsed.values():
+            for func in funcs:
+                if name_counts.get(func.name, 0) != 1:
+                    continue
+                _part, analyzer = _analyze_func(func, set(),
+                                              extract_config)
+                if analyzer is None:
+                    continue
+                frees = frozenset(analyzer._sum_frees)
+                # return kind: 0 = no pointer return, 1 = pointer
+                # return that cannot yield NULL on any path the
+                # analyzer saw, 2 = pointer return that may yield
+                # NULL.
+                ret_kind = 0
+                if analyzer._sum_ret_ptr:
+                    ret_kind = 2 if (analyzer._sum_ret_null or
+                                     analyzer._sum_ret_unknown) else 1
+                if frees or ret_kind:
+                    new_summaries[func.name] = (frees, ret_kind)
+        if new_summaries == summaries:
+            break
+        summaries = new_summaries
 
     config = dict(config)
     config["summaries"] = summaries

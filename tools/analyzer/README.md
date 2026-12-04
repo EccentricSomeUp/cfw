@@ -177,15 +177,14 @@ when they use constructs the bounded evaluator cannot resolve, including:
 
 Other blind spots:
 
-- interprocedural analysis is depth-1: a pre-pass summarizes each
-  *uniquely-named* function in the scan — parameters passed to a
-  modeled deallocator ("may release arg N") and pointer returns
-  (split into cannot-be-NULL vs may-be-NULL) — and callers consume
-  those facts as models. Summaries are syntactic over the callee's
-  own analysis: aliased frees (`q = p; free(q)`), frees through
-  member access, indirect calls, and same-name definitions in
-  different translation units (typically `static`) are not resolved,
-  and callees' callees are not summarized transitively.
+- interprocedural analysis iterates per-*uniquely-named*-function
+  summaries to a fixpoint: "may release arg N" propagates through
+  forwarding calls and pointer-return facts (split into
+  cannot-be-NULL vs may-be-NULL) propagate through `return f(...)`.
+  Summaries are still shallow in coverage: aliased frees
+  (`q = p; free(q)`), frees through member access, indirect calls,
+  and same-name definitions in different translation units
+  (typically `static`) are not resolved.
 - no points-to through structs: `a->f = p` escapes `p` but `a->f` reads
   back as unknown
 - no aliasing precision beyond direct assignment (`q = p`, `&x` out-params)

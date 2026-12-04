@@ -990,6 +990,44 @@ void f(void) {
 """})
         self.assertIsNone(has(result.findings, "USE_AFTER_FREE"))
 
+    def test_transitive_free_through_wrapper(self):
+        # kill2 only forwards p to kill; the fixpoint must propagate
+        # kill's frees-arg fact into kill2's summary.
+        result = self._scan_files({"fixture.c": """
+static void kill(int *p) {
+    free(p);
+}
+static void kill2(int *p) {
+    kill(p);
+}
+void f(void) {
+    int *x = malloc(4);
+    kill2(x);
+    x[0] = 1;
+}
+"""})
+        self.assertIsNotNone(has(result.findings, "USE_AFTER_FREE",
+                                  "possible"))
+
+    def test_returns_through_wrapper_keeps_nullness(self):
+        result = self._scan_files({"fixture.c": """
+void *mk(int fail) {
+    if (fail) {
+        return NULL;
+    }
+    return malloc(4);
+}
+void *wrap(int fail) {
+    return mk(fail);
+}
+void g(void) {
+    int *p = wrap(0);
+    *p = 1;
+}
+"""})
+        self.assertIsNotNone(has(result.findings, "NULL_DEREF",
+                                  "possible"))
+
     def test_int_return_gets_no_pointer_summary(self):
         result = self._scan_files({"fixture.c": """
 int add(int a, int b) {
