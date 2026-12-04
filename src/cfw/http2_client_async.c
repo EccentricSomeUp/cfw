@@ -1496,6 +1496,18 @@ static void cfw_h2cl_conn_service(cfw_http2_client_t *client,
                 cfw_h2cl_conn_fail_all(client, conn, CFW_ERROR_IO);
                 return;
             }
+            /* kqueue reports POLL_OUT as soon as the send buffer has
+             * space — possibly before a nonblocking connect() resolves,
+             * with SO_ERROR still 0. getpeername fails ENOTCONN until
+             * the connection is established, so it is the portable
+             * completion check (epoll only signals at completion, so
+             * this is a no-op there). */
+            {
+                cfw_addr_t peer;
+                if (cfw_net_peer_addr(&conn->fd, &peer) != CFW_OK) {
+                    break; /* still connecting: wait for next POLL_OUT */
+                }
+            }
             if (conn->key_tls != NULL) {
                 conn->state = CFW_H2CL_TLS_HANDSHAKE;
                 st = cfw_tls_conn_create(conn->key_tls,

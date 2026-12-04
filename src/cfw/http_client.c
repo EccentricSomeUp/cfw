@@ -803,8 +803,15 @@ static cfw_status_t cfw_hc_connect_fd(cfw_hc_state_t *st,
             goto fail;
         }
         if (sock_err == 0) {
-            st->conn_open = 1;
-            return CFW_OK;
+            /* kqueue can report writability before a nonblocking
+             * connect() resolves (SO_ERROR still 0); getpeername
+             * fails ENOTCONN until established — keep waiting. */
+            cfw_addr_t peer;
+            if (cfw_net_peer_addr(&st->fd, &peer) == CFW_OK) {
+                st->conn_open = 1;
+                return CFW_OK;
+            }
+            continue;
         }
         status = CFW_ERROR_IO;
         goto fail;

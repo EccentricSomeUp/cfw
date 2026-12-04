@@ -1462,6 +1462,16 @@ static void cfw_ha_conn_service(cfw_http_async_client_t *client,
                 cfw_ha_conn_finish(client, conn, CFW_ERROR_IO);
                 return;
             }
+            /* kqueue reports POLL_OUT before a nonblocking connect()
+             * resolves (SO_ERROR still 0); getpeername fails ENOTCONN
+             * until established — the portable completion check. */
+            {
+                cfw_addr_t peer;
+                if (cfw_net_peer_addr(&conn->fd, &peer) != CFW_OK) {
+                    st = CFW_ERROR_WOULDBLOCK;
+                    break; /* still connecting: wait for next POLL_OUT */
+                }
+            }
             if (conn->req.tls_ctx != NULL) {
                 conn->state = CFW_HA_TLS_HANDSHAKE;
                 st = cfw_tls_conn_create(conn->req.tls_ctx,

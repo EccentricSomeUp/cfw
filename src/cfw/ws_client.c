@@ -749,7 +749,14 @@ static cfw_status_t cfw_wsc_connect(cfw_ws_client_t *ws,
             return status;
         }
         if (sock_err == 0) {
-            return CFW_OK;
+            /* kqueue can report writability before a nonblocking
+             * connect() resolves (SO_ERROR still 0); getpeername
+             * fails ENOTCONN until established — keep waiting. */
+            cfw_addr_t peer;
+            if (cfw_net_peer_addr(&ws->fd, &peer) == CFW_OK) {
+                return CFW_OK;
+            }
+            continue;
         }
         return CFW_ERROR_IO;
     }

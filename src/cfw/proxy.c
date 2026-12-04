@@ -328,6 +328,16 @@ static void cfw_proxy_conn_connect_event(cfw_proxy_t *proxy,
         cfw_proxy_conn_connect(proxy, conn);
         return;
     }
+    /* kqueue reports POLL_OUT before a nonblocking connect() resolves
+     * (SO_ERROR still 0); getpeername fails ENOTCONN until the
+     * connection is established — stay CONNECTING and wait for the
+     * next event. */
+    {
+        cfw_addr_t peer;
+        if (cfw_net_peer_addr(&conn->upstream, &peer) != CFW_OK) {
+            return;
+        }
+    }
     conn->state = CFW_PROXY_CONN_SPLICE;
     conn->last_active = proxy->last_active;
     (void)cfw_pollset_modify(proxy->pollset,

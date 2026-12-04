@@ -126,6 +126,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `cfw_pollset_remove` return `CFW_ERROR_INVALID_ARGUMENT` for
   unregistered handles (previously `CFW_ERROR_NOT_FOUND`), and all
   entry points reject a NULL pollset instead of dereferencing it.
+- Nonblocking connect completion is now verified with `getpeername`
+  in addition to `SO_ERROR` across the async HTTP/1.1 client, HTTP/2
+  client, WebSocket client, and forward proxy. kqueue (macOS/BSD)
+  can report socket writability before `connect()` resolves while
+  `SO_ERROR` is still 0 — the same trap the Go runtime hit — so the
+  clients could previously activate a connection that was still
+  handshaking and fail it with `CFW_ERROR_IO`.
 
 ## [1.7.0] - 2026-12-01
 
