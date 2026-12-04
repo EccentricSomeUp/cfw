@@ -1082,6 +1082,23 @@ void f(void) {
         self.assertIsNotNone(has(result.findings, "USE_AFTER_FREE",
                                   "possible"))
 
+    def test_aliased_param_free_recorded(self):
+        # q = p; free(q) must record a may-free of param p so the
+        # caller-side summary still flags use-after-free.
+        result = self._scan_files({"fixture.c": """
+static void kill(int *p) {
+    int *q = p;
+    free(q);
+}
+void f(void) {
+    int *x = malloc(4);
+    kill(x);
+    x[0] = 1;
+}
+"""})
+        self.assertIsNotNone(has(result.findings, "USE_AFTER_FREE",
+                                  "possible"))
+
     def test_returns_through_wrapper_keeps_nullness(self):
         result = self._scan_files({"fixture.c": """
 void *mk(int fail) {

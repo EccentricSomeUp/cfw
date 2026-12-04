@@ -246,6 +246,11 @@ class FunctionAnalyzer:
             _nm = _p[0]
             self._param_index[_nm] = _i
             self._param_index[_nm.lstrip("?")] = _i
+        # local var name -> param index it currently aliases through a
+        # plain `q = p` assignment (feeds alias-aware may-free facts;
+        # may-analysis: entries are dropped on any non-param reassignment
+        # but merge conservatively across branches)
+        self._var_param_src = {}
         # caller-side summaries: name -> (frees frozenset, ret_ptr bool)
         self.summaries = dict(config.get("summaries", {}))
 
@@ -568,6 +573,7 @@ class FunctionAnalyzer:
         if op == "=":
             v = self.eval(st, rhs)
             self.assign_to(st, lhs, v, expr[4])
+            self._track_param_alias(lhs, rhs)
             if lhs[0] == "var" and rhs[0] == "call" \
                     and self._last_out_writes:
                 cname = self.callee_name(rhs[1])
@@ -741,6 +747,20 @@ class FunctionAnalyzer:
         self.escape_call_args(st, args, argvals)
         return UNKNOWN
 
+    def _track_param_alias(self, lhs, rhs):
+        """Record/clear `local = param` provenance for alias-aware
+        may-free summaries. Only plain var-to-var assignments count;
+        anything else invalidates the entry."""
+        if lhs[0] != "var":
+            return
+        ln = lhs[1].lstrip("?")
+        if rhs[0] == "var":
+            rn = rhs[1].lstrip("?")
+            if rn in self._param_index:
+                self._var_param_src[ln] = self._param_index[rn]
+                return
+        self._var_param_src.pop(ln, None)
+
     def _note_freed_param(self, arg_exprs):
         """Record that a bare parameter variable reached a modeled
         deallocator — feeds the interprocedural 'may free arg N'
@@ -750,6 +770,8 @@ class FunctionAnalyzer:
         a0 = arg_exprs[0]
         if a0[0] == "var":
             idx = self._param_index.get(a0[1].lstrip("?"))
+            if idx is None:
+                idx = self._var_param_src.get(a0[1].lstrip("?"))
             if idx is not None:
                 self._sum_frees.add(idx)
 
@@ -1326,6 +1348,7 @@ class FunctionAnalyzer:
                     st.vars[name] = ptr_val((), null=False, unk=True)
                 elif d.init is not None:
                     v = self.eval(st, d.init)
+                    self._track_param_alias(("var", name), d.init)
                     if v[0] == "ptr":
                         st.vars[name] = v
                     elif v[0] == "addr":
@@ -1364,6 +1387,7 @@ class FunctionAnalyzer:
                     st.vars[name] = UNKNOWN
                 elif d.init is not None:
                     v = self.eval(st, d.init)
+                    self._track_param_alias(("var", name), d.init)
                     if v[0] == "int":
                         st.vars[name] = v
                     elif v[0] == "ptr" and d.ptr_depth == 0:

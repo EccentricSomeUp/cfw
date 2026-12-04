@@ -189,9 +189,11 @@ tool cannot gate anything.
    `config["summaries"]` models. First run surfaced
    exactly one new finding (`dispatch.c` `Allow`-header method-name
    deref, an enum-range false positive now suppressed inline).
-   Remaining: alias-aware frees (`q = p; free(q)`), member-access
-   frees, indirect calls, linkage-aware statics, and points-to
-   precision for the cross-function UAF/leak payoff.
+   Remaining: single-level `q = p` param aliases are tracked for
+   may-free facts, but member-access frees (`free(s->f)`), indirect
+   calls, and deeper alias chains are not; linkage-aware statics and
+   points-to precision for the cross-function UAF/leak payoff also
+   remain open.
 8. **cfw-semantic rules.** Generic memory rules are table stakes; the
    differentiator is rules that encode *this project's* documented
    invariants. Examples:
