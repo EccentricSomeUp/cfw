@@ -85,6 +85,10 @@ BUILTIN_TYPE_NAMES = frozenset(
     int_fast8_t int_fast16_t int_fast32_t int_fast64_t
     uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t
     FILE cfw_status_t cfw_span_t va_list wint_t wctrans_t wctype_t
+    # zlib typedefs used by compress.c (zlib.h is not scanned, so the
+    # names would otherwise fail cast/type detection).
+    Byte Bytef charf intf uInt uIntf uLong uLongf voidpc voidpf voidp
+    z_size_t alloc_func free_func in_func out_func
     """.split()
 )
 

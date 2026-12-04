@@ -143,16 +143,17 @@ tool cannot gate anything.
    in CI. Also add `python3 -m unittest
    tests.analyzer.test_cfw_analyze` to CI — right now the tool's own
    tests are not gated either.
-4. **Extend the modeled API surface for cfw conventions.** The README
-   already supports `--alloc-fn`/`--out-param`/`--define`, but nothing
-   is configured for the project itself. A checked-in config (or
-   better: auto-discovery of `cfw_*` allocation/status conventions)
-   covering `cfw_arena_*` (already built in), `cfw_buffer_*`, TLS
-   `SSL_*`/`BIO_*` calls, and the pervasive `CFW_OK`-status + out-param
-   idiom would cut both false positives and the 44 partial functions.
-   Many partials in `sync.c`, `thread.c`, `net.c`, `server.c` are
-   probably one or two unsupported constructs each — worth a quick
-   census of *why* they are partial and fixing the top patterns.
+4. **Extend the modeled API surface for cfw conventions — partially
+   landed 2026-12-04.** Two cheap wins first: `scripts/cfw-analyze.sh`
+   now scans `include/cfw` alongside `src/cfw`, which auto-discovers
+   project typedefs and `#define` constants (array sizes, limits) and
+   cut partial functions from 15 to 2; and `BUILTIN_TYPE_NAMES` gained
+   the zlib typedefs `compress.c` casts through, fixing the only parse
+   error. Remaining: `SSL_*`/`BIO_*` summaries for `tls.c`, a
+   project-level `--config` for `cfw_buffer_*`/`CFW_OK` out-param
+   idioms, and `CMSG_SPACE`-style function-like libc macros (the two
+   remaining partials in `fdpass.c` — modeling their values is
+   platform-dependent, so partial may be the right answer there).
 5. **Integrate with targeted test selection — landed 2026-12-04.**
    `scripts/cfw-test-map.sh` now suggests `scripts/cfw-analyze.sh`
    for any change under `src/cfw/` or `include/cfw/` — the fastest

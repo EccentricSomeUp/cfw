@@ -10,8 +10,12 @@
 # Stdlib-only Python; runs in seconds, safe for inner-loop use.
 #
 # Usage: scripts/cfw-analyze.sh [analyzer args] [paths...]
-#   No paths defaults to src/cfw. --include-generated picks up
-#   build/*/include/cfw headers when a preset has been configured.
+#   No paths defaults to "src/cfw include/cfw" — public headers must
+#   be scanned too: they carry the typedefs and #define constants
+#   (array sizes, limits) that resolve most "variably-modified array
+#   type" partials in the .c files.
+#   --include-generated picks up build/*/include/cfw headers when a
+#   preset has been configured.
 #   Regenerate the baseline after intentional triage changes with:
 #     scripts/cfw-analyze.sh --update-baseline tools/analyzer/baseline.txt
 
@@ -20,7 +24,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 if [ "$#" -eq 0 ]; then
-    set -- src/cfw
+    set -- src/cfw include/cfw
 fi
 
 exec env PYTHONPATH=tools/analyzer python3 -m cfw_analyze \
