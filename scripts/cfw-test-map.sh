@@ -205,6 +205,15 @@ for f in "$@"; do
     esac
 done
 
+# The analyzer is the fastest memory-safety signal for any src/cfw
+# change; suggest it once regardless of which subsystem moved.
+analyze=0
+for f in "$@"; do
+    case "$f" in
+        src/cfw/*|include/cfw/*) analyze=1; break ;;
+    esac
+done
+
 if [ "$full" -eq 1 ]; then
     cat <<'EOF'
 build/config change: run the full debug suite
@@ -216,6 +225,11 @@ fi
 
 echo "# suggested targeted tests for: $*"
 echo
+
+if [ "$analyze" -eq 1 ]; then
+    echo "scripts/cfw-analyze.sh"
+    echo
+fi
 
 if [ -n "$unit_filters" ]; then
     for filt in $unit_filters; do
@@ -262,7 +276,8 @@ fi
 
 if [ -z "$unit_filters" ] && [ "$security" -eq 0 ] && \
    [ "$integration" -eq 0 ] && [ -z "$integration_filters" ] && \
-   [ "$sim" -eq 0 ] && [ -z "$fuzz_replay" ] && [ "$diff_oracle" -eq 0 ]; then
+   [ "$sim" -eq 0 ] && [ -z "$fuzz_replay" ] && [ "$diff_oracle" -eq 0 ] && \
+   [ "$analyze" -eq 0 ]; then
     echo "# no targeted mapping; run the debug suite"
     echo "ctest --preset debug --output-on-failure"
 fi

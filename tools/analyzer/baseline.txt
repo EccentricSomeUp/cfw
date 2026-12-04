@@ -1,0 +1,45 @@
+# cfw_analyze findings baseline — triaged findings only.
+# Format: path:line[:RULE]  (# starts a comment).
+# Regenerate with: python3 -m cfw_analyze --update-baseline FILE
+# Entries are matched after path normalization, so repo-relative
+# paths work from any invocation directory.
+#
+# Triage 2026-12-04 (tools-roadmap "make the analyzer a real gate"):
+# 12 false positives from analyzer gaps (&& short-circuit, guard
+# correlation, cross-function validation) plus one real robustness
+# gap fixed at the API boundary — the intraprocedural pass cannot
+# see caller-side validation, so the fixed finding stays baselined.
+
+# hpack.c — options != NULL && options->X: analyzer does not model
+# && short-circuit.
+src/cfw/hpack.c:577:NULL_DEREF  # false positive: && short-circuit on options
+src/cfw/hpack.c:586:NULL_DEREF  # false positive: && short-circuit on options
+# block[pos] under `while (pos < block_size)`: entry validation
+# rejects block==NULL whenever block_size != 0.
+src/cfw/hpack.c:630:NULL_DEREF  # false positive: NULL/size guard correlation
+# tmp is malloc'd whenever len != 0, and use_huff requires len != 0.
+src/cfw/hpack.c:845:NULL_DEREF  # false positive: use_huff implies tmp != NULL
+
+# http2_app.c — body->data deref is defended at the public boundary:
+# cfw_http2_app_adopt_upgrade rejects body->size != 0 && data == NULL
+# (fixed 2026-12-04, test h2a_adopt_upgrade_args).
+src/cfw/http2_app.c:712:NULL_DEREF  # defended at adopt_upgrade boundary
+
+# headers[i] loops are bounded by header_count; entry validation
+# rejects headers == NULL whenever header_count != 0.
+src/cfw/http2_client.c:1464:NULL_DEREF  # false positive: headers/NULL guard
+src/cfw/http2_conn.c:1771:NULL_DEREF  # false positive: headers/NULL guard
+src/cfw/http2_conn.c:1790:NULL_DEREF  # false positive: headers/NULL guard
+src/cfw/http2_conn.c:1798:NULL_DEREF  # false positive: headers/NULL guard
+
+# metrics.c:81 — options != NULL && options->X: && short-circuit.
+src/cfw/metrics.c:81:NULL_DEREF  # false positive: && short-circuit on options
+# bounds is validated by cfw_metrics_bounds_valid (bounds == NULL is
+# rejected when bound_count > 0) — cross-function, invisible here.
+src/cfw/metrics.c:201:NULL_DEREF  # false positive: bounds_valid callee check
+
+# tracer.c:92 — options != NULL && options->X: && short-circuit.
+src/cfw/tracer.c:92:NULL_DEREF  # false positive: && short-circuit on options
+# memcpy guarded by copy_len != 0, which requires message_len != 0,
+# which entry validation pairs with message != NULL.
+src/cfw/tracer.c:291:NULL_DEREF  # false positive: message/len guard correlation

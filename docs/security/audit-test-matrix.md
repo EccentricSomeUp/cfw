@@ -28,6 +28,7 @@ the same suites, **tsan** = ThreadSanitizer preset runs.
 | Callback ownership transfers | unit `http_async/*`, `http2_client*/*`, `http_proxy/*`, `dispatch/*`; integration `client_*` |
 | Error cleanup paths | unit misuse/argument tests across all modules; chaos `integration/chaos_*` |
 | Platform handle ownership | unit `fd`, `fdpass`, `net`, `pollset`; integration `chaos_fd_reclaim` |
+| Whole-codebase NULL/UAF/leak hypotheses | `tools/analyzer/cfw_analyze` via `scripts/cfw-analyze.sh` — ratchet gate against `tools/analyzer/baseline.txt` (triaged findings only); its own suite `tests/analyzer/test_cfw_analyze.py` |
 
 ## 2. Integer and bounds audit
 

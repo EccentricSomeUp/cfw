@@ -13,6 +13,9 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir,
                                 os.pardir, "tools", "analyzer"))
 
+from cfw_analyze.analyze import Finding  # noqa: E402
+from cfw_analyze.baseline import (is_baselined, load_baseline,  # noqa: E402
+                                  norm_path, write_baseline)
 from cfw_analyze.driver import analyze_file, scan  # noqa: E402
 from cfw_analyze.parser import parse_file  # noqa: E402
 
@@ -754,6 +757,59 @@ done:
         funcs = parse_file("fixture.c", src)
         self.assertEqual(len(funcs), 1)
         self.assertFalse(any("parse error" in p for p in funcs[0].partial))
+
+
+class TestBaseline(unittest.TestCase):
+    def _finding(self, file="src/cfw/x.c", line=10, rule="NULL_DEREF"):
+        return Finding(rule=rule, severity="warning",
+                       confidence="possible", file=file, line=line,
+                       col=1, message="m")
+
+    def _baseline_file(self, text):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_line_entry_suppresses_all_rules(self):
+        path = self._baseline_file("src/cfw/x.c:10  # reason\n")
+        bl = load_baseline(path)
+        self.assertTrue(is_baselined(self._finding(), bl))
+        self.assertTrue(is_baselined(self._finding(rule="OTHER"), bl))
+        self.assertFalse(is_baselined(self._finding(line=11), bl))
+        self.assertFalse(is_baselined(self._finding(file="src/cfw/y.c"),
+                                      bl))
+
+    def test_rule_entry_suppresses_only_that_rule(self):
+        path = self._baseline_file("src/cfw/x.c:10:NULL_DEREF\n")
+        bl = load_baseline(path)
+        self.assertTrue(is_baselined(self._finding(), bl))
+        self.assertFalse(is_baselined(self._finding(rule="OTHER"), bl))
+
+    def test_comments_and_blanks_ignored(self):
+        path = self._baseline_file(
+            "# header comment\n\n   \nsrc/cfw/x.c:10:RULE # trailing\n")
+        bl = load_baseline(path)
+        self.assertTrue(is_baselined(self._finding(rule="RULE"), bl))
+        self.assertFalse(is_baselined(self._finding(), bl))
+
+    def test_path_normalization(self):
+        self.assertEqual(norm_path("../../src/cfw/x.c"), "src/cfw/x.c")
+        self.assertEqual(norm_path("./src/cfw/x.c"), "src/cfw/x.c")
+        path = self._baseline_file("src/cfw/x.c:10\n")
+        bl = load_baseline(path)
+        self.assertTrue(is_baselined(
+            self._finding(file="../../src/cfw/x.c"), bl))
+
+    def test_write_roundtrip(self):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        f = self._finding()
+        write_baseline(path, [f])
+        bl = load_baseline(path)
+        self.assertTrue(is_baselined(f, bl))
 
 
 if __name__ == "__main__":

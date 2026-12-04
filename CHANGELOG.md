@@ -12,6 +12,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `tools/analyzer` findings baseline and ratchet gate:
+  `--baseline`/`--update-baseline` options, a checked-in
+  `tools/analyzer/baseline.txt` with per-entry triage justifications,
+  and `scripts/cfw-analyze.sh` — the fastest inner-loop
+  memory-safety check, now suggested by `cfw-test-map.sh` for any
+  `src/cfw`/`include/cfw` change. The 13 pre-existing `NULL_DEREF`
+  findings were triaged: 12 analyzer false positives (recorded in the
+  baseline) and 1 real gap fixed below.
 - `cfw_fuzz_cookie` coverage-guided fuzz target: `cfw_cookie_parse`
   on adversarial Cookie header values plus a `cfw_cookie_serialize`
   round-trip for every stored pair, with a grammar-fragment custom
@@ -87,6 +95,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Fixed
 
+- `cfw_http2_app_adopt_upgrade` now rejects a body span with
+  `size != 0` and `data == NULL` (`CFW_ERROR_INVALID_ARGUMENT`)
+  instead of dereferencing it — found by `cfw_analyze` NULL_DEREF
+  triage; every public entry point validates span/strview
+  consistency this way.
 - `cfw_tls` no longer lets a peer reset kill the process: OpenSSL's
   socket BIO performs bare `send()`/`recv()`, so a client RST during
   a TLS write raised `SIGPIPE` on POSIX (the new `chaos_tls_*` legs

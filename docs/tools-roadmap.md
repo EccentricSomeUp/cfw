@@ -122,19 +122,20 @@ Highest ROI: convert a noisy-but-promising tool into a merge gate people
 will accept. Until the existing findings list is zero-or-baselined, the
 tool cannot gate anything.
 
-1. **Triage the 13 existing findings.** All are `possible` `NULL_DEREF`
-   in hpack/http2/metrics/tracer. Each is either a real bug (worth an
-   audit entry plus fix), a false positive from an unmodeled
-   project allocator/status-check pattern, or an analyzer gap. This is
-   the single most important step.
-2. **Establish a findings baseline with a ratchet — mirror the
-   coverage-floor pattern.** The repo already has the exact idiom:
-   `CFW_COV_MIN_*` floors with "never lower them to make a change pass."
-   Add a checked-in baseline file (e.g. `tools/analyzer/baseline.txt`
-   or a waiver list with per-finding justification) and have the tool
-   fail only on *new* findings versus baseline. That converts "13 noisy
-   warnings" into "no new memory-safety findings," which is a gate
-   people will accept.
+1. **Triage the 13 existing findings — landed 2026-12-04.** All were
+   `possible` `NULL_DEREF`; 12 are false positives from analyzer gaps
+   (`&&` short-circuit, guard correlation, cross-function validation)
+   and 1 was a real robustness gap: `cfw_http2_app_adopt_upgrade`
+   accepted a body span with `size != 0` and `data == NULL`, now
+   rejected at the boundary (test `h2a_adopt_upgrade_args`).
+   Classifications live as per-entry comments in
+   `tools/analyzer/baseline.txt`.
+2. **Findings baseline with a ratchet — landed 2026-12-04.** The tool
+   gained `--baseline FILE` (suppress `path:line[:RULE]` entries,
+   `#` comments, path-normalized matching) and `--update-baseline
+   FILE`; exit status reflects only *new* findings. The checked-in
+   `tools/analyzer/baseline.txt` carries the 13 triaged entries, and
+   `scripts/cfw-analyze.sh` wraps the gate for repo-root use.
 3. **Wire it into CI.** It is stdlib-only Python — a job costs seconds
    to a minute or two, cheaper than most existing legs. It needs a
    configured build dir for `--include-generated`, so either run it
@@ -152,11 +153,10 @@ tool cannot gate anything.
    Many partials in `sync.c`, `thread.c`, `net.c`, `server.c` are
    probably one or two unsupported constructs each — worth a quick
    census of *why* they are partial and fixing the top patterns.
-5. **Integrate with targeted test selection.**
-   `scripts/cfw-test-map.sh` maps source paths to tests. Add
-   `tools/analyzer/cfw_analyze` as a suggested quick check for changes
-   under `src/cfw/` — it is the fastest possible inner-loop signal for
-   memory-safety regressions, faster than any ctest filter.
+5. **Integrate with targeted test selection — landed 2026-12-04.**
+   `scripts/cfw-test-map.sh` now suggests `scripts/cfw-analyze.sh`
+   for any change under `src/cfw/` or `include/cfw/` — the fastest
+   inner-loop memory-safety signal, ahead of every ctest filter.
 6. **Documentation/audit wiring.** Add a row to
    `docs/security/audit-test-matrix.md` (it already cites
    `tests/analyzer` license checks — the analyzer itself is not

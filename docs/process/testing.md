@@ -214,6 +214,15 @@ Its roadmap — findings triage, baseline ratcheting, CI gating, and
 longer-term interprocedural/cfw-contract rules — is recorded in
 `docs/tools-roadmap.md`.
 
+`scripts/cfw-analyze.sh` is the ratchet gate: it scans `src/cfw`
+against `tools/analyzer/baseline.txt` (triaged findings with
+per-entry justification) and fails only on *new* findings. It runs in
+seconds and is the suggested inner-loop check for any `src/cfw`
+change via `scripts/cfw-test-map.sh`. The baseline may only shrink —
+regenerate it with `scripts/cfw-analyze.sh --update-baseline
+tools/analyzer/baseline.txt` after intentional triage, then delete
+stale entries.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs every configure preset (debug, release,

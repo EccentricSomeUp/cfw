@@ -138,6 +138,14 @@ def main(argv=None):
                     metavar="NAME[=VALUE]",
                     help="pretend NAME is defined for preprocessor "
                          "conditionals (repeatable; VALUE may be numeric)")
+    ap.add_argument("--baseline", metavar="FILE",
+                    help="suppress findings listed in FILE "
+                         "(path:line[:RULE] entries, '#' comments); "
+                         "the exit status then reflects only NEW "
+                         "findings — the ratchet gate")
+    ap.add_argument("--update-baseline", metavar="FILE",
+                    help="write the current findings to FILE as a "
+                         "baseline, then exit 0")
     args = ap.parse_args(argv)
 
     config = build_config(args)
@@ -150,10 +158,31 @@ def main(argv=None):
                   excludes=excludes,
                   include_generated=args.include_generated)
 
+    if args.update_baseline:
+        from .baseline import write_baseline
+        write_baseline(args.update_baseline, result.findings)
+        print(f"wrote {len(result.findings)} finding(s) to "
+              f"{args.update_baseline}", file=sys.stderr)
+        return 0
+
+    suppressed = 0
+    if args.baseline:
+        from .baseline import is_baselined, load_baseline
+        baseline = load_baseline(args.baseline)
+        kept = [f for f in result.findings
+                if not is_baselined(f, baseline)]
+        suppressed = len(result.findings) - len(kept)
+        result.findings = kept
+
     if args.json:
         print(format_json(result))
     else:
         print(format_human(result))
+
+    if suppressed:
+        print(f"cfw-analyze: {suppressed} baselined finding(s) "
+              f"suppressed (--baseline {args.baseline})",
+              file=sys.stderr)
 
     if result.findings and not args.exit_zero:
         return args.exit_status

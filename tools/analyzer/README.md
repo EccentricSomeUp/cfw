@@ -41,6 +41,14 @@ Allocator/release summaries can be extended on the command line:
   conditionals (repeatable; `VALUE` may be a numeric constant expression)
 - `--include-generated` — also read generated CMake headers under
   `build/*/include/cfw` for platform/configuration macro values
+- `--baseline FILE` — suppress findings listed in FILE
+  (`path:line[:RULE]` entries, `#` comments; paths match after
+  normalization). The exit status then reflects only *new* findings,
+  which is the ratchet gate used by `scripts/cfw-analyze.sh` against
+  `tools/analyzer/baseline.txt`.
+- `--update-baseline FILE` — write the current findings to FILE as a
+  baseline, then exit 0. Use after intentional triage changes; the
+  checked-in baseline should only ever shrink.
 
 Built-in modeled APIs: `malloc`, `calloc`, `realloc`, `free`, `strdup`,
 `strndup`, `valloc`, `aligned_alloc`, `posix_memalign`, and the project
