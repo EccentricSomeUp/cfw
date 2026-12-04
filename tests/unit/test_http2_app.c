@@ -989,6 +989,41 @@ static int test_h2a_window_limited_response(void)
     return 0;
 }
 
+/* adopt_upgrade validates its arguments before touching conn state:
+ * NULL app/head and a body span with size but no data are all
+ * rejected (found by tools/analyzer/cfw_analyze NULL_DEREF triage). */
+static int test_h2a_adopt_upgrade_args(void)
+{
+    cfw_test_h2a_dispatch_t d;
+    cfw_test_h2a_handler_state handler;
+    cfw_test_h2a_done_t done;
+    cfw_test_h2a_t fx;
+    cfw_http_request_head_t head;
+    cfw_span_t body;
+
+    memset(&handler, 0, sizeof(handler));
+    handler.status = CFW_HTTP_STATUS_OK;
+    handler.body = "hi";
+    memset(&done, 0, sizeof(done));
+    CFW_TEST_ASSERT_EQ(cfw_test_h2a_dispatch_init(&d, &handler, "GET /x"), 0);
+    CFW_TEST_ASSERT_EQ(cfw_test_h2a_setup(&fx, &d, &handler, &done, NULL), 0);
+
+    memset(&head, 0, sizeof(head));
+    memset(&body, 0, sizeof(body));
+
+    CFW_TEST_ASSERT_EQ(cfw_http2_app_adopt_upgrade(NULL, &head, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    CFW_TEST_ASSERT_EQ(cfw_http2_app_adopt_upgrade(&fx.app, NULL, NULL),
+                       CFW_ERROR_INVALID_ARGUMENT);
+    body.size = 4; /* data stays NULL: malformed span */
+    CFW_TEST_ASSERT_EQ(cfw_http2_app_adopt_upgrade(&fx.app, &head, &body),
+                       CFW_ERROR_INVALID_ARGUMENT);
+
+    cfw_test_h2a_teardown(&fx);
+    cfw_test_h2a_dispatch_free(&d);
+    return 0;
+}
+
 const cfw_test_case cfw_test_http2_app_cases[] = {
     {"h2a_get_response", test_h2a_get_response},
     {"h2a_post_echo_body", test_h2a_post_echo_body},
@@ -998,5 +1033,6 @@ const cfw_test_case cfw_test_http2_app_cases[] = {
     {"h2a_streaming_response", test_h2a_streaming_response},
     {"h2a_route_miss_404", test_h2a_route_miss_404},
     {"h2a_window_limited_response", test_h2a_window_limited_response},
+    {"h2a_adopt_upgrade_args", test_h2a_adopt_upgrade_args},
     {NULL, NULL},
 };

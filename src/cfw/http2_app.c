@@ -1007,7 +1007,8 @@ cfw_status_t cfw_http2_app_adopt_upgrade(cfw_http2_app_t *app,
     cfw_h2as_stream_t *s;
     cfw_status_t st;
 
-    if (app == NULL || head == NULL) {
+    if (app == NULL || head == NULL ||
+        (body != NULL && body->size != 0 && body->data == NULL)) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
     st = cfw_http2_conn_adopt_upgrade(&app->conn);
