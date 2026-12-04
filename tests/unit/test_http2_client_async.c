@@ -933,6 +933,8 @@ static int test_h2cl_multiplex(void)
         while (spins++ < 4000 && !all_done) {
             cfw_test_h2cl_server_pump(&srv);
             cfw_test_h2cl_client_step(client);
+            cfw_http2_client_sink_resume(client);
+            cfw_http2_client_source_resume(client);
             all_done = 1;
             for (i = 0; i < N; i++) {
                 if (atomic_load_explicit(&results[i].done,

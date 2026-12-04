@@ -62,32 +62,66 @@ static void cfw_test_h2_send_all(cfw_fd_t *fd, const unsigned char *data,
     }
 }
 
-/* Reads up to cap bytes; returns the count (0 on WOULDBLOCK). */
-static size_t cfw_test_h2_recv(cfw_fd_t *fd, unsigned char *buf,
-                               size_t cap)
+/* Loopback delivery is not synchronous on every platform: BSD/macOS
+ * defer loopback xmit through netisr/taskqueue, so bytes sent by the
+ * peer may still be in flight when the next recv/next_event runs.
+ * Helpers therefore retry WOULDBLOCK within a bounded budget,
+ * matching the discipline in test_http1_conn.c. */
+
+/* next_event with bounded WOULDBLOCK retry: returns the first
+ * non-WOULDBLOCK status, or WOULDBLOCK after ~200ms of quiet (used
+ * both for expecting a result and for pump-until-consumed sites). */
+static cfw_status_t cfw_test_h2_next_event(cfw_http2_conn_t *conn,
+                                           cfw_http2_event_t *ev)
 {
-    size_t got = 0;
-    cfw_status_t st = cfw_net_recv(fd, buf, cap, &got);
-    if (st == CFW_OK) {
-        return got;
+    int spins = 0;
+    cfw_status_t st;
+    for (;;) {
+        st = cfw_http2_conn_next_event(conn, ev);
+        if (st != CFW_ERROR_WOULDBLOCK || ++spins > 200) {
+            return st;
+        }
+        cfw_test_sleep_us(1000);
     }
-    return 0;
 }
 
-/* Drains whatever the server currently has queued to the client. */
+/* Drains whatever the server currently has queued to the client,
+ * waiting for in-flight bytes: up to ~300ms for the first byte and
+ * ~30ms of silence once data is flowing (stragglers of one flush can
+ * arrive as separate loopback segments on BSD/macOS). */
 static size_t cfw_test_h2_drain(cfw_fd_t *fd, unsigned char *buf,
                                 size_t cap)
 {
     size_t total = 0;
+    int quiet = 0;
+    int spins = 0;
     for (;;) {
-        size_t got = cfw_test_h2_recv(fd, buf + total, cap - total);
-        if (got == 0) {
+        size_t got = 0;
+        cfw_status_t st =
+            cfw_net_recv(fd, buf + total, cap - total, &got);
+        if (st == CFW_OK) {
+            if (got == 0) {
+                break; /* orderly EOF */
+            }
+            total += got;
+            quiet = 0;
+            spins = 0;
+            if (total >= cap) {
+                break;
+            }
+            continue;
+        }
+        if (st != CFW_ERROR_WOULDBLOCK) {
             break;
         }
-        total += got;
-        if (total >= cap) {
+        if (total == 0) {
+            if (++spins > 300) {
+                break;
+            }
+        } else if (++quiet > 30) {
             break;
         }
+        cfw_test_sleep_us(1000);
     }
     return total;
 }
@@ -406,7 +440,7 @@ static int test_h2_conn_protocol_errors(void)
         unsigned char bad[24];
         memset(bad, 'X', sizeof(bad));
         cfw_test_h2_send_all(&pair[0], bad, sizeof(bad));
-        CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+        CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                            CFW_ERROR_INVALID_ARGUMENT);
         CFW_TEST_ASSERT_EQ(cfw_http2_conn_is_closed(&conn), 0);
     }
@@ -425,7 +459,7 @@ static int test_h2_conn_protocol_errors(void)
                                1, cfw_test_h2_headers_block,
                                sizeof(cfw_test_h2_headers_block));
         cfw_test_h2_send_all(&pair[0], buf, m);
-        CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+        CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                            CFW_ERROR_INVALID_ARGUMENT);
     }
     cfw_test_h2_teardown(pair, &conn);
@@ -436,7 +470,7 @@ static int test_h2_conn_protocol_errors(void)
     n = cfw_test_h2_frame(wire, CFW_H2_FRAME_DATA, 0, 5,
                           (const unsigned char *)"x", 1);
     cfw_test_h2_send_all(&pair[0], wire, n);
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_test_h2_teardown(pair, &conn);
 
@@ -448,7 +482,7 @@ static int test_h2_conn_protocol_errors(void)
                           cfw_test_h2_headers_block,
                           sizeof(cfw_test_h2_headers_block));
     cfw_test_h2_send_all(&pair[0], wire, n);
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_test_h2_teardown(pair, &conn);
 
@@ -460,7 +494,7 @@ static int test_h2_conn_protocol_errors(void)
                           cfw_test_h2_headers_block,
                           sizeof(cfw_test_h2_headers_block));
     cfw_test_h2_send_all(&pair[0], wire, n);
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_test_h2_teardown(pair, &conn);
     return 0;
@@ -518,7 +552,7 @@ static int test_h2_conn_rst_and_refused(void)
      * so the conn processes it and queues the RST_STREAM. */
     cfw_test_sleep_us(10000);
     {
-        cfw_status_t pst = cfw_http2_conn_next_event(&conn, &ev);
+        cfw_status_t pst = cfw_test_h2_next_event(&conn, &ev);
         (void)pst;
     }
 
@@ -631,7 +665,7 @@ static int test_h2_conn_continuation(void)
         /* Interleaved PING -> PROTOCOL_ERROR. */
         m = cfw_test_h2_frame(buf, CFW_H2_FRAME_PING, 0, 0, pong, 8);
         cfw_test_h2_send_all(&pair[0], buf, m);
-        CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+        CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                            CFW_ERROR_INVALID_ARGUMENT);
     }
     cfw_test_h2_teardown(pair, &conn);
@@ -669,7 +703,7 @@ static int test_h2_conn_window_update_replenish(void)
 
     /* Pump the connection so the server reads the SETTINGS frame. */
     {
-        cfw_status_t pst = cfw_http2_conn_next_event(&conn, &ev);
+        cfw_status_t pst = cfw_test_h2_next_event(&conn, &ev);
         (void)pst;
     }
     {
@@ -983,7 +1017,7 @@ static int test_h2_conn_send_data_window_retry(void)
     settings_pl[5] = 100;
     cfw_test_h2_handshake(&pair[0], settings_pl, sizeof(settings_pl));
     {
-        cfw_status_t pst = cfw_http2_conn_next_event(&conn, &ev);
+        cfw_status_t pst = cfw_test_h2_next_event(&conn, &ev);
         (void)pst;
     }
 
@@ -1328,14 +1362,25 @@ static int test_h2_conn_adopt_upgrade(void)
 
     cfw_test_h2_handshake(&pair[0], NULL, 0);
     spins = 0;
-    for (;;) {
-        cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
-        if (st == CFW_ERROR_WOULDBLOCK) {
-            break;
+    {
+        int quiet = 0;
+        for (;;) {
+            cfw_status_t st = cfw_http2_conn_next_event(&conn, &ev);
+            if (st == CFW_ERROR_WOULDBLOCK) {
+                /* Loopback delivery is asynchronous on some
+                 * platforms: only stop after a quiet window. */
+                if (++quiet > 50) {
+                    break;
+                }
+                CFW_TEST_ASSERT_TRUE(spins++ < 200);
+                cfw_test_sleep_us(1000);
+                continue;
+            }
+            quiet = 0;
+            CFW_TEST_ASSERT_EQ(st, CFW_OK);
+            CFW_TEST_ASSERT_TRUE(spins++ < 100);
+            cfw_test_sleep_us(1000);
         }
-        CFW_TEST_ASSERT_EQ(st, CFW_OK);
-        CFW_TEST_ASSERT_TRUE(spins++ < 100);
-        cfw_test_sleep_us(1000);
     }
 
     /* The adopted stream accepts a response without a HEADERS event. */
@@ -1410,7 +1455,7 @@ static int cfw_test_h2_expect_headers_reject(
     n = cfw_test_h2_frame(wire, CFW_H2_FRAME_HEADERS, flags, 1, block,
                           block_len);
     cfw_test_h2_send_all(&pair[0], wire, n);
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_test_h2_teardown(pair, &conn);
     return 0;
@@ -1547,7 +1592,7 @@ static int test_h2_conn_window_update_edges(void)
     n = cfw_test_h2_frame(wire, CFW_H2_FRAME_WINDOW_UPDATE, 0, 0,
                           wu_rbit, 4);
     cfw_test_h2_send_all(&pair[0], wire, n);
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_test_h2_teardown(pair, &conn);
 
@@ -1642,7 +1687,7 @@ static int test_h2_conn_goaway_codes(void)
                                5);
         cfw_test_h2_send_all(&pair[0], buf, m);
     }
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_http2_conn_flush(&conn);
     got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
@@ -1670,7 +1715,7 @@ static int test_h2_conn_goaway_codes(void)
     n = cfw_test_h2_frame(wire, CFW_H2_FRAME_GOAWAY, 0, 0,
                           (const unsigned char *)"\x00\x00\x00\x00", 4);
     cfw_test_h2_send_all(&pair[0], wire, n);
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_http2_conn_flush(&conn);
     got = cfw_test_h2_drain(&pair[0], out, sizeof(out));
@@ -1702,7 +1747,7 @@ static int test_h2_conn_goaway_codes(void)
         memset(bad, 'X', sizeof(bad));
         cfw_test_h2_send_all(&pair[0], bad, sizeof(bad));
     }
-    CFW_TEST_ASSERT_EQ(cfw_http2_conn_next_event(&conn, &ev),
+    CFW_TEST_ASSERT_EQ(cfw_test_h2_next_event(&conn, &ev),
                        CFW_ERROR_INVALID_ARGUMENT);
     cfw_http2_conn_flush(&conn);
     got = cfw_test_h2_drain(&pair[0], out, sizeof(out));

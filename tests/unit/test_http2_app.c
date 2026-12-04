@@ -61,17 +61,48 @@ static void cfw_test_h2a_send_all(cfw_fd_t *fd, const unsigned char *data,
     }
 }
 
+/* Loopback delivery is not synchronous on every platform: BSD/macOS
+ * defer loopback xmit through netisr/taskqueue, so bytes sent by the
+ * peer may still be in flight when the next recv/step runs. Helpers
+ * therefore tolerate WOULDBLOCK within a bounded budget, matching
+ * test_http1_conn.c. */
+
+/* Drains whatever the peer currently has queued, waiting for
+ * in-flight bytes: up to ~300ms for the first byte and ~30ms of
+ * silence once data is flowing. */
 static size_t cfw_test_h2a_drain(cfw_fd_t *fd, unsigned char *buf,
                                  size_t cap)
 {
     size_t total = 0;
+    int quiet = 0;
+    int spins = 0;
     for (;;) {
         size_t got = 0;
-        cfw_status_t st = cfw_net_recv(fd, buf + total, cap - total, &got);
-        if (st != CFW_OK || got == 0 || total + got > cap) {
+        cfw_status_t st =
+            cfw_net_recv(fd, buf + total, cap - total, &got);
+        if (st == CFW_OK) {
+            if (got == 0) {
+                break; /* orderly EOF */
+            }
+            total += got;
+            quiet = 0;
+            spins = 0;
+            if (total >= cap) {
+                break;
+            }
+            continue;
+        }
+        if (st != CFW_ERROR_WOULDBLOCK) {
             break;
         }
-        total += got;
+        if (total == 0) {
+            if (++spins > 300) {
+                break;
+            }
+        } else if (++quiet > 30) {
+            break;
+        }
+        cfw_test_sleep_us(1000);
     }
     return total;
 }
@@ -195,18 +226,27 @@ static void cfw_test_h2a_collect(const unsigned char *buf, size_t total,
     }
 }
 
-/* Pumps the app until WOULDBLOCK, flushing each round. */
+/* Pumps the app until inbound processing goes quiet: WOULDBLOCK must
+ * persist for ~50 consecutive ms before returning (loopback delivery
+ * is asynchronous on some platforms), flushing each round. */
 static int cfw_test_h2a_pump(cfw_http2_app_t *app)
 {
+    int quiet = 0;
     int spins = 0;
     for (;;) {
         cfw_status_t st = cfw_http2_app_step(app);
         if (st == CFW_ERROR_WOULDBLOCK) {
-            break;
+            if (++quiet > 50 || ++spins > 4000) {
+                break;
+            }
+            (void)cfw_http2_app_flush(app);
+            cfw_test_sleep_us(500);
+            continue;
         }
+        quiet = 0;
         CFW_TEST_ASSERT_TRUE(st == CFW_OK);
         (void)cfw_http2_app_flush(app);
-        if (spins++ > 2000) {
+        if (spins++ > 4000) {
             break;
         }
         cfw_test_sleep_us(500);
@@ -682,11 +722,22 @@ static int test_h2a_missing_path_conn_error(void)
     {
         int saw_err = 0;
         int spins = 0;
+        int quiet = 0;
         for (;;) {
             cfw_status_t st = cfw_http2_app_step(&fx.app);
             if (st == CFW_ERROR_WOULDBLOCK) {
-                break;
+                /* Loopback delivery is asynchronous on some
+                 * platforms: the conn error only surfaces once the
+                 * request bytes land, so wait out a quiet window. */
+                if (++quiet > 100) {
+                    break;
+                }
+                (void)cfw_http2_app_flush(&fx.app);
+                CFW_TEST_ASSERT_TRUE(spins++ < 4000);
+                cfw_test_sleep_us(500);
+                continue;
             }
+            quiet = 0;
             (void)cfw_http2_app_flush(&fx.app);
             if (st != CFW_OK) {
                 saw_err = 1;

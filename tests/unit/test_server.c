@@ -5565,6 +5565,7 @@ typedef struct {
     unsigned char buf[256];
     uint64_t size;
     int stream_calls;
+    int use_file_stream;
 } cfw_test_file_body_state;
 
 static cfw_status_t cfw_test_poison_stream(void *user, cfw_span_t *chunk,
@@ -5576,6 +5577,18 @@ static cfw_status_t cfw_test_poison_stream(void *user, cfw_span_t *chunk,
     (void)eof;
     st->stream_calls++;
     return CFW_ERROR_IO;
+}
+
+/* Buffered-fallback variant: counts pulls like the poison stream but
+ * serves real file bytes so the response completes on platforms where
+ * cfw_net_sendfile reports UNAVAILABLE. */
+static cfw_status_t cfw_test_file_body_pull(void *user, cfw_span_t *chunk,
+                                            int *eof)
+{
+    cfw_test_file_body_state *st =
+        (cfw_test_file_body_state *)user;
+    st->stream_calls++;
+    return cfw_file_stream_read(&st->stream, chunk, eof);
 }
 
 static void cfw_test_file_body_stream_end(void *user)
@@ -5593,7 +5606,8 @@ static cfw_status_t cfw_test_file_body_handler(cfw_request_t *req,
         (cfw_test_file_body_state *)user;
     (void)req;
     res->status = CFW_HTTP_STATUS_OK;
-    res->stream = cfw_test_poison_stream;
+    res->stream = st->use_file_stream ? cfw_test_file_body_pull
+                                    : cfw_test_poison_stream;
     res->stream_user = st;
     res->stream_end = cfw_test_file_body_stream_end;
     res->stream_size = st->size;
@@ -5632,6 +5646,19 @@ static int test_server_sendfile_file_body(void)
                                             sizeof(st.buf)),
                        CFW_OK);
     st.size = sizeof(payload) - 1;
+    /* Probe whether this platform has a sendfile path: where it does,
+     * the poisoned stream must never be pulled; where it does not, the
+     * buffered fallback pulls the (real) file stream instead. */
+    {
+        cfw_fd_t probe[2];
+        size_t sent = 0;
+        CFW_TEST_ASSERT_EQ(cfw_test_socketpair(probe), CFW_OK);
+        st.use_file_stream =
+            cfw_net_sendfile(&probe[0], st.stream.file.handle, 0, 1,
+                             &sent) == CFW_ERROR_UNAVAILABLE;
+        cfw_fd_close(&probe[0]);
+        cfw_fd_close(&probe[1]);
+    }
     snprintf(clen, sizeof(clen), "Content-Length: %u",
              (unsigned)st.size);
 
@@ -5663,8 +5690,13 @@ static int test_server_sendfile_file_body(void)
     CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used, clen));
     CFW_TEST_ASSERT_FALSE(cfw_test_contains(response, used,
                                             "chunked"));
-    /* The poisoned stream was never pulled. */
-    CFW_TEST_ASSERT_EQ(st.stream_calls, 0);
+    /* The zero-copy path never pulls the stream; the buffered
+     * fallback (no sendfile on this platform) must pull it. */
+    if (st.use_file_stream) {
+        CFW_TEST_ASSERT_TRUE(st.stream_calls > 0);
+    } else {
+        CFW_TEST_ASSERT_EQ(st.stream_calls, 0);
+    }
     /* stream_end ran once the body completed: file is closed. */
     CFW_TEST_ASSERT_FALSE(cfw_file_valid(&st.stream.file));
     {
