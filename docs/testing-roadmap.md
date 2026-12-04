@@ -111,9 +111,13 @@ install-smoke, and C++-consumer tests. Items below extend that foundation.
   CI job. It caught and now guards the close_notify teardown fix.
   Remaining: kTLS engagement legs (kernel-dependent), `testssl.sh`
   deep scans, certificate-rotation-mid-connection scenarios, and
-  on-the-fly fixture generation — mint expired/wrong-SAN/weak-cipher/
-  self-signed certs for negative tests instead of checked-in binaries
-  with expiry dates.
+  weak-cipher fixtures (cfw_tls exposes no cipher-suite knob to
+  restrict). On-the-fly negative fixtures landed: CMake mints a
+  self-signed cert and a CA-signed cert expired since 2020
+  (`openssl ca -startdate/-enddate`) into the build tree, and
+  `tls_client_rejects_selfsigned`/`tls_client_rejects_expired` assert
+  verification failure; wrong-SAN is covered by the
+  `tls_server_name_*` cases.
 
 ### Test-strength measurement
 

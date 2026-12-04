@@ -34,7 +34,43 @@ if(CFW_HAVE_TLS)
         "x509 -req -in ${CFW_TEST_TLS_DIR}/server.csr -CA ${CFW_TEST_TLS_DIR}/ca.crt -CAkey ${CFW_TEST_TLS_DIR}/ca.key -CAcreateserial -days 3650 -copy_extensions copy -out ${CFW_TEST_TLS_DIR}/server.crt"
         "req -newkey rsa:2048 -nodes -subj /CN=cfw-test-client -keyout ${CFW_TEST_TLS_DIR}/client.key -out ${CFW_TEST_TLS_DIR}/client.csr"
         "x509 -req -in ${CFW_TEST_TLS_DIR}/client.csr -CA ${CFW_TEST_TLS_DIR}/ca.crt -CAkey ${CFW_TEST_TLS_DIR}/ca.key -CAcreateserial -days 3650 -out ${CFW_TEST_TLS_DIR}/client.crt"
+        # Negative fixtures (testing roadmap: TLS battery): a
+        # self-signed cert no configured CA signed, and a CA-signed
+        # cert whose entire validity window is in the past. Like the
+        # positive fixtures, all key material is generated here.
+        "req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=selfsigned-untrusted -keyout ${CFW_TEST_TLS_DIR}/selfsigned.key -out ${CFW_TEST_TLS_DIR}/selfsigned.crt"
+        "req -newkey rsa:2048 -nodes -subj /CN=expired.example -keyout ${CFW_TEST_TLS_DIR}/expired.key -out ${CFW_TEST_TLS_DIR}/expired.csr"
     )
+    # openssl ca needs a minimal CA database to mint the expired
+    # certificate with explicit -startdate/-enddate (req -x509 cannot
+    # backdate). The config and index live in the build tree next to
+    # the generated certs; absolute paths keep them independent of
+    # the openssl process working directory.
+    file(WRITE "${CFW_TEST_TLS_DIR}/ca.cnf"
+        "[ ca ]\n"
+        "default_ca = CA_default\n"
+        "[ CA_default ]\n"
+        "database = ${CFW_TEST_TLS_DIR}/index.txt\n"
+        "serial = ${CFW_TEST_TLS_DIR}/serial\n"
+        "new_certs_dir = ${CFW_TEST_TLS_DIR}\n"
+        "certificate = ${CFW_TEST_TLS_DIR}/ca.crt\n"
+        "private_key = ${CFW_TEST_TLS_DIR}/ca.key\n"
+        "default_md = sha256\n"
+        "default_days = 365\n"
+        "policy = policy_any\n"
+        "copy_extensions = copy\n"
+        "unique_subject = no\n"
+        "[ policy_any ]\n"
+        "countryName = optional\n"
+        "stateOrProvinceName = optional\n"
+        "organizationName = optional\n"
+        "organizationalUnitName = optional\n"
+        "commonName = supplied\n"
+        "emailAddress = optional\n")
+    file(WRITE "${CFW_TEST_TLS_DIR}/index.txt" "")
+    file(WRITE "${CFW_TEST_TLS_DIR}/serial" "1000\n")
+    list(APPEND _cfw_tls_cert_cmds
+        "ca -batch -config ${CFW_TEST_TLS_DIR}/ca.cnf -startdate 20200101000000Z -enddate 20200102000000Z -in ${CFW_TEST_TLS_DIR}/expired.csr -out ${CFW_TEST_TLS_DIR}/expired.crt")
     foreach(_cfw_tls_cert_cmd IN LISTS _cfw_tls_cert_cmds)
         separate_arguments(_cfw_tls_cert_args NATIVE_COMMAND
             "${_cfw_tls_cert_cmd}")

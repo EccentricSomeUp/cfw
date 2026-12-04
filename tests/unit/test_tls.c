@@ -90,6 +90,7 @@ static int tls_ctx_server(cfw_tls_ctx_t **ctx)
 
 static int tls_ctx_client_alpn(const char * const *protos,
                                cfw_tls_ctx_t **ctx);
+static int tls_ctx_client_verify(cfw_tls_ctx_t **ctx);
 
 /* Drives both handshakes alternately until both complete, one side
  * fails, or the iteration bound is hit. Returns 0 on success. */
@@ -466,6 +467,77 @@ static int test_tls_client_rejects_bad_ca(void)
     cfw_tls_ctx_destroy(sctx);
     cfw_tls_ctx_destroy(cctx);
     return 0;
+}
+
+/* Drives the handshake expecting the client side to fail
+ * verification; returns 0 when it does. */
+static int tls_expect_client_verify_fail(cfw_tls_conn_t *server,
+                                         cfw_tls_conn_t *client)
+{
+    int client_failed = 0;
+    int i;
+
+    for (i = 0; i < 100000; i++) {
+        cfw_status_t st = cfw_tls_handshake(client);
+        if (st == CFW_ERROR_IO) {
+            client_failed = 1;
+            break;
+        }
+        if (st != CFW_OK && st != CFW_ERROR_WOULDBLOCK) {
+            break;
+        }
+        (void)cfw_tls_handshake(server);
+        if (cfw_tls_handshake_done(client) &&
+            cfw_tls_handshake_done(server)) {
+            break;
+        }
+    }
+    return client_failed && !cfw_tls_handshake_done(client) ? 0 : 1;
+}
+
+/* Negative fixtures minted by CMake (tests/CMakeLists.txt): the
+ * client trusts only ca.crt, so a self-signed server cert and a
+ * CA-signed-but-expired cert must both fail verification. */
+static int test_tls_client_rejects_selfsigned(void)
+{
+    cfw_tls_ctx_t *sctx = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+    cfw_tls_conn_t *server = NULL;
+    cfw_tls_conn_t *client = NULL;
+    cfw_tls_ctx_options_t o;
+    int rc = 1;
+
+    CFW_TEST_ASSERT(make_ctx(&o, "selfsigned.crt", "selfsigned.key",
+                             NULL, 0, &sctx) == 0);
+    CFW_TEST_ASSERT(tls_ctx_client_verify(&cctx) == 0);
+    CFW_TEST_ASSERT(tls_pair(sctx, cctx, &server, &client) == 0);
+    CFW_TEST_ASSERT(tls_expect_client_verify_fail(server, client) == 0);
+    rc = 0;
+    tls_teardown(server, client);
+    cfw_tls_ctx_destroy(sctx);
+    cfw_tls_ctx_destroy(cctx);
+    return rc;
+}
+
+static int test_tls_client_rejects_expired(void)
+{
+    cfw_tls_ctx_t *sctx = NULL;
+    cfw_tls_ctx_t *cctx = NULL;
+    cfw_tls_conn_t *server = NULL;
+    cfw_tls_conn_t *client = NULL;
+    cfw_tls_ctx_options_t o;
+    int rc = 1;
+
+    CFW_TEST_ASSERT(make_ctx(&o, "expired.crt", "expired.key",
+                             NULL, 0, &sctx) == 0);
+    CFW_TEST_ASSERT(tls_ctx_client_verify(&cctx) == 0);
+    CFW_TEST_ASSERT(tls_pair(sctx, cctx, &server, &client) == 0);
+    CFW_TEST_ASSERT(tls_expect_client_verify_fail(server, client) == 0);
+    rc = 0;
+    tls_teardown(server, client);
+    cfw_tls_ctx_destroy(sctx);
+    cfw_tls_ctx_destroy(cctx);
+    return rc;
 }
 
 static int test_tls_server_requires_client_cert(void)
@@ -1344,6 +1416,8 @@ const cfw_test_case cfw_test_tls_cases[] = {
     {"tls_wouldblock_progression", test_tls_wouldblock_progression},
     {"tls_client_verifies_server", test_tls_client_verifies_server},
     {"tls_client_rejects_bad_ca", test_tls_client_rejects_bad_ca},
+    {"tls_client_rejects_selfsigned", test_tls_client_rejects_selfsigned},
+    {"tls_client_rejects_expired", test_tls_client_rejects_expired},
     {"tls_server_requires_client_cert",
      test_tls_server_requires_client_cert},
     {"tls_client_cert_accepted", test_tls_client_cert_accepted},
