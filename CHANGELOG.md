@@ -12,6 +12,13 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
 
 ### Added
 
+- `cfw_fuzz_cookie` coverage-guided fuzz target: `cfw_cookie_parse`
+  on adversarial Cookie header values plus a `cfw_cookie_serialize`
+  round-trip for every stored pair, with a grammar-fragment custom
+  mutator (`CFW_FUZZ_FAMILY_COOKIE`), `cookie.dict`, six corpus
+  seeds, and wiring through `run.sh`, the fuzz-coverage report, and
+  the CI fuzz matrix — closing a named parser-module gap in the
+  fuzz-target coverage matrix.
 - `docs/prior-art.md`: expanded survey of projects in `cfw`'s space —
   now covering embeddable C libraries (libmicrohttpd, CivetWeb,
   Mongoose, Kore, libwebsockets, facil.io/fio-stl, GoAhead, Monkey),

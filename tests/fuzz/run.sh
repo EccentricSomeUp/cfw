@@ -31,7 +31,7 @@ DICT_DIR="tests/fuzz/dicts"
 # built target. libFuzzer prints its flag help for -help=1; the
 # driver reports the flag as an unopenable file instead.
 first_bin=""
-for target in http uri query multipart head_reader ws_proto crypto http1_conn http1_seq http2_seq ws_client ws_server http_client static compress; do
+for target in http uri query cookie multipart head_reader ws_proto crypto http1_conn http1_seq http2_seq ws_client ws_server http_client static compress; do
     if [ -x "$BUILD_DIR/tests/cfw_fuzz_$target" ]; then
         first_bin="$BUILD_DIR/tests/cfw_fuzz_$target"
         break
@@ -50,7 +50,7 @@ fi
 
 mkdir -p build/fuzz-artifacts
 
-for target in http uri query multipart head_reader ws_proto crypto http1_conn http1_seq http2_seq ws_client ws_server http_client static compress; do
+for target in http uri query cookie multipart head_reader ws_proto crypto http1_conn http1_seq http2_seq ws_client ws_server http_client static compress; do
     bin="$BUILD_DIR/tests/cfw_fuzz_$target"
     if [ ! -x "$bin" ]; then
         echo "skip $target (not built: $bin)" >&2
@@ -67,6 +67,7 @@ for target in http uri query multipart head_reader ws_proto crypto http1_conn ht
         http2_seq) dict="$DICT_DIR/h2.dict" ;;
         ws_proto|ws_client|ws_server) dict="$DICT_DIR/ws.dict" ;;
         uri|query) dict="$DICT_DIR/uri.dict" ;;
+        cookie) dict="$DICT_DIR/cookie.dict" ;;
         multipart) dict="$DICT_DIR/multipart.dict" ;;
         static) dict="$DICT_DIR/static.dict" ;;
     esac

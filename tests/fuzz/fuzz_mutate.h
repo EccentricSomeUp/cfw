@@ -27,7 +27,8 @@ typedef enum cfw_fuzz_family {
     CFW_FUZZ_FAMILY_MULTIPART,
     CFW_FUZZ_FAMILY_WS,   /* binary frame headers and UTF-8 payloads */
     CFW_FUZZ_FAMILY_PATH, /* static-file request paths */
-    CFW_FUZZ_FAMILY_H2    /* HTTP/2 frames, HPACK blocks, preface */
+    CFW_FUZZ_FAMILY_H2,   /* HTTP/2 frames, HPACK blocks, preface */
+    CFW_FUZZ_FAMILY_COOKIE /* Cookie/Set-Cookie pair lists */
 } cfw_fuzz_family_t;
 
 /* Mutates `data` (size `size`, capacity `max_size`) in place and

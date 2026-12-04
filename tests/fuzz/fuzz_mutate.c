@@ -194,6 +194,21 @@ static const char *const cfw_fuzz_query_frags[] = {
     "a=\x00" "b=1",
 };
 
+static const char *const cfw_fuzz_cookie_frags[] = {
+    "a=1",                          "session=abc123", "id=42",
+    "a=1; b=2",                     "; ", ";", "=", "&",
+    "a",                            "a=", "a==b", "a=b=c",
+    "\"quoted\"",                   "a=\"v\"", "\"a\"=\"b\"",
+    "a=%20",                        "a=%zz", "a=%ff",
+    "a b=1",                        "a\tb=1", "a\x01" "b=1",
+    "a=\r\n",                       "a=\x7f",
+    "name",                         "=value", ";name=value",
+    ";;a=1;;",                      "a=1;b=2;c=3;d=4",
+    "a=1 ; b=2",                    " a=1", "a=1 ",
+    "a-b_c.d=1",                    "a=b;c=d;e=f",
+    "%3D",                          "a=%3B", "=;",
+};
+
 static const char *const cfw_fuzz_multipart_frags[] = {
     "--boundary\r\n",               "--boundary--\r\n",
     "--\r\n",                       "\r\n--boundary\r\n",
@@ -376,6 +391,9 @@ static size_t cfw_fuzz_frag_count(cfw_fuzz_family_t family)
                sizeof(cfw_fuzz_path_frags[0]);
     case CFW_FUZZ_FAMILY_H2:
         return sizeof(cfw_fuzz_h2_frags) / sizeof(cfw_fuzz_h2_frags[0]);
+    case CFW_FUZZ_FAMILY_COOKIE:
+        return sizeof(cfw_fuzz_cookie_frags) /
+               sizeof(cfw_fuzz_cookie_frags[0]);
     }
     return 0;
 }
@@ -401,6 +419,8 @@ static cfw_fuzz_frag_t cfw_fuzz_frag_at(cfw_fuzz_family_t family,
         return cfw_fuzz_frag_from_text(cfw_fuzz_path_frags[index]);
     case CFW_FUZZ_FAMILY_H2:
         return cfw_fuzz_h2_frags[index];
+    case CFW_FUZZ_FAMILY_COOKIE:
+        return cfw_fuzz_frag_from_text(cfw_fuzz_cookie_frags[index]);
     }
     {
         cfw_fuzz_frag_t empty = { NULL, 0 };

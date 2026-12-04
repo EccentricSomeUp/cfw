@@ -23,7 +23,7 @@ shift || true
 
 if [ "$#" -eq 0 ]; then
     set -- http uri query multipart head_reader ws_proto crypto \
-           http1_conn http1_seq http2_seq ws_client ws_server http_client static compress
+           http1_conn http1_seq http2_seq ws_client ws_server http_client static compress cookie
 fi
 
 printf '%-14s %8s %8s %7s\n' target funcs edges pct
