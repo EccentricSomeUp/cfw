@@ -199,6 +199,13 @@ tool cannot gate anything.
    - *Outbound-request guard audit:* `http_proxy.c`/`proxy.c` — enforce
      that peer-supplied URLs pass the documented validation. SSRF-shaped
      bug class, cheap to check once the contract is written down.
+     **Audited 2026-12-04 — no surface:** both modules are *reverse*
+     proxies whose upstream tables are operator configuration resolved
+     once at create (`cfw_proxy_upstream_t`/`cfw_http_proxy` upstreams);
+     peer input only selects the request-target path forwarded to the
+     already-chosen upstream (`req.target = conn->target` →
+     `up->addr`/`up->host`), never the connection destination. There is
+     no forward-proxy/absolute-URI path for a guard rule to check.
 
    These turn the analyzer from "generic C checker" into "cfw contract
    checker" — directly serving the "verification is a feature"
