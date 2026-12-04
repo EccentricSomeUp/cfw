@@ -121,6 +121,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `CFW_ERROR_INVALID_ARGUMENT`, matching the documented contract that
   callers must use `cfw_fd_pass_send_to` with the peer PID) — the
   missing symbol broke Windows test builds at link time.
+- The IOCP `cfw_pollset` backend (Windows, `CFW_ENABLE_IOCP`) now
+  honors the documented argument contract: `cfw_pollset_modify` and
+  `cfw_pollset_remove` return `CFW_ERROR_INVALID_ARGUMENT` for
+  unregistered handles (previously `CFW_ERROR_NOT_FOUND`), and all
+  entry points reject a NULL pollset instead of dereferencing it.
 
 ## [1.7.0] - 2026-12-01
 
