@@ -565,15 +565,23 @@ cfw_status_t cfw_net_sendfile(cfw_fd_t *sock, intptr_t file_handle,
                              uint64_t offset, size_t count,
                              size_t *written)
 {
+    if (sock == NULL || !cfw_fd_valid(sock) || written == NULL ||
+        file_handle < 0 || offset > (uint64_t)INT64_MAX) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    /* A zero-length transfer is trivially complete on every platform,
+     * including those without a sendfile path. */
+    if (count == 0) {
+        *written = 0;
+        return CFW_OK;
+    }
     /* No zero-copy file-to-socket path on Windows; callers keep the
      * buffered stream fallback (ADR 0090). */
     (void)sock;
     (void)file_handle;
     (void)offset;
     (void)count;
-    if (written != NULL) {
-        *written = 0;
-    }
+    *written = 0;
     return CFW_ERROR_UNAVAILABLE;
 }
 
@@ -1220,14 +1228,16 @@ cfw_status_t cfw_net_sendfile(cfw_fd_t *sock, intptr_t file_handle,
         file_handle < 0 || offset > (uint64_t)INT64_MAX) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
-#if CFW_PLATFORM_LINUX
-    off_t off;
-    ssize_t n;
-
+    /* A zero-length transfer is trivially complete on every platform,
+     * including those without a sendfile path. */
     if (count == 0) {
         *written = 0;
         return CFW_OK;
     }
+#if CFW_PLATFORM_LINUX
+    off_t off;
+    ssize_t n;
+
     off = (off_t)offset;
     /* Explicit-offset form leaves the file's own position untouched,
      * so buffered readers sharing the handle stay consistent. */

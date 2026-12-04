@@ -102,6 +102,14 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   - `cfw_http2_conn_next_event` no longer strands pending events
     (e.g. connection-level `SEND_WINDOW`) queued during the final
     pump — they are surfaced before WOULDBLOCK is returned.
+- `cfw_net_sendfile` honors its documented `count == 0` contract on
+  every platform: POSIX non-Linux targets and Windows previously
+  returned `CFW_ERROR_UNAVAILABLE` even for a no-op transfer, and the
+  Windows stub skipped argument validation entirely.
+- `cfw_fd_pass_send` is now defined on Windows (returning
+  `CFW_ERROR_INVALID_ARGUMENT`, matching the documented contract that
+  callers must use `cfw_fd_pass_send_to` with the peer PID) — the
+  missing symbol broke Windows test builds at link time.
 
 ## [1.7.0] - 2026-12-01
 

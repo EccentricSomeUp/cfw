@@ -322,6 +322,17 @@ static cfw_status_t cfw_fdp_tx_flush(cfw_fdp_chan_t *chan)
     return CFW_OK;
 }
 
+cfw_status_t cfw_fd_pass_send(cfw_fd_t *sock, const cfw_fd_t *fd)
+{
+    /* WSADuplicateSocket binds the duplicated socket to a target
+     * process, so the shorthand cannot pick one; callers must use
+     * cfw_fd_pass_send_to with the peer PID (documented in
+     * cfw/fdpass.h). */
+    (void)sock;
+    (void)fd;
+    return CFW_ERROR_INVALID_ARGUMENT;
+}
+
 cfw_status_t cfw_fd_pass_send_to(cfw_fd_t *sock, const cfw_fd_t *fd,
                                  uint32_t target_pid)
 {
