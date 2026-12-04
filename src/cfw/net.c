@@ -1064,19 +1064,26 @@ cfw_status_t cfw_net_accept(cfw_fd_t *fd, cfw_addr_t *peer,
         return CFW_ERROR_INVALID_ARGUMENT;
     }
 
+    /* EINTR retry: a caught signal must not surface as an accept
+     * failure when no connection was dequeued. */
+    for (;;) {
 #if CFW_HAVE_ACCEPT4
-    int accept_flags = 0;
+        int accept_flags = 0;
 #if CFW_HAVE_SOCK_NONBLOCK
-    accept_flags |= SOCK_NONBLOCK;
+        accept_flags |= SOCK_NONBLOCK;
 #endif
 #if CFW_HAVE_SOCK_CLOEXEC
-    accept_flags |= SOCK_CLOEXEC;
+        accept_flags |= SOCK_CLOEXEC;
 #endif
-    raw = accept4((int)fd->handle, (struct sockaddr *)&ss, &len,
-                  accept_flags);
+        raw = accept4((int)fd->handle, (struct sockaddr *)&ss, &len,
+                      accept_flags);
 #else
-    raw = accept((int)fd->handle, (struct sockaddr *)&ss, &len);
+        raw = accept((int)fd->handle, (struct sockaddr *)&ss, &len);
 #endif
+        if (raw >= 0 || errno != EINTR) {
+            break;
+        }
+    }
     if (raw >= 0) {
 #if !CFW_HAVE_ACCEPT4 || !CFW_HAVE_SOCK_NONBLOCK || !CFW_HAVE_SOCK_CLOEXEC
         int fl = fcntl(raw, F_GETFL, 0);
@@ -1177,11 +1184,19 @@ cfw_status_t cfw_net_send(cfw_fd_t *fd, const void *data, size_t size,
         return CFW_OK;
     }
 
+    /* EINTR means the call was interrupted before any byte moved;
+     * retrying is always safe and prevents a caught signal from
+     * killing an otherwise healthy connection. */
+    for (;;) {
 #if CFW_HAVE_MSG_NOSIGNAL
-    n = send((int)fd->handle, data, size, MSG_NOSIGNAL);
+        n = send((int)fd->handle, data, size, MSG_NOSIGNAL);
 #else
-    n = send((int)fd->handle, data, size, 0);
+        n = send((int)fd->handle, data, size, 0);
 #endif
+        if (n >= 0 || errno != EINTR) {
+            break;
+        }
+    }
     if (n > 0) {
         *sent = (size_t)n;
         return CFW_OK;
@@ -1207,7 +1222,14 @@ cfw_status_t cfw_net_recv(cfw_fd_t *fd, void *buffer, size_t size,
         return CFW_OK;
     }
 
-    n = recv((int)fd->handle, buffer, size, 0);
+    /* EINTR retry: a caught signal must not surface as a connection
+     * error when no byte was transferred. */
+    for (;;) {
+        n = recv((int)fd->handle, buffer, size, 0);
+        if (n >= 0 || errno != EINTR) {
+            break;
+        }
+    }
     if (n > 0) {
         *received = (size_t)n;
         return CFW_OK;
@@ -1241,7 +1263,12 @@ cfw_status_t cfw_net_sendfile(cfw_fd_t *sock, intptr_t file_handle,
     off = (off_t)offset;
     /* Explicit-offset form leaves the file's own position untouched,
      * so buffered readers sharing the handle stay consistent. */
-    n = sendfile((int)sock->handle, (int)file_handle, &off, count);
+    for (;;) {
+        n = sendfile((int)sock->handle, (int)file_handle, &off, count);
+        if (n >= 0 || errno != EINTR) {
+            break;
+        }
+    }
     if (n > 0) {
         *written = (size_t)n;
         return CFW_OK;

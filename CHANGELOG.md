@@ -112,6 +112,11 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   every platform: POSIX non-Linux targets and Windows previously
   returned `CFW_ERROR_UNAVAILABLE` even for a no-op transfer, and the
   Windows stub skipped argument validation entirely.
+- `cfw_net_send`, `cfw_net_recv`, `cfw_net_accept`, and Linux
+  `sendfile` now retry on `EINTR` instead of surfacing
+  `CFW_ERROR_IO`: a caught signal (profilers, `SIGCHLD` handlers,
+  monitoring agents) could previously kill an otherwise healthy
+  nonblocking connection.
 - `cfw_fd_pass_send` is now defined on Windows (returning
   `CFW_ERROR_INVALID_ARGUMENT`, matching the documented contract that
   callers must use `cfw_fd_pass_send_to` with the peer PID) — the
