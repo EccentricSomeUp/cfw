@@ -210,11 +210,14 @@ tool cannot gate anything.
    findings reveal where the hand-rolled analyzer is weak. Cheap, no
    new deps, and it fits the differential-oracle pattern already used
    for HTTP parsers (`tests/differential/`).
-10. **JSON schema + suppression comments.** The `--json` output exists;
-    stabilize its schema (versioned) so other tools consume it. Add
-    `/* cfw_analyze: ignore RULE reason */`-style suppressions with
-    mandatory reasons, audited like flake quarantines — suppression
-    without justification should not survive review.
+10. **JSON schema + suppression comments — landed 2026-12-04.**
+    `--json` output carries `schema: "cfw-analyze/1"` (version constant
+    in `cli.py`) plus `suppressed` and `suppression_warnings` arrays.
+    Inline `/* cfw_analyze: ignore RULE — reason */` directives
+    (same-line or preceding-line, `all`/`*` wildcard, reason
+    mandatory) suppress findings at the source site; suppressed
+    findings stay visible in JSON for audit. Documented in
+    `tools/analyzer/README.md`.
 11. **Expand coverage to `tests/` and `examples/`.** Test code has its
     own memory bugs and examples are user-facing documentation of
     correct usage — findings there are doubly valuable.

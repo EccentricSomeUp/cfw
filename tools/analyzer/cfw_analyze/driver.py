@@ -13,6 +13,7 @@ from .lexer import tokenize
 from .parser import (collect_enum_constants, collect_macro_definitions,
                      collect_typedefs, filter_tokens, parse_file,
                      resolve_numeric_macros)
+from .suppress import apply_suppressions, parse_suppressions
 
 C_EXTENSIONS = (".c", ".h")
 
@@ -39,6 +40,10 @@ class ScanResult:
     functions_analyzed: int = 0
     functions_partial: int = 0
     files_skipped: int = 0
+    # (finding, reason) pairs removed by cfw_analyze: ignore directives,
+    # and "path:line: ..." warnings for malformed directives.
+    suppressed: list = field(default_factory=list)
+    suppression_warnings: list = field(default_factory=list)
 
 
 def _excluded(path, excludes):
@@ -171,9 +176,19 @@ def scan(paths, config=None, recursive=True, excludes=None,
         except Exception as e:
             result.files.append(FileResult(fp, error=f"{type(e).__name__}: {e}"))
             continue
+        directives, malformed = parse_suppressions(text)
+        for mline, raw in malformed:
+            result.suppression_warnings.append(
+                f"{fp}:{mline}: cfw_analyze ignore directive needs a "
+                f"reason: {raw}")
+        if directives:
+            findings, suppressed = apply_suppressions(
+                findings, directives)
+            result.suppressed.extend(
+                (f, reason, fp) for f, reason in suppressed)
         fr = FileResult(fp, functions=nfunc, partial=npart)
         result.files.append(fr)
-        all_findings |= findings
+        all_findings.update(findings)
         result.functions_analyzed += nfunc - npart
         result.functions_partial += npart
     result.findings = sorted(

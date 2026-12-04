@@ -64,13 +64,23 @@ def format_human(result):
     return "\n".join(lines)
 
 
+JSON_SCHEMA_VERSION = 1
+
+
+def _finding_json(f):
+    return {"rule": f.rule, "severity": f.severity,
+            "confidence": f.confidence, "file": f.file, "line": f.line,
+            "col": f.col, "message": f.message, "trace": f.trace}
+
+
 def format_json(result):
     return json.dumps({
-        "findings": [
-            {"rule": f.rule, "severity": f.severity,
-             "confidence": f.confidence, "file": f.file, "line": f.line,
-             "col": f.col, "message": f.message, "trace": f.trace}
-            for f in result.findings],
+        "schema": f"cfw-analyze/{JSON_SCHEMA_VERSION}",
+        "findings": [_finding_json(f) for f in result.findings],
+        "suppressed": [
+            dict(_finding_json(f), reason=reason)
+            for f, reason, _path in result.suppressed],
+        "suppression_warnings": result.suppression_warnings,
         "summary": {
             "files": len(result.files),
             "functions_analyzed": result.functions_analyzed,
@@ -178,6 +188,13 @@ def main(argv=None):
         print(format_json(result))
     else:
         print(format_human(result))
+
+    for warning in result.suppression_warnings:
+        print(f"cfw-analyze: warning: {warning}", file=sys.stderr)
+    if result.suppressed:
+        print(f"cfw-analyze: {len(result.suppressed)} finding(s) "
+              f"suppressed by cfw_analyze ignore directives",
+              file=sys.stderr)
 
     if suppressed:
         print(f"cfw-analyze: {suppressed} baselined finding(s) "

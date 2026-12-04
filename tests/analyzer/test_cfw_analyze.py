@@ -812,5 +812,85 @@ class TestBaseline(unittest.TestCase):
         self.assertTrue(is_baselined(f, bl))
 
 
+class TestSuppressions(unittest.TestCase):
+    """cfw_analyze: ignore directives — applied by scan(), not
+    analyze_file(), since they are a per-file source concern."""
+
+    _NULL_DEREF = """
+void f(void) {
+    int *p = NULL;
+%s
+}
+"""
+
+    def _scan_src(self, src):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "fixture.c")
+            with open(path, "w") as fh:
+                fh.write(src)
+            return scan([path])
+
+    def test_own_line_directive_suppresses_next_line(self):
+        src = self._NULL_DEREF % (
+            "    /* cfw_analyze: ignore NULL_DEREF — test fixture */\n"
+            "    *p = 1;")
+        result = self._scan_src(src)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(len(result.suppressed), 1)
+        _f, reason, _path = result.suppressed[0]
+        self.assertIn("test fixture", reason)
+
+    def test_trailing_directive_suppresses_same_line(self):
+        src = self._NULL_DEREF % (
+            "    *p = 1;  /* cfw_analyze: ignore NULL_DEREF — why */")
+        result = self._scan_src(src)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(len(result.suppressed), 1)
+
+    def test_line_comment_directive(self):
+        src = self._NULL_DEREF % (
+            "    // cfw_analyze: ignore NULL_DEREF - why not\n"
+            "    *p = 1;")
+        result = self._scan_src(src)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(len(result.suppressed), 1)
+
+    def test_wrong_rule_does_not_suppress(self):
+        src = self._NULL_DEREF % (
+            "    /* cfw_analyze: ignore MEMORY_LEAK — wrong rule */\n"
+            "    *p = 1;")
+        result = self._scan_src(src)
+        self.assertEqual(len(result.findings), 1)
+        self.assertEqual(result.findings[0].rule, "NULL_DEREF")
+        self.assertEqual(result.suppressed, [])
+
+    def test_all_rule_suppresses_any(self):
+        src = self._NULL_DEREF % (
+            "    /* cfw_analyze: ignore all — blanket fixture */\n"
+            "    *p = 1;")
+        result = self._scan_src(src)
+        self.assertEqual(result.findings, [])
+        self.assertEqual(len(result.suppressed), 1)
+
+    def test_missing_reason_is_malformed_and_keeps_finding(self):
+        src = self._NULL_DEREF % (
+            "    /* cfw_analyze: ignore NULL_DEREF */\n"
+            "    *p = 1;")
+        result = self._scan_src(src)
+        self.assertEqual(len(result.findings), 1)
+        self.assertEqual(len(result.suppressed), 0)
+        self.assertEqual(len(result.suppression_warnings), 1)
+        self.assertIn("needs a reason", result.suppression_warnings[0])
+
+    def test_directive_does_not_reach_two_lines_down(self):
+        src = self._NULL_DEREF % (
+            "    /* cfw_analyze: ignore NULL_DEREF — too far */\n"
+            "    int unused;\n"
+            "    *p = 1;")
+        result = self._scan_src(src)
+        self.assertEqual(len(result.findings), 1)
+        self.assertEqual(result.suppressed, [])
+
+
 if __name__ == "__main__":
     unittest.main()

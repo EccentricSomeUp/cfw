@@ -20,6 +20,12 @@ guarantees; starting with `1.0`, the public API and ABI are frozen under
   `src/cfw`/`include/cfw` change. The 13 pre-existing `NULL_DEREF`
   findings were triaged: 12 analyzer false positives (recorded in the
   baseline) and 1 real gap fixed below.
+- `tools/analyzer` inline suppressions and versioned JSON output:
+  `/* cfw_analyze: ignore RULE — reason */` directives (same-line or
+  preceding-line, `all`/`*` wildcard, reason mandatory — reason-less
+  directives warn and do not suppress) plus `schema: "cfw-analyze/1"`
+  and a `suppressed` findings array in `--json` output for audit.
+  Ratchet decision recorded as ADR 0123.
 - `cfw_fuzz_cookie` coverage-guided fuzz target: `cfw_cookie_parse`
   on adversarial Cookie header values plus a `cfw_cookie_serialize`
   round-trip for every stored pair, with a grammar-fragment custom

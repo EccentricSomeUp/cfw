@@ -50,6 +50,36 @@ Allocator/release summaries can be extended on the command line:
   baseline, then exit 0. Use after intentional triage changes; the
   checked-in baseline should only ever shrink.
 
+### Inline suppressions
+
+A finding can be suppressed at its source site with a mandatory
+justification:
+
+```c
+/* cfw_analyze: ignore NULL_DEREF — caller validates the pointer */
+*p = 1;
+```
+
+or trailing on the finding's own line:
+
+```c
+*p = 1;  /* cfw_analyze: ignore NULL_DEREF — caller contract */
+```
+
+The directive applies to findings on the comment's line and the
+following line; `RULE` may be a rule name or `all`/`*`. A directive
+without a reason is ignored and reported as a warning — suppressions
+without justification should not survive review. Suppressed findings
+are not counted toward the exit status but are listed (with their
+reasons) under `suppressed` in `--json` output for audit.
+
+### JSON output
+
+`--json` emits schema `cfw-analyze/1`: top-level `findings`,
+`suppressed` (each finding plus its suppression `reason`),
+`suppression_warnings`, and `summary`. Bump
+`cfw_analyze.cli.JSON_SCHEMA_VERSION` on any breaking shape change.
+
 Built-in modeled APIs: `malloc`, `calloc`, `realloc`, `free`, `strdup`,
 `strndup`, `valloc`, `aligned_alloc`, `posix_memalign`, and the project
 wrappers `cfw_arena_create`, `cfw_arena_alloc`, `cfw_arena_alloc_zeroed`,
