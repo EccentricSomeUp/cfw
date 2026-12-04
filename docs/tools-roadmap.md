@@ -218,9 +218,17 @@ tool cannot gate anything.
     mandatory) suppress findings at the source site; suppressed
     findings stay visible in JSON for audit. Documented in
     `tools/analyzer/README.md`.
-11. **Expand coverage to `tests/` and `examples/`.** Test code has its
-    own memory bugs and examples are user-facing documentation of
-    correct usage — findings there are doubly valuable.
+11. **Expand coverage to `tests/` and `examples/` — partially landed
+    2026-12-04.** `scripts/cfw-analyze.sh` now gates `examples/` too
+    (user-facing documentation of correct usage). The first examples
+    scan found one real leak — `catch_all_server` created its arena
+    before argument validation, so the usage-error `return 2` leaked
+    it — fixed by moving creation after parsing, plus one justified
+    inline suppression (`strtoul` always sets `endptr`). `tests/`
+    stays advisory, not gated: property/fuzz tests intentionally
+    contain adversarial patterns (167 mostly-noise findings on first
+    scan) that would drown the ratchet; scan it ad hoc when triaging
+    test-code bugs.
 
 ## Long-term / wild
 

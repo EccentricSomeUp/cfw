@@ -10,10 +10,14 @@
 # Stdlib-only Python; runs in seconds, safe for inner-loop use.
 #
 # Usage: scripts/cfw-analyze.sh [analyzer args] [paths...]
-#   No paths defaults to "src/cfw include/cfw" — public headers must
-#   be scanned too: they carry the typedefs and #define constants
-#   (array sizes, limits) that resolve most "variably-modified array
-#   type" partials in the .c files.
+#   No paths defaults to "src/cfw include/cfw examples" — public
+#   headers must be scanned too: they carry the typedefs and #define
+#   constants (array sizes, limits) that resolve most
+#   "variably-modified array type" partials in the .c files.
+#   examples/ is user-facing documentation of correct usage, so it
+#   gates too. tests/ is deliberately NOT gated: property/fuzz tests
+#   contain intentional adversarial patterns that would drown the
+#   ratchet in noise — scan it ad hoc instead.
 #   --include-generated picks up build/*/include/cfw headers when a
 #   preset has been configured.
 #   Regenerate the baseline after intentional triage changes with:
@@ -24,7 +28,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 if [ "$#" -eq 0 ]; then
-    set -- src/cfw include/cfw
+    set -- src/cfw include/cfw examples
 fi
 
 exec env PYTHONPATH=tools/analyzer python3 -m cfw_analyze \

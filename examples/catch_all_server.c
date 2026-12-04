@@ -45,7 +45,7 @@ static void ok_error(cfw_request_t *req, cfw_response_t *res,
 
 int main(int argc, char **argv)
 {
-    cfw_arena_t *arena = cfw_arena_create(1u << 20);
+    cfw_arena_t *arena;
     cfw_router_t router;
     cfw_dispatch_t dispatch;
     cfw_dispatch_options_t dopt;
@@ -60,12 +60,14 @@ int main(int argc, char **argv)
     }
     if (argc > 2) {
         port = strtoul(argv[2], &end, 10);
+        /* cfw_analyze: ignore NULL_DEREF — strtoul sets endptr, argv is NUL-terminated */
         if (end == argv[2] || *end != '\0' || port == 0 || port > 65535) {
             fprintf(stderr, "usage: %s [host] [port]\n", argv[0]);
             return 2;
         }
     }
 
+    arena = cfw_arena_create(1u << 20);
     if (arena == NULL) {
         return 1;
     }
