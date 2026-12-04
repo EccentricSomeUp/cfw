@@ -6,6 +6,8 @@
 #include <cfw/http2_client.h>
 #include <cfw/http2_conn.h>
 
+#include "private/h2cl_debug.h"
+
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -967,14 +969,25 @@ static int test_h2cl_multiplex(void)
     for (i = 0; i < N; i++) {
         if (results[i].status != CFW_OK) {
             /* Diagnostics for async-loopback flakes: per-stream
-             * status/error_code plus the server's recorded failure. */
+             * status/error_code, the server's recorded failure, and
+             * the client's last conn_fail_all snapshot. */
+            cfw_h2cl_debug_fail_t dbg;
+            memset(&dbg, 0, sizeof(dbg));
+#ifndef CFW_BUILD_SHARED
+            /* Hidden symbol: only linkable against static cfw. */
+            cfw_h2cl_debug_last_fail(client, &dbg);
+#endif
             fprintf(stderr,
                     "h2cl_multiplex stream %zu: status=%d "
                     "error_code=%u status_code=%u | srv.failed=%d "
-                    "fail_status=%d fail_ev=%d requests=%d accepts=%d\n",
+                    "fail_status=%d fail_ev=%d requests=%d accepts=%d "
+                    "| cli.fail_status=%d conn_state=%d h2_state=%d "
+                    "flags=0x%x\n",
                     i, (int)results[i].status, results[i].error_code,
                     results[i].status_code, srv.failed, srv.fail_status,
-                    srv.fail_ev, srv.requests, srv.accepts);
+                    srv.fail_ev, srv.requests, srv.accepts,
+                    (int)dbg.status, dbg.conn_state, dbg.h2_state,
+                    dbg.flags);
         }
     }
     for (i = 0; i < N; i++) {

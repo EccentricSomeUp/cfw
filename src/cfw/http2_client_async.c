@@ -11,6 +11,8 @@
 
 #include <cfw/http2_client.h>
 
+#include "private/h2cl_debug.h"
+
 #include "private/platform_detect.h"
 
 #include <cfw/buffer.h>
@@ -181,6 +183,15 @@ struct cfw_http2_client {
     cfw_poll_event_t *events;
     cfw_h2cl_stop_flag_t stopping;
     size_t active; /* requests on live conns or waiting for a slot */
+
+    /* Test-only diagnostics: snapshot of the most recent
+     * cfw_h2cl_conn_fail_all call, read via
+     * cfw_h2cl_debug_last_fail (private/h2cl_debug.h). */
+    int debug_have_fail;
+    cfw_status_t debug_fail_status;
+    int debug_conn_state;
+    int debug_h2_state;
+    unsigned debug_fail_flags;
 };
 
 /* ------------------------------------------------------------------ */
@@ -1182,6 +1193,35 @@ static void cfw_h2cl_conn_fail_all(cfw_http2_client_t *client,
                                    cfw_status_t status)
 {
     size_t i;
+
+    /* Snapshot the failure context for tests before the conn (and
+     * its h2 state) is released. */
+    client->debug_have_fail = 1;
+    client->debug_fail_status = status;
+    client->debug_conn_state = (int)conn->state;
+    client->debug_h2_state = conn->h2.state;
+    client->debug_fail_flags = 0u;
+    if (conn->h2.failed) {
+        client->debug_fail_flags |= 1u;
+    }
+    if (conn->h2.input_closed) {
+        client->debug_fail_flags |= 2u;
+    }
+    if (cfw_http2_client_conn_is_closed(&conn->h2)) {
+        client->debug_fail_flags |= 4u;
+    }
+    if (!conn->h2_active) {
+        client->debug_fail_flags |= 8u;
+    }
+    if (conn->draining) {
+        client->debug_fail_flags |= 16u;
+    }
+    if (conn->sink_paused) {
+        client->debug_fail_flags |= 32u;
+    }
+    if (conn->h2.goaway_received) {
+        client->debug_fail_flags |= 64u;
+    }
 
     for (i = 0; i < conn->stream_count; i++) {
         cfw_h2cl_stream_t *s = &conn->streams[i];
@@ -2241,4 +2281,20 @@ size_t cfw_http2_client_active(const cfw_http2_client_t *client)
 size_t cfw_http2_client_pending(const cfw_http2_client_t *client)
 {
     return client != NULL ? client->pending_count : 0;
+}
+
+void cfw_h2cl_debug_last_fail(const cfw_http2_client_t *client,
+                              cfw_h2cl_debug_fail_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (client == NULL || !client->debug_have_fail) {
+        return;
+    }
+    out->status = client->debug_fail_status;
+    out->conn_state = client->debug_conn_state;
+    out->h2_state = client->debug_h2_state;
+    out->flags = client->debug_fail_flags;
 }
