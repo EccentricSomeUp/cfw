@@ -158,14 +158,14 @@ tool cannot gate anything.
    `scripts/cfw-test-map.sh` now suggests `scripts/cfw-analyze.sh`
    for any change under `src/cfw/` or `include/cfw/` — the fastest
    inner-loop memory-safety signal, ahead of every ctest filter.
-6. **Documentation/audit wiring.** Add a row to
-   `docs/security/audit-test-matrix.md` (it already cites
-   `tests/analyzer` license checks — the analyzer itself is not
-   listed), mention it in `docs/process/testing.md` next to
-   `cfw_mutate.py`, and decide whether it warrants an ADR. As a dev-only
-   tool it probably does not need one, but if it becomes a merge gate,
-   record the decision anyway — the repo's culture says decisions get
-   recorded.
+6. **Documentation/audit wiring — mostly landed 2026-12-04.** The
+   analyzer is listed in `docs/security/audit-test-matrix.md` §1 and
+   `docs/process/testing.md`; `scripts/cfw-test-map.sh` suggests it
+   for `src/cfw`/`include/cfw` changes. The ratchet decision is
+   recorded as ADR 0123. Remaining: the CI job itself (needs a
+   workflow-file change — `ci.yml` job running
+   `scripts/cfw-analyze.sh` plus `python3 -m unittest
+   tests.analyzer.test_cfw_analyze`).
 
 ## Mid-term — make it smarter where it counts
 
