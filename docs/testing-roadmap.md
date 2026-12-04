@@ -286,8 +286,12 @@ Already listed in `docs/long-term-vision.md`; make it concrete.
   pins time via `cfw_time_set_now_hook`; `cfw_random_set_bytes_hook`
   (`src/cfw/private/random_hook.h`, same hidden-symbol pattern) now
   pins `cfw_random_*` output for session-id, token, and nonce tests.
-  Remaining: auditing call sites for hook-safety (install before
-  threads) and converting flaky-on-entropy tests where they appear.
+  Hook-safety audited 2026-12-04: every install site is single-threaded
+  (no `cfw_thread_create`/`cfw_server_run` in hook-using suites), and
+  `test_main.c` now resets both hooks between cases so a mid-test
+  assert failure cannot leak deterministic time/entropy into later
+  tests. Remaining: converting flaky-on-entropy tests where they
+  appear.
 
 ### Conformance and differential oracles
 

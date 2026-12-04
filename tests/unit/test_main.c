@@ -5,6 +5,16 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef CFW_BUILD_SHARED
+/* Deterministic-seed hooks are global state hidden in shared builds.
+ * CFW_TEST_ASSERT returns early on failure, so a failing hook test
+ * could leave its hook installed and poison every later test; reset
+ * between cases. Static builds only — the symbols do not exist in
+ * shared libraries and no shared-build test can install them. */
+    #include "private/random_hook.h"
+    #include "private/time_hook.h"
+#endif
+
 extern const cfw_test_case cfw_test_arena_cases[];
 extern const cfw_test_case cfw_test_buffer_cases[];
 extern const cfw_test_case cfw_test_checked_arithmetic_cases[];
@@ -216,6 +226,10 @@ int main(int argc, char **argv)
                 } else {
                     printf("PASS %s/%s\n", suite->name, test_case->name);
                 }
+#ifndef CFW_BUILD_SHARED
+                cfw_random_set_bytes_hook(NULL);
+                cfw_time_set_now_hook(NULL);
+#endif
             }
             test_case++;
         }
