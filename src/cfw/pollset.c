@@ -1980,7 +1980,7 @@ cfw_status_t cfw_pollset_add(cfw_pollset_t *pollset, intptr_t handle,
     SOCKET socket;
     SOCKET base;
 
-    if (!cfw_pollset_handle_is_valid(handle) ||
+    if (pollset == NULL || !cfw_pollset_handle_is_valid(handle) ||
         !cfw_pollset_level_is_valid(events)) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
@@ -2022,13 +2022,13 @@ cfw_status_t cfw_pollset_modify(cfw_pollset_t *pollset, intptr_t handle,
     long index;
     cfw_iocp_entry_t *entry;
 
-    if (!cfw_pollset_handle_is_valid(handle) ||
+    if (pollset == NULL || !cfw_pollset_handle_is_valid(handle) ||
         !cfw_pollset_level_is_valid(events)) {
         return CFW_ERROR_INVALID_ARGUMENT;
     }
     index = cfw_iocp_find(pollset, handle);
     if (index < 0) {
-        return CFW_ERROR_NOT_FOUND;
+        return CFW_ERROR_INVALID_ARGUMENT;
     }
     entry = &pollset->entries[index];
     entry->want_in = (events & CFW_POLL_IN) != 0;
@@ -2040,10 +2040,14 @@ cfw_status_t cfw_pollset_modify(cfw_pollset_t *pollset, intptr_t handle,
 
 cfw_status_t cfw_pollset_remove(cfw_pollset_t *pollset, intptr_t handle)
 {
-    long index = cfw_iocp_find(pollset, handle);
+    long index;
 
+    if (pollset == NULL || !cfw_pollset_handle_is_valid(handle)) {
+        return CFW_ERROR_INVALID_ARGUMENT;
+    }
+    index = cfw_iocp_find(pollset, handle);
     if (index < 0) {
-        return CFW_ERROR_NOT_FOUND;
+        return CFW_ERROR_INVALID_ARGUMENT;
     }
     pollset->entries[index] = pollset->entries[pollset->count - 1];
     pollset->count--;

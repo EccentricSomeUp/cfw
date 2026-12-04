@@ -550,12 +550,22 @@ static int test_http1_conn_flush_wouldblock_raw(void)
     CFW_TEST_ASSERT_EQ(cfw_http1_conn_init(&conn, &server_fd, &options),
                        CFW_OK);
 
-    /* The client never reads, so the 32 MiB queue cannot drain. */
-    CFW_TEST_ASSERT_EQ(cfw_http1_conn_queue(&conn, blob, blob_size),
-                       CFW_OK);
-    st = cfw_http1_conn_flush(&conn);
-    CFW_TEST_ASSERT_EQ(st, CFW_ERROR_WOULDBLOCK);
-    CFW_TEST_ASSERT_TRUE(cfw_http1_conn_pending_out(&conn) > 0);
+    /* The client never reads, so the queue cannot drain forever. Kernel
+     * buffering varies widely across platforms — Windows loopback
+     * autotuning can absorb tens of MiB — so keep offering rounds until
+     * WOULDBLOCK surfaces; each fully-flushed round means the kernel
+     * accepted another blob_size, and the buffers are finite. */
+    {
+        int rounds;
+        st = CFW_OK;
+        for (rounds = 0; rounds < 32 && st == CFW_OK; rounds++) {
+            CFW_TEST_ASSERT_EQ(
+                cfw_http1_conn_queue(&conn, blob, blob_size), CFW_OK);
+            st = cfw_http1_conn_flush(&conn);
+        }
+        CFW_TEST_ASSERT_EQ(st, CFW_ERROR_WOULDBLOCK);
+        CFW_TEST_ASSERT_TRUE(cfw_http1_conn_pending_out(&conn) > 0);
+    }
 
     free(blob);
     cfw_http1_conn_free(&conn);

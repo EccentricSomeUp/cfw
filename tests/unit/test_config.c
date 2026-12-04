@@ -249,12 +249,16 @@ static int test_config_env_get(void)
                             sizeof(buf), NULL);
     CFW_TEST_ASSERT_EQ(st, CFW_ERROR_NOT_FOUND);
 
-    /* Empty value is a successful empty string. */
+#if !CFW_PLATFORM_WINDOWS
+    /* Empty value is a successful empty string. Not exercised on
+     * Windows: the CRT cannot represent a present-but-empty variable
+     * (_putenv_s deletes it), so getenv reports NOT_FOUND there. */
     cfw_test_setenv("CFW_TEST_CONFIG_ENV_EMPTY", "", 1);
     st = cfw_config_env_get("CFW_TEST_CONFIG_ENV_EMPTY", buf,
                             sizeof(buf), NULL);
     CFW_TEST_ASSERT_EQ(st, CFW_OK);
     CFW_TEST_ASSERT_STR_EQ(buf, "");
+#endif
 
     /* Invalid names rejected before lookup. */
     CFW_TEST_ASSERT_EQ(cfw_config_env_get("", buf, sizeof(buf), NULL),
