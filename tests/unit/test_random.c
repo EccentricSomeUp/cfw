@@ -84,7 +84,9 @@ static int test_random_below(void)
 
 /* Deterministic source hook (private/random_hook.h): while installed,
  * every cfw_random_* call draws from the hook; NULL restores the OS
- * source. Mirrors the cfw_time_set_now_hook pattern. */
+ * source. Mirrors the cfw_time_set_now_hook pattern. The hook symbol
+ * is hidden in shared builds, so this suite is static-only. */
+#ifndef CFW_BUILD_SHARED
 static uint64_t cfw_test_rand_state;
 
 static cfw_status_t cfw_test_rand_bytes(void *buffer, size_t size)
@@ -152,11 +154,14 @@ static int test_random_hook(void)
     CFW_TEST_ASSERT_EQ(cfw_random_bytes(buf, sizeof(buf)), CFW_OK);
     return 0;
 }
+#endif /* !CFW_BUILD_SHARED */
 
 const cfw_test_case cfw_test_random_cases[] = {
     {"random_bytes", test_random_bytes},
     {"random_u64", test_random_u64},
     {"random_below", test_random_below},
+#ifndef CFW_BUILD_SHARED
     {"random_hook", test_random_hook},
+#endif
     {NULL, NULL},
 };
