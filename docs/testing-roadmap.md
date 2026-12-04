@@ -366,11 +366,19 @@ one:
   failures into `build/flake-report.txt`; the nightly `flake` CI job
   uploads the report as an artifact so pass rates can be tracked over
   time. Statistical auto-quarantine remains open.
-- **Shutdown-drain harness.** SIGTERM mid-load; assert connections drain
-  and there are no UAF/leaks under ASan. Extends `cfw-soak.sh` with a
-  lifecycle dimension. (Slow-peer fixtures — trickled bytes asserting
-  timeout enforcement — already landed as `chaos_slowloris`-style cases
-  in `tests/integration/test_chaos.c`.)
+- **Shutdown-drain harness.** *Landed 2026-12-04:*
+  `server_run_drain_under_load` in `tests/unit/test_server.c` stops
+  the server mid-load with six connections in mixed states
+  (completed keep-alive, mid-request dribble), asserts queued
+  responses flush and closed peers reap during `drain_timeout`,
+  and verifies survivors stay tracked. It runs under the
+  sanitizers leg, so teardown UAF/leaks surface there; true
+  SIGTERM-signal delivery remains covered indirectly by
+  `cfw_server_stop` (the supported cross-thread path) plus
+  `windows_smoke`/`bench` lifecycle usage. Extends `cfw-soak.sh`
+  with a lifecycle dimension. (Slow-peer fixtures — trickled bytes
+  asserting timeout enforcement — already landed as
+  `chaos_slowloris`-style cases in `tests/integration/test_chaos.c`.)
 
 ## Far-future / differentiators
 

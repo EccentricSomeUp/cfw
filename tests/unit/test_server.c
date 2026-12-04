@@ -2478,6 +2478,122 @@ static int test_server_run_and_drain(void)
     return 0;
 }
 
+/* SIGTERM-equivalent mid-load: several connections in mixed states
+ * (completed keep-alive, mid-request) when cfw_server_stop lands.
+ * The drain phase must flush queued responses, reap closed peers,
+ * and return within drain_timeout with the survivors still tracked.
+ * Runs under ASan/LSan in the sanitizers leg, so conn teardown
+ * UAF/leaks surface here. */
+static int test_server_run_drain_under_load(void)
+{
+    enum { NCLIENTS = 6, NDONE = 4 };
+    cfw_test_server ts;
+    cfw_fd_t clients[NCLIENTS];
+    char response[8192];
+    cfw_duration_t drain;
+    cfw_status_t st;
+    size_t used;
+    int i;
+    int attempts;
+
+    cfw_duration_from_millis(2000, &drain);
+    CFW_TEST_ASSERT_EQ(cfw_test_server_setup_ex(
+                           &ts, (cfw_duration_t){0},
+                           (cfw_duration_t){0}, drain, 16, "127.0.0.1",
+                           NULL, NULL, NULL, NULL, NULL, 0, 0, 0),
+                       0);
+
+    for (i = 0; i < NCLIENTS; i++) {
+        cfw_fd_init(&clients[i]);
+        CFW_TEST_ASSERT_EQ(cfw_test_connect(
+                               &clients[i],
+                               cfw_server_port(&ts.server)),
+                           CFW_OK);
+    }
+
+    /* NDONE clients send a complete request; the rest dribble a
+     * partial head so they are mid-request at stop time. */
+    for (i = 0; i < NDONE; i++) {
+        CFW_TEST_ASSERT_EQ(cfw_test_send(
+                               &clients[i],
+                               "GET /hello HTTP/1.1\r\n"
+                               "Host: drain\r\n\r\n"),
+                           0);
+    }
+    for (; i < NCLIENTS; i++) {
+        CFW_TEST_ASSERT_EQ(cfw_test_send(&clients[i], "GET /hel"), 0);
+    }
+
+    /* Pump until every conn is accepted and the complete requests
+     * have been dispatched. */
+    for (attempts = 0; attempts < 500; attempts++) {
+        cfw_timepoint_t deadline;
+        cfw_duration_t slice;
+        cfw_duration_from_millis(10, &slice);
+        cfw_deadline_from_now(&deadline, slice);
+        CFW_TEST_ASSERT_EQ(cfw_server_step(&ts.server, &deadline),
+                           CFW_OK);
+        if (cfw_server_connection_count(&ts.server) == NCLIENTS &&
+            cfw_server_requests_total(&ts.server) == (uint64_t)NDONE) {
+            break;
+        }
+    }
+    CFW_TEST_ASSERT_EQ(cfw_server_connection_count(&ts.server),
+                       NCLIENTS);
+    CFW_TEST_ASSERT_EQ(cfw_server_requests_total(&ts.server),
+                       (uint64_t)NDONE);
+
+    /* Drain must flush the queued responses before run() returns. */
+    for (i = 0; i < NDONE; i++) {
+        used = 0;
+        for (attempts = 0; attempts < 200 &&
+             used + 1 < sizeof(response); attempts++) {
+            intptr_t n = cfw_test_sock_recv(&clients[i],
+                                            response + used,
+                                            sizeof(response) - used - 1);
+            if (n > 0) {
+                used += (size_t)n;
+                if (cfw_test_contains(response, used, "200 OK")) {
+                    break;
+                }
+            } else {
+                cfw_test_sleep_us(1000);
+            }
+        }
+        response[used] = '\0';
+        CFW_TEST_ASSERT_TRUE(cfw_test_contains(response, used,
+                                               "200 OK"));
+    }
+
+    /* Half the completed conns close (FIN) so they reap during drain;
+     * the rest stay open and hit the drain_timeout deadline. */
+    for (i = 0; i < NDONE / 2; i++) {
+        cfw_fd_close(&clients[i]);
+        cfw_fd_init(&clients[i]);
+    }
+
+    cfw_server_stop(&ts.server);
+    st = cfw_server_run(&ts.server);
+    CFW_TEST_ASSERT_EQ(st, CFW_OK);
+    CFW_TEST_ASSERT_TRUE(cfw_server_is_stopping(&ts.server));
+
+    /* The closed peers were reaped; the still-open ones (one
+     * keep-alive idle, two mid-request) remain tracked until the
+     * caller tears down. */
+    CFW_TEST_ASSERT_EQ(cfw_server_requests_total(&ts.server),
+                       (uint64_t)NDONE);
+    CFW_TEST_ASSERT_EQ(cfw_server_connection_count(&ts.server),
+                       NCLIENTS - NDONE / 2);
+
+    for (i = NDONE / 2; i < NCLIENTS; i++) {
+        if (cfw_fd_valid(&clients[i])) {
+            cfw_fd_close(&clients[i]);
+        }
+    }
+    cfw_test_server_teardown(&ts);
+    return 0;
+}
+
 /* ---------------- Protocol upgrades (ADR 0034) ---------------- */
 
 static cfw_status_t cfw_test_upgrade_handler(cfw_request_t *req,
@@ -6317,6 +6433,7 @@ const cfw_test_case cfw_test_server_cases[] = {
     {"server_soak", test_server_soak},
     {"server_drain_after_stop", test_server_drain_after_stop},
     {"server_run_and_drain", test_server_run_and_drain},
+    {"server_run_drain_under_load", test_server_run_drain_under_load},
     {"server_expect_continue", test_server_expect_continue},
     {"server_keep_alive_timeout", test_server_keep_alive_timeout},
     {"server_dns_listen", test_server_dns_listen},
