@@ -149,9 +149,16 @@ tool cannot gate anything.
    project typedefs and `#define` constants (array sizes, limits) and
    cut partial functions from 15 to 2; and `BUILTIN_TYPE_NAMES` gained
    the zlib typedefs `compress.c` casts through, fixing the only parse
-   error. Remaining: `SSL_*`/`BIO_*` summaries for `tls.c`, a
-   project-level `--config` for `cfw_buffer_*`/`CFW_OK` out-param
-   idioms, and `CMSG_SPACE`-style function-like libc macros (the two
+   error. `SSL_*` summaries for `tls.c` landed 2026-12-04 as
+   `tools/analyzer/cfw-analyze.json` + `--config` (`alloc_any`,
+   `out_borrow`, OpenSSL ownership pairs — gate stays clean,
+   confirming the `SSL_get1_*`/`X509_free` and `d2i`/`SSL_SESSION_free`
+   pairings); the `--config` mechanism also covers the
+   `cfw_buffer_*`/`CFW_OK` out-param idiom (largely moot —
+   `cfw_arena_alloc*` is a built-in out-handler and the
+   checked-arithmetic/`cfw_buffer_*` writers produce scalars/structs,
+   not tracked pointers). Remaining: `CMSG_SPACE`-style
+   function-like libc macros (the two
    remaining partials in `fdpass.c` — modeling their values is
    platform-dependent, so partial may be the right answer there).
 5. **Integrate with targeted test selection — landed 2026-12-04.**

@@ -208,6 +208,15 @@ class FunctionAnalyzer:
             "cfw_arena_alloc": 2, "cfw_arena_alloc_zeroed": 2,
             "posix_memalign": 0,
         }
+        # out-param writers whose result is BORROWED (points into the
+        # callee, e.g. SSL_get0_alpn_selected): modeled like out-param
+        # allocators but the object is escaped so it is never
+        # leak-tracked as caller-owned.
+        self.out_borrow_fns = dict(config.get("out_borrow", {}))
+        # allocators with foreign signatures where no argument is a
+        # size (SSL_new, SSL_get1_peer_certificate, ...): result is a
+        # fresh tracked object of unknown size.
+        self.alloc_any_fns = set(config.get("alloc_any", []))
         self.alloc_size_fns = {"malloc", "calloc", "realloc", "strdup",
                                "strndup", "valloc", "aligned_alloc"}
         self._site_ids = {}
@@ -562,7 +571,8 @@ class FunctionAnalyzer:
             if lhs[0] == "var" and rhs[0] == "call" \
                     and self._last_out_writes:
                 cname = self.callee_name(rhs[1])
-                if cname in self.out_handlers:
+                if cname in self.out_handlers or \
+                        cname in self.out_borrow_fns:
                     st.outmap[lhs[1]] = frozenset(self._last_out_writes)
             return v
         # compound assignment: eval both, produce approx value, assign
@@ -703,6 +713,8 @@ class FunctionAnalyzer:
             size = argvals[0][1] if argvals and argvals[0][0] == "int" \
                 else (None, None)
             return self.do_alloc(st, size, line, name, site=id(expr))
+        if name in self.alloc_any_fns:
+            return self.do_alloc(st, None, line, name, site=id(expr))
         if name == "strdup" or name == "strndup":
             return self.do_alloc(st, None, line, name, site=id(expr))
         if name == "aligned_alloc":
@@ -711,8 +723,10 @@ class FunctionAnalyzer:
             self.check_alloc_size(st, [argvals[1]] if argvals else [],
                                   line, name)
             return self.do_alloc(st, size, line, name, site=id(expr))
-        if name in self.out_handlers:
-            idx = self.out_handlers[name]
+        if name in self.out_handlers or name in self.out_borrow_fns:
+            idx = (self.out_handlers.get(name)
+                   if name in self.out_handlers
+                   else self.out_borrow_fns[name])
             self.do_out_alloc(st, argvals, idx, line, name)
             return int_val(0, 1)  # status code
         if name in self.alloc_handlers:
@@ -814,7 +828,8 @@ class FunctionAnalyzer:
             if len(st.objs) >= MAX_OBJS:
                 return
             st.objs[oid] = new_obj(None, line, name)
-            st.objs[oid][2] = name.startswith("cfw_arena")
+            st.objs[oid][2] = name.startswith("cfw_arena") or \
+                name in self.out_borrow_fns
         if idx < len(argvals):
             av = argvals[idx]
             if av[0] == "addr" and av[1] is not None:
@@ -1065,7 +1080,8 @@ class FunctionAnalyzer:
             if call_side[0] != "call":
                 continue
             cname = self.callee_name(call_side[1])
-            if cname not in self.out_handlers:
+            if cname not in self.out_handlers and \
+                    cname not in self.out_borrow_fns:
                 continue
             if self._status_const_kind(other) != "ok":
                 continue
@@ -1079,7 +1095,8 @@ class FunctionAnalyzer:
                 hit = False
                 for oid in v[1]:
                     o = st.objs.get(oid)
-                    if o is not None and o[6] in self.out_handlers:
+                    if o is not None and (o[6] in self.out_handlers or
+                                          o[6] in self.out_borrow_fns):
                         hit = True
                         break
                 if hit:
@@ -1355,7 +1372,8 @@ class FunctionAnalyzer:
                         st.vars[name] = UNKNOWN
                     if d.init[0] == "call" and self._last_out_writes:
                         cname = self.callee_name(d.init[1])
-                        if cname in self.out_handlers:
+                        if cname in self.out_handlers or \
+                                cname in self.out_borrow_fns:
                             st.outmap[name] = frozenset(
                                 self._last_out_writes)
                 else:

@@ -1,0 +1,23 @@
+{
+  "alloc_any": [
+    "SSL_new",
+    "SSL_CTX_new",
+    "SSL_get1_peer_certificate",
+    "d2i_SSL_SESSION"
+  ],
+  "free": [
+    "SSL_free",
+    "SSL_CTX_free",
+    "SSL_SESSION_free",
+    "X509_free"
+  ],
+  "borrow": [
+    "SSL_get_session",
+    "SSL_get_servername",
+    "SSL_get_rbio",
+    "SSL_get_wbio"
+  ],
+  "out_borrow": {
+    "SSL_get0_alpn_selected": 1
+  }
+}

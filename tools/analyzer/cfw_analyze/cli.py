@@ -12,6 +12,20 @@ from .driver import scan
 
 def build_config(args):
     config = {}
+    if getattr(args, "config", None):
+        import json as _json
+        try:
+            with open(args.config, "r", encoding="utf-8") as fh:
+                file_cfg = _json.load(fh)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot load --config {args.config}: {exc}",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        if not isinstance(file_cfg, dict):
+            print(f"error: --config {args.config} must contain a "
+                  "JSON object", file=sys.stderr)
+            raise SystemExit(2)
+        config.update(file_cfg)
     mapping = {
         "alloc": args.alloc_fn,
         "calloc": args.calloc_fn,
@@ -21,7 +35,8 @@ def build_config(args):
     }
     for key, vals in mapping.items():
         if vals:
-            config[key] = vals
+            config.setdefault(key, [])
+            config[key] = list(config[key]) + list(vals)
     if args.out_param:
         # NAME:ARGIDX
         out = {}
@@ -35,9 +50,13 @@ def build_config(args):
                           file=sys.stderr)
             else:
                 out[spec] = 2
-        config["out_param"] = out
+        base = config.get("out_param") or {}
+        merged = dict(base)
+        merged.update(out)
+        config["out_param"] = merged
     if args.define:
-        config["defines"] = list(args.define)
+        config["defines"] = list(config.get("defines") or []) + \
+            list(args.define)
     return config
 
 
@@ -148,6 +167,11 @@ def main(argv=None):
                     metavar="NAME[=VALUE]",
                     help="pretend NAME is defined for preprocessor "
                          "conditionals (repeatable; VALUE may be numeric)")
+    ap.add_argument("--config", metavar="FILE",
+                    help="JSON file of modeled-API facts merged with the "
+                         "command-line flags (keys: alloc, calloc, "
+                         "realloc, free, borrow, alloc_any, out_param, "
+                         "out_borrow, defines)")
     ap.add_argument("--baseline", metavar="FILE",
                     help="suppress findings listed in FILE "
                          "(path:line[:RULE] entries, '#' comments); "

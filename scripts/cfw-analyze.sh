@@ -33,5 +33,6 @@ fi
 
 exec env PYTHONPATH=tools/analyzer python3 -m cfw_analyze \
     --include-generated \
+    --config tools/analyzer/cfw-analyze.json \
     --baseline tools/analyzer/baseline.txt \
     "$@"

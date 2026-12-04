@@ -39,6 +39,14 @@ Allocator/release summaries can be extended on the command line:
   through an argument (default index 2, i.e. `f(..., &out)`)
 - `--define NAME[=VALUE]` — pretend `NAME` is defined for preprocessor
   conditionals (repeatable; `VALUE` may be a numeric constant expression)
+- `--config FILE` — JSON file of the same modeled-API facts, merged
+  with the command-line flags. Keys: `alloc`, `calloc`, `realloc`,
+  `free`, `borrow` (name lists), `alloc_any` (allocators whose
+  arguments carry no size, e.g. `SSL_new`), `out_param` and
+  `out_borrow` (`{name: arg-index}` maps; `out_borrow` marks the
+  written object borrowed/escaped, e.g. `SSL_get0_alpn_selected`),
+  and `defines`. The checked-in `tools/analyzer/cfw-analyze.json`
+  models the OpenSSL surface used by `src/cfw/tls.c`.
 - `--include-generated` — also read generated CMake headers under
   `build/*/include/cfw` for platform/configuration macro values
 - `--baseline FILE` — suppress findings listed in FILE

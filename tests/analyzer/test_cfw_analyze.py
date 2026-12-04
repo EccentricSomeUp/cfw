@@ -396,6 +396,79 @@ cfw_arena_t *f(void) {
         self.assertIsNone(has(fs, "MEMORY_LEAK"))
 
 
+class TestConfigModels(unittest.TestCase):
+    """Project-config modeled APIs: alloc_any (foreign-signature
+    allocators), out_borrow (borrowed out-param writers), and the
+    --config JSON plumbing in cli.build_config."""
+
+    def test_alloc_any_tracks_leak(self):
+        src = """
+void *SSL_new(void *m);
+void f(void *m) {
+    void *ssl = SSL_new(m);
+    (void)ssl;
+}
+"""
+        fs = analyze(src, config={"alloc_any": ["SSL_new"]})
+        self.assertIsNotNone(has(fs, "MEMORY_LEAK", "definite"))
+
+    def test_out_borrow_not_leak_tracked(self):
+        src = """
+void SSL_get0_alpn_selected(void *ssl, const unsigned char **out,
+                            unsigned int *len);
+void f(void *ssl) {
+    const unsigned char *data = NULL;
+    unsigned int len = 0;
+    SSL_get0_alpn_selected(ssl, &data, &len);
+    (void)data;
+}
+"""
+        fs = analyze(src, config={"out_borrow": {
+            "SSL_get0_alpn_selected": 1}})
+        self.assertIsNone(has(fs, "MEMORY_LEAK"))
+
+    def test_out_borrow_clears_null_on_success(self):
+        # Modeled out_borrow writer + CFW_OK status check: the
+        # surviving path has a non-NULL out-param, so no NULL_DEREF.
+        src = """
+cfw_status_t grab(void *o, int *out);
+void f(void) {
+    int *p = NULL;
+    if (grab(NULL, &p) != CFW_OK) {
+        return;
+    }
+    *p = 1;
+}
+"""
+        fs = analyze(src, config={"out_borrow": {"grab": 1}})
+        self.assertIsNone(has(fs, "NULL_DEREF"))
+
+    def test_build_config_merges_file_and_cli(self):
+        import json
+        import tempfile
+        from cfw_analyze import cli
+
+        class Args:
+            pass
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = os.path.join(td, "m.json")
+            with open(cfg, "w") as fh:
+                json.dump({"alloc_any": ["A"],
+                           "out_borrow": {"B": 1},
+                           "defines": ["X=1"]}, fh)
+            args = Args()
+            args.config = cfg
+            args.alloc_fn = args.calloc_fn = args.realloc_fn = []
+            args.free_fn = args.borrow_fn = []
+            args.out_param = []
+            args.define = ["Y=2"]
+            config = cli.build_config(args)
+        self.assertEqual(config["alloc_any"], ["A"])
+        self.assertEqual(config["out_borrow"], {"B": 1})
+        self.assertEqual(config["defines"], ["X=1", "Y=2"])
+
+
 class TestTokenizer(unittest.TestCase):
     def test_comments_and_strings_ignored(self):
         src = r'''
