@@ -214,6 +214,25 @@ class FunctionAnalyzer:
         self._reported = set()
         self._last_out_writes = set()
         self._report_enabled = True
+        # Interprocedural summary facts collected while analyzing this
+        # function (driver.py feeds them back as caller-side models):
+        # _sum_frees: param indices whose bare variable is passed to a
+        # modeled deallocator anywhere in the body (may-free);
+        # _sum_ret_ptr/_sum_ret_null/_sum_ret_unknown: return-kind
+        # evidence — some return yields a pointer, some return may
+        # yield NULL (null-flagged pointer, NULL literal, or unknown),
+        # some return is unknown-typed (could be a null pointer).
+        self._sum_frees = set()
+        self._sum_ret_ptr = False
+        self._sum_ret_null = False
+        self._sum_ret_unknown = False
+        self._param_index = {}
+        for _i, _p in enumerate(func.params):
+            _nm = _p[0]
+            self._param_index[_nm] = _i
+            self._param_index[_nm.lstrip("?")] = _i
+        # caller-side summaries: name -> (frees frozenset, ret_ptr bool)
+        self.summaries = dict(config.get("summaries", {}))
 
     # ---------------------------------------------------------- helpers
     def site_id(self, expr):
@@ -665,6 +684,7 @@ class FunctionAnalyzer:
         if name in self.free_fns or name in self.builtin_free \
                 or name in self.free_handlers:
             self.do_free(st, argvals, line, name)
+            self._note_freed_param(args)
             return VOID
         if name in self.realloc_fns:
             return self.do_realloc(st, argvals, line)
@@ -694,8 +714,46 @@ class FunctionAnalyzer:
         if name in self.borrow_fns:
             self.check_mem_args(st, name, argvals, args, line)
             return UNKNOWN
+        if name in self.summaries:
+            return self._apply_summary(st, name, args, argvals, line)
         # default: unknown call -- escape pointer arguments
         self.escape_call_args(st, args, argvals)
+        return UNKNOWN
+
+    def _note_freed_param(self, arg_exprs):
+        """Record that a bare parameter variable reached a modeled
+        deallocator — feeds the interprocedural 'may free arg N'
+        summary. Aliased frees (q = p; free(q)) are not tracked."""
+        if not arg_exprs:
+            return
+        a0 = arg_exprs[0]
+        if a0[0] == "var":
+            idx = self._param_index.get(a0[1].lstrip("?"))
+            if idx is not None:
+                self._sum_frees.add(idx)
+
+    def _apply_summary(self, st, name, args, argvals, line):
+        """Caller-side effect of an interprocedural summary: mark
+        may-freed the caller objects behind parameters the callee may
+        release, escape remaining pointer args (unknown side effects),
+        and return a pointer value when the callee returns one —
+        may-be-null only when the callee can actually yield NULL."""
+        frees, ret_kind = self.summaries[name]
+        for idx in frees:
+            if idx >= len(argvals):
+                continue
+            v = argvals[idx]
+            if v[0] != "ptr":
+                continue
+            for oid in v[1]:
+                o = st.objs.get(oid)
+                if o is not None and o[0] != {FREED}:
+                    o[0] = {LIVE, FREED}
+        self.escape_call_args(st, args, argvals)
+        if ret_kind == 2:
+            return ptr_val((), null=True, unk=True)
+        if ret_kind == 1:
+            return ptr_val((), null=False, unk=True)
         return UNKNOWN
 
     def _alloc_simple(self, st, argvals, line):
@@ -1199,6 +1257,14 @@ class FunctionAnalyzer:
                         o = st.objs.get(oid)
                         if o is not None:
                             o[3] = True
+                    self._sum_ret_ptr = True
+                    if v[2]:
+                        self._sum_ret_null = True
+                elif v[0] == "int" and v[1] == (0, 0):
+                    # NULL / 0 literal: a null pointer on ptr returns
+                    self._sum_ret_null = True
+                elif v[0] == "unknown":
+                    self._sum_ret_unknown = True
         elif tag == "opaque":
             # unanalyzable statement: unbind pointer vars, escape objects
             for name, v in list(st.vars.items()):

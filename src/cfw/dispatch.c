@@ -264,7 +264,10 @@ static cfw_status_t cfw_dispatch_route_miss(const cfw_dispatch_t *dispatch,
                         continue;
                     }
                     mn = cfw_http_method_name((cfw_http_method_t)m);
+                    /* cfw_analyze: ignore NULL_DEREF — m ranges 1..9,
+                     * exactly the named-method enums */
                     ml = strlen(mn);
+                    /* cfw_analyze: ignore NULL_DEREF — same enum range */
                     memcpy(w, mn, ml);
                     w += ml;
                     *w++ = ',';

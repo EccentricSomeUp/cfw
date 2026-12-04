@@ -892,5 +892,116 @@ void f(void) {
         self.assertEqual(result.suppressed, [])
 
 
+class TestInterprocedural(unittest.TestCase):
+    """Depth-1 summaries: uniquely-named functions contribute
+    'may release arg N' and 'returns pointer' facts that callers
+    consume as models."""
+
+    def _scan_files(self, files):
+        with tempfile.TemporaryDirectory() as td:
+            paths = []
+            for name, src in files.items():
+                path = os.path.join(td, name)
+                with open(path, "w") as fh:
+                    fh.write(src)
+                paths.append(path)
+            return scan(paths)
+
+    def test_callee_free_param_marks_may_freed(self):
+        result = self._scan_files({"fixture.c": """
+static void kill(int *p) {
+    free(p);
+}
+void f(void) {
+    int *x = malloc(4);
+    kill(x);
+    x[0] = 1;
+}
+"""})
+        self.assertIsNotNone(has(result.findings, "USE_AFTER_FREE",
+                                  "possible"))
+
+    def test_callee_not_freeing_leaves_live(self):
+        result = self._scan_files({"fixture.c": """
+static void keep(int *p) {
+    (void)p;
+}
+void f(void) {
+    int *x = malloc(4);
+    keep(x);
+    x[0] = 1;
+    free(x);
+}
+"""})
+        self.assertIsNone(has(result.findings, "USE_AFTER_FREE"))
+        self.assertIsNone(has(result.findings, "MEMORY_LEAK"))
+
+    def test_returns_nullable_pointer_flagged(self):
+        result = self._scan_files({"fixture.c": """
+void *mk(int fail) {
+    if (fail) {
+        return NULL;
+    }
+    return malloc(4);
+}
+void g(void) {
+    int *p = mk(0);
+    *p = 1;
+}
+"""})
+        self.assertIsNotNone(has(result.findings, "NULL_DEREF",
+                                  "possible"))
+
+    def test_returns_nonnull_pointer_not_flagged(self):
+        result = self._scan_files({"fixture.c": """
+int storage;
+int *addr_of(void) {
+    return &storage;
+}
+void g(void) {
+    int *p = addr_of();
+    *p = 1;
+}
+"""})
+        self.assertIsNone(has(result.findings, "NULL_DEREF"))
+
+    def test_same_name_functions_get_no_summary(self):
+        # 'dup' is defined in both files: cannot tell which the caller
+        # resolves to, so no frees-arg summary is applied.
+        result = self._scan_files({
+            "a.c": """
+void dup(int *p) {
+    free(p);
+}
+""",
+            "b.c": """
+void dup(int *p) {
+    (void)p;
+}
+""",
+            "c.c": """
+void dup(int *p);
+void f(void) {
+    int *x = malloc(4);
+    dup(x);
+    x[0] = 1;
+    free(x);
+}
+"""})
+        self.assertIsNone(has(result.findings, "USE_AFTER_FREE"))
+
+    def test_int_return_gets_no_pointer_summary(self):
+        result = self._scan_files({"fixture.c": """
+int add(int a, int b) {
+    return a + b;
+}
+void g(void) {
+    int *p = (int *)(long)add(1, 2);
+    (void)p;
+}
+"""})
+        self.assertIsNone(has(result.findings, "NULL_DEREF"))
+
+
 if __name__ == "__main__":
     unittest.main()

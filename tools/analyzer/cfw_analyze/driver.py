@@ -89,30 +89,45 @@ def collect_files(paths, recursive=True, excludes=None, include=None):
     return out, skipped
 
 
+def parse_source(path, text, config):
+    return parse_file(path, text, extra_typedefs=config.get("typedefs",
+                                                            ()),
+                      extra_macros=config.get("numeric_macros", ()),
+                      extra_defines=config.get("defines", ()),
+                      extra_enum_constants=config.get("enum_constants",
+                                                      ()))
+
+
+def _analyze_func(func, findings, config):
+    """Analyze one parsed function. Returns (n_partial, analyzer)."""
+    builder = CFGBuilder(func)
+    exit_id = builder.new_node(("exit", 0))
+    try:
+        entry, nodes = builder.build(func.body, exit_id)
+    except Exception:
+        return 1, None
+    analyzer = FunctionAnalyzer(func, findings, config)
+    analyzer.analyze(entry, nodes, exit_id,
+                     loop_heads=builder.loop_heads)
+    partial = 1 if (builder.partial or func.partial) else 0
+    return partial, analyzer
+
+
+def analyze_funcs(funcs, config):
+    """Analyze pre-parsed functions. Returns (findings, n_partial)."""
+    findings = set()
+    n_partial = 0
+    for func in funcs:
+        part, _analyzer = _analyze_func(func, findings, config)
+        n_partial += part
+    return findings, n_partial
+
+
 def analyze_file(path, text, config):
     """Analyze one file's text. Returns (findings, n_funcs, n_partial,
     error_or_None)."""
-    findings = set()
-    funcs = parse_file(path, text, extra_typedefs=config.get("typedefs",
-                                                            ()),
-                       extra_macros=config.get("numeric_macros", ()),
-                       extra_defines=config.get("defines", ()),
-                       extra_enum_constants=config.get("enum_constants",
-                                                       ()))
-    n_partial = 0
-    for func in funcs:
-        builder = CFGBuilder(func)
-        exit_id = builder.new_node(("exit", 0))
-        try:
-            entry, nodes = builder.build(func.body, exit_id)
-        except Exception:
-            n_partial += 1
-            continue
-        analyzer = FunctionAnalyzer(func, findings, config)
-        analyzer.analyze(entry, nodes, exit_id,
-                         loop_heads=builder.loop_heads)
-        if builder.partial or func.partial:
-            n_partial += 1
+    funcs = parse_source(path, text, config)
+    findings, n_partial = analyze_funcs(funcs, config)
     return findings, len(funcs), n_partial, None
 
 
@@ -166,16 +181,59 @@ def scan(paths, config=None, recursive=True, excludes=None,
                 pass
         config["enum_constants"] = enum_constants
 
-    all_findings = set()
+    # Parse every file once so interprocedural summaries can be built
+    # across the whole scan before findings are collected.
+    parsed = {}
     for fp, text in sources.items():
         norm = fp.replace(os.sep, "/")
         if include_generated and norm.startswith("build/"):
             continue
         try:
-            findings, nfunc, npart, err = analyze_file(fp, text, config)
+            parsed[fp] = parse_source(fp, text, config)
         except Exception as e:
             result.files.append(FileResult(fp, error=f"{type(e).__name__}: {e}"))
             continue
+
+    # Interprocedural summaries (depth-1): a throwaway analysis of each
+    # uniquely-named function collects "may release arg N" and
+    # "returns a pointer" facts. Unique names only — same-name
+    # definitions in different translation units are distinct
+    # functions (typically static) and cannot be told apart, so they
+    # get no summary rather than a wrong one.
+    name_counts = {}
+    for funcs in parsed.values():
+        for func in funcs:
+            name_counts[func.name] = name_counts.get(func.name, 0) + 1
+    summaries = {}
+    for funcs in parsed.values():
+        for func in funcs:
+            if name_counts.get(func.name, 0) != 1:
+                continue
+            _part, analyzer = _analyze_func(func, set(), config)
+            if analyzer is None:
+                continue
+            frees = frozenset(analyzer._sum_frees)
+            # return kind: 0 = no pointer return, 1 = pointer return
+            # that cannot yield NULL on any path the analyzer saw,
+            # 2 = pointer return that may yield NULL.
+            ret_kind = 0
+            if analyzer._sum_ret_ptr:
+                ret_kind = 2 if (analyzer._sum_ret_null or
+                                 analyzer._sum_ret_unknown) else 1
+            if frees or ret_kind:
+                summaries[func.name] = (frees, ret_kind)
+
+    config = dict(config)
+    config["summaries"] = summaries
+
+    all_findings = set()
+    for fp, funcs in parsed.items():
+        try:
+            findings, npart = analyze_funcs(funcs, config)
+        except Exception as e:
+            result.files.append(FileResult(fp, error=f"{type(e).__name__}: {e}"))
+            continue
+        text = sources[fp]
         directives, malformed = parse_suppressions(text)
         for mline, raw in malformed:
             result.suppression_warnings.append(
@@ -186,6 +244,7 @@ def scan(paths, config=None, recursive=True, excludes=None,
                 findings, directives)
             result.suppressed.extend(
                 (f, reason, fp) for f, reason in suppressed)
+        nfunc = len(funcs)
         fr = FileResult(fp, functions=nfunc, partial=npart)
         result.files.append(fr)
         all_findings.update(findings)

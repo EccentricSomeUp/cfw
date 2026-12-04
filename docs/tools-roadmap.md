@@ -169,16 +169,18 @@ tool cannot gate anything.
 
 ## Mid-term — make it smarter where it counts
 
-7. **One-pass interprocedural summaries.** This is the big precision
-   unlock, and it is unusually feasible here: the analyzer already
-   parses every file in the repo, so it can build a first pass of
-   per-function summaries (does callee free arg N? return a fresh
-   allocation? escape pointers?) and feed them into the
-   intraprocedural pass as if they were built-in models. That kills
-   whole classes of false positives *and* enables cross-function
-   UAF/leak detection — currently an explicit blind spot. Even shallow
-   summaries (depth-1, or summaries only for `static` functions) would
-   help a lot.
+7. **One-pass interprocedural summaries — landed 2026-12-04
+   (depth-1).** `driver.scan` now parses every file once, runs a
+   throwaway analysis per *uniquely-named* function collecting
+   "may release arg N" (bare param var reaching a modeled
+   deallocator) and pointer-return facts — split into
+   cannot-be-NULL vs may-be-NULL so `return &x`/casts don't
+   false-positive — then re-analyzes with `config["summaries"]`
+   models. First run surfaced exactly one new finding
+   (`dispatch.c` `Allow`-header method-name deref, an enum-range
+   false positive now suppressed inline). Deeper summaries
+   (transitive, alias-aware, member frees, linkage-aware statics)
+   and the cross-function UAF/leak payoff remain open.
 8. **cfw-semantic rules.** Generic memory rules are table stakes; the
    differentiator is rules that encode *this project's* documented
    invariants. Examples:
