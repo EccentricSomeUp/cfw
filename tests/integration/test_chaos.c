@@ -742,6 +742,18 @@ static long cfw_chaos_peak_rss_kb(void)
 }
 #endif
 
+/* Sanitizer allocators retain freed blocks in quarantine and add
+ * redzones, so peak-RSS oracles need a much looser bound than the
+ * ~4x payload headroom used for plain builds. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+#define CFW_CHAOS_RSS_LIMIT_KB 262144L
+#else
+#define CFW_CHAOS_RSS_LIMIT_KB 65536L
+#endif
+
 #if CFW_PLATFORM_LINUX
 /* Resource ceiling: connections opened and abruptly closed must
  * return the process fd count to baseline — no leaked server-side
@@ -913,8 +925,8 @@ static int cfw_chaos_test_chunked_flood(void)
     CFW_TEST_ASSERT_TRUE(rss_after >= 0);
     /* ~16 MB of chunk payloads; anything near that would mean the
      * server buffered the stream. Generous bound for allocator
-     * noise. */
-    CFW_TEST_ASSERT_TRUE(rss_after - rss_before < 65536);
+     * noise (looser still under sanitizers — see above). */
+    CFW_TEST_ASSERT_TRUE(rss_after - rss_before < CFW_CHAOS_RSS_LIMIT_KB);
     cfw_fd_close(&client);
     CFW_TEST_ASSERT_EQ(cfw_chaos_expect_ok(&srv), 0);
     cfw_chaos_teardown(&srv);
