@@ -1028,6 +1028,38 @@ void g(void) {
         self.assertIsNotNone(has(result.findings, "NULL_DEREF",
                                   "possible"))
 
+    def test_returns_fresh_alloc_tracks_leak(self):
+        # mk returns the malloc result directly: the caller's object
+        # is leak-tracked, so dropping it is a definite leak.
+        result = self._scan_files({"fixture.c": """
+void *mk(void) {
+    return malloc(8);
+}
+void g(void) {
+    int *p = mk();
+    (void)p;
+}
+"""})
+        self.assertIsNotNone(has(result.findings, "MEMORY_LEAK",
+                                  "definite"))
+
+    def test_returns_borrowed_ptr_not_leak_tracked(self):
+        # mk returns its parameter on one path: not a fresh
+        # allocation, so no caller-side object is created.
+        result = self._scan_files({"fixture.c": """
+int *mk(int *p, int fail) {
+    if (fail) {
+        return malloc(8);
+    }
+    return p;
+}
+void g(int *q) {
+    int *p = mk(q, 0);
+    (void)p;
+}
+"""})
+        self.assertIsNone(has(result.findings, "MEMORY_LEAK"))
+
     def test_int_return_gets_no_pointer_summary(self):
         result = self._scan_files({"fixture.c": """
 int add(int a, int b) {

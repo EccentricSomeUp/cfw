@@ -230,8 +230,11 @@ def scan(paths, config=None, recursive=True, excludes=None,
                 if analyzer._sum_ret_ptr:
                     ret_kind = 2 if (analyzer._sum_ret_null or
                                      analyzer._sum_ret_unknown) else 1
+                ret_alloc = analyzer._sum_ret_alloc and \
+                    not analyzer._sum_ret_nonalloc
                 if frees or ret_kind:
-                    new_summaries[func.name] = (frees, ret_kind)
+                    new_summaries[func.name] = (frees, ret_kind,
+                                                ret_alloc)
         if new_summaries == summaries:
             break
         summaries = new_summaries

@@ -175,8 +175,11 @@ tool cannot gate anything.
    "may release arg N" (bare param var reaching a modeled
    deallocator, propagated transitively through forwarding calls)
    and pointer-return facts — split into cannot-be-NULL vs
-   may-be-NULL so `return &x`/casts don't false-positive — then
-   re-analyzes with `config["summaries"]` models. First run surfaced
+   may-be-NULL so `return &x`/casts don't false-positive — plus
+   returns-fresh-allocation facts (every pointer return carries
+   live, unescaped alloc objects) so callers get leak/UAF/deref
+   tracking on the returned object — then re-analyzes with
+   `config["summaries"]` models. First run surfaced
    exactly one new finding (`dispatch.c` `Allow`-header method-name
    deref, an enum-range false positive now suppressed inline).
    Remaining: alias-aware frees (`q = p; free(q)`), member-access

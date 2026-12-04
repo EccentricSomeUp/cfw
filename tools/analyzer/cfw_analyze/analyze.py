@@ -226,6 +226,12 @@ class FunctionAnalyzer:
         self._sum_ret_ptr = False
         self._sum_ret_null = False
         self._sum_ret_unknown = False
+        # returns-a-fresh-allocation evidence: every pointer return
+        # carries live, unescaped allocation objects (vs params,
+        # unknowns, or arena-escaped objects which must not become
+        # caller-owned leak-tracked objects).
+        self._sum_ret_alloc = False
+        self._sum_ret_nonalloc = False
         self._param_index = {}
         for _i, _p in enumerate(func.params):
             _nm = _p[0]
@@ -715,7 +721,8 @@ class FunctionAnalyzer:
             self.check_mem_args(st, name, argvals, args, line)
             return UNKNOWN
         if name in self.summaries:
-            return self._apply_summary(st, name, args, argvals, line)
+            return self._apply_summary(st, name, args, argvals, line,
+                                       expr)
         # default: unknown call -- escape pointer arguments
         self.escape_call_args(st, args, argvals)
         return UNKNOWN
@@ -732,13 +739,13 @@ class FunctionAnalyzer:
             if idx is not None:
                 self._sum_frees.add(idx)
 
-    def _apply_summary(self, st, name, args, argvals, line):
+    def _apply_summary(self, st, name, args, argvals, line, expr):
         """Caller-side effect of an interprocedural summary: mark
         may-freed the caller objects behind parameters the callee may
         release, escape remaining pointer args (unknown side effects),
         and return a pointer value when the callee returns one —
         may-be-null only when the callee can actually yield NULL."""
-        frees, ret_kind = self.summaries[name]
+        frees, ret_kind, ret_alloc = self.summaries[name]
         for idx in frees:
             if idx >= len(argvals):
                 continue
@@ -756,6 +763,13 @@ class FunctionAnalyzer:
                 if pidx is not None:
                     self._sum_frees.add(pidx)
         self.escape_call_args(st, args, argvals)
+        if ret_alloc:
+            # Fresh tracked allocation: callers get leak/UAF/deref
+            # coverage for the returned object.
+            v = self.do_alloc(st, None, line, name, site=id(expr))
+            if ret_kind == 1:
+                v = ptr_val(v[1], null=False, unk=v[3])
+            return v
         if ret_kind == 2:
             return ptr_val((), null=True, unk=True)
         if ret_kind == 1:
@@ -1266,6 +1280,12 @@ class FunctionAnalyzer:
                     self._sum_ret_ptr = True
                     if v[2]:
                         self._sum_ret_null = True
+                    if v[1] and not any(
+                            (st.objs.get(oid) or [None] * 8)[2]
+                            for oid in v[1]):
+                        self._sum_ret_alloc = True
+                    else:
+                        self._sum_ret_nonalloc = True
                 elif v[0] == "int" and v[1] == (0, 0):
                     # NULL / 0 literal: a null pointer on ptr returns
                     self._sum_ret_null = True
