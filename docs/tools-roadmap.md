@@ -203,13 +203,18 @@ tool cannot gate anything.
    These turn the analyzer from "generic C checker" into "cfw contract
    checker" — directly serving the "verification is a feature"
    principle.
-9. **Differential oracle against compiler analyzers.** Run
-   `gcc -fanalyzer` and `clang --analyze` over the same sources in CI
-   and diff findings. Intersections are high-confidence bugs;
-   analyzer-only findings are candidates for new rules; compiler-only
-   findings reveal where the hand-rolled analyzer is weak. Cheap, no
-   new deps, and it fits the differential-oracle pattern already used
-   for HTTP parsers (`tests/differential/`).
+9. **Differential oracle against compiler analyzers — landed
+   2026-12-04 (advisory).** `scripts/cfw-analyze-compare.sh` runs
+   `gcc -fanalyzer -O1` over every `src/cfw` translation unit and
+   diffs `file:line` findings against raw `cfw_analyze` JSON.
+   First-run data point: gcc reports 3 candidates — all triaged
+   false positives (caller-owned fd in `cfw_net_listen`,
+   callback-lifetime `conn->h2` callocs gcc cannot trace through
+   the event loop) — while cfw_analyze reports its 13 known
+   baselined findings; intersection 0, as expected for disjoint
+   bug classes. `clang --analyze` and CI wiring remain open (the
+   gcc pass takes minutes; it is an advisory inner-loop/periodic
+   tool until a cheap subset exists).
 10. **JSON schema + suppression comments — landed 2026-12-04.**
     `--json` output carries `schema: "cfw-analyze/1"` (version constant
     in `cli.py`) plus `suppressed` and `suppression_warnings` arrays.
