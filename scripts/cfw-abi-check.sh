@@ -67,12 +67,17 @@ mkdir -p "$src"
 git archive "$baseline" | tar -x -C "$src"
 
 build_lib() {
-    local srcdir="$1" builddir="$2"
+    local srcdir="$1" builddir="$2" werror="$3"
+    # The baseline is only built to extract its dynamic symbol table;
+    # its -Werror gate must not break the check when newer compilers
+    # flag warnings the release predates (e.g. GCC's
+    # -Wunterminated-string-initialization on the h2 preface literal).
     cmake -S "$srcdir" -B "$builddir" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCFW_BUILD_SHARED=ON \
         -DCFW_BUILD_TESTING=OFF \
         -DCFW_BUILD_EXAMPLES=OFF \
+        -DCFW_ENABLE_WERROR="${werror}" \
         >/dev/null
     cmake --build "$builddir" --target cfw --parallel \
         >/dev/null
@@ -95,8 +100,8 @@ extract_symbols() {
 
 echo "cfw-abi-check: baseline $baseline"
 
-build_lib "$src" "$work/baseline-build"
-build_lib "$PWD" "$work/head-build"
+build_lib "$src" "$work/baseline-build" OFF
+build_lib "$PWD" "$work/head-build" ON
 
 baseline_so="$(find "$work/baseline-build" -name 'libcfw.so*' -type f | head -1)"
 head_so="$(find "$work/head-build" -name 'libcfw.so*' -type f | head -1)"
