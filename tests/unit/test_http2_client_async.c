@@ -120,6 +120,8 @@ typedef struct cfw_test_h2cl_server {
     char last_path[256];
     char last_method[16];
     char last_x_custom[64];
+    int fail_status; /* cfw_status_t behind srv->failed, 0 if none */
+    int fail_ev;     /* ev.kind when next_event failed, -1 otherwise */
     cfw_test_h2cl_resp_t resps[16];
 } cfw_test_h2cl_server_t;
 
@@ -140,6 +142,7 @@ static int cfw_test_h2cl_listen(cfw_test_h2cl_server_t *srv)
     memset(srv, 0, sizeof(*srv));
     srv->status = "200";
     srv->body = "hello";
+    srv->fail_ev = -1;
     cfw_fd_init(&srv->listener);
     cfw_fd_init(&srv->conn_fd);
     if (cfw_addr_any(0, 0, &bind_addr) != CFW_OK ||
@@ -253,6 +256,7 @@ static void cfw_test_h2cl_server_respond(cfw_test_h2cl_server_t *srv,
     r = cfw_test_h2cl_resp_slot(srv, sid);
     if (r == NULL) {
         srv->failed = 1;
+        srv->fail_status = -1;
         return;
     }
     hdrs[0].name.data = ct_name;
@@ -267,6 +271,8 @@ static void cfw_test_h2cl_server_respond(cfw_test_h2cl_server_t *srv,
             &srv->h2, sid, status, hdrs, 1, body_len == 0 && srv->mode != 3);
         if (st != CFW_OK) {
             srv->failed = 1;
+            srv->fail_status = (int)st;
+            srv->fail_ev = -2;
             return;
         }
         r->hdr_sent = 1;
@@ -282,6 +288,8 @@ static void cfw_test_h2cl_server_respond(cfw_test_h2cl_server_t *srv,
             srv->mode != 3, &accepted);
         if (st != CFW_OK) {
             srv->failed = 1;
+            srv->fail_status = (int)st;
+            srv->fail_ev = -3;
             return;
         }
         r->sent += accepted;
@@ -300,6 +308,8 @@ static void cfw_test_h2cl_server_respond(cfw_test_h2cl_server_t *srv,
                 &srv->h2, sid, empty_status, trailers, 1, 1);
             if (st != CFW_OK) {
                 srv->failed = 1;
+                srv->fail_status = (int)st;
+                srv->fail_ev = -4;
                 return;
             }
             r->hdr_sent = 2;
@@ -333,12 +343,16 @@ static void cfw_test_h2cl_server_pump(cfw_test_h2cl_server_t *srv)
             st = cfw_http2_conn_init(&srv->h2, &srv->conn_fd, &opts);
             if (st != CFW_OK) {
                 srv->failed = 1;
+                srv->fail_status = (int)st;
+                srv->fail_ev = -6;
                 cfw_test_h2cl_server_close_conn(srv);
                 return;
             }
             srv->h2_ready = 1;
         } else if (st != CFW_ERROR_WOULDBLOCK) {
             srv->failed = 1;
+            srv->fail_status = (int)st;
+            srv->fail_ev = -7;
         }
     }
     if (!srv->h2_ready) {
@@ -352,6 +366,8 @@ static void cfw_test_h2cl_server_pump(cfw_test_h2cl_server_t *srv)
         }
         if (st != CFW_OK) {
             srv->failed = 1;
+            srv->fail_status = (int)st;
+            srv->fail_ev = -5;
             break;
         }
         switch (ev.kind) {
@@ -376,6 +392,8 @@ static void cfw_test_h2cl_server_pump(cfw_test_h2cl_server_t *srv)
         case CFW_H2_EV_ERROR:
         default:
             srv->failed = 1;
+            srv->fail_status = CFW_ERROR_PROTOCOL;
+            srv->fail_ev = (int)ev.kind;
             break;
         }
         if (srv->failed) {
@@ -945,6 +963,19 @@ static int test_h2cl_multiplex(void)
             }
         }
         CFW_H2CL_ASSERT_TRUE(all_done);
+    }
+    for (i = 0; i < N; i++) {
+        if (results[i].status != CFW_OK) {
+            /* Diagnostics for async-loopback flakes: per-stream
+             * status/error_code plus the server's recorded failure. */
+            fprintf(stderr,
+                    "h2cl_multiplex stream %zu: status=%d "
+                    "error_code=%u status_code=%u | srv.failed=%d "
+                    "fail_status=%d fail_ev=%d requests=%d accepts=%d\n",
+                    i, (int)results[i].status, results[i].error_code,
+                    results[i].status_code, srv.failed, srv.fail_status,
+                    srv.fail_ev, srv.requests, srv.accepts);
+        }
     }
     for (i = 0; i < N; i++) {
         CFW_H2CL_ASSERT_EQ(results[i].status, CFW_OK);
